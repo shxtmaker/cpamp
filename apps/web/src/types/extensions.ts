@@ -294,3 +294,357 @@ export interface RuntimeOverrideSlot {
   updated_at_ms: number;
   expires_at_ms?: number;
 }
+
+// =============================================================================
+// Wave 2: Codex Plus 5h 智能激活与 GPT 降智主被动检测契约类型
+// =============================================================================
+
+export type CodexScheduleMode = 'time_points' | 'interval' | 'cron' | 'reset_follow';
+
+export type CodexAccountPolicyMode = 'inherit' | 'custom' | 'disabled';
+
+export type CodexWindowState =
+  | 'active_in_progress'
+  | 'active_confirmed_zero'
+  | 'unactivated_ready'
+  | 'unknown'
+  | 'skipped';
+
+export type CodexActivationStatus =
+  | 'dispatching'
+  | 'confirmed'
+  | 'uncertain'
+  | 'skipped'
+  | 'yielded'
+  | 'failed';
+
+export type CodexProbeAction = 'alert_only' | 'deprioritize' | 'cooldown_switch';
+
+export type CodexProbeVerdict =
+  | 'normal'
+  | 'suspected'
+  | 'confirmed_degraded'
+  | 'transport_or_auth_error'
+  | 'unknown';
+
+export type CodexAudioProbeStatus =
+  | 'ok'
+  | 'audio_degraded'
+  | 'audio_unsupported'
+  | 'skipped'
+  | 'transport_or_auth_error';
+
+export type CodexDegradationBadge =
+  | 'normal'
+  | 'suspected'
+  | 'confirmed_degraded'
+  | 'unknown';
+
+export interface CodexScheduleConfig {
+  timezone?: string;
+  time_points?: string[];
+  weekdays_only?: boolean;
+  interval_minutes?: number;
+  anchor_time?: string;
+  cron_expression?: string;
+  post_reset_delay_sec?: number;
+}
+
+export interface CodexQuietHoursConfig {
+  enabled: boolean;
+  start?: string;
+  end?: string;
+  timezone?: string;
+}
+
+export interface CodexActivationSettings {
+  server_id?: string;
+  emergency_stop: boolean;
+  enabled: boolean;
+  allowed_plan_types: string[];
+  default_schedule_mode: CodexScheduleMode;
+  default_schedule_config: CodexScheduleConfig;
+  default_daily_budget: number;
+  weekly_usage_ceiling_percent: number;
+  quiet_hours: CodexQuietHoursConfig;
+  model: string;
+  reasoning_effort: string;
+  post_reset_delay_sec: number;
+  policy_rev?: number;
+  updated_at_ms?: number;
+}
+
+export interface CodexActivationSettingsResponse {
+  status: ExtensionReadStatus;
+  settings: CodexActivationSettings;
+}
+
+export interface CodexAccountPolicy {
+  server_id?: string;
+  account_id: string;
+  workspace_id?: string;
+  auth_index?: string;
+  display_name?: string;
+  plan_type?: string;
+  mode: CodexAccountPolicyMode;
+  schedule_mode?: CodexScheduleMode | '';
+  schedule_config?: CodexScheduleConfig;
+  daily_budget?: number;
+  weekly_usage_ceiling_percent?: number;
+  quiet_hours?: CodexQuietHoursConfig;
+  last_confirmed_reset_at_ms?: number;
+  last_window_state?: CodexWindowState | '';
+  last_checked_at_ms?: number;
+  policy_rev?: number;
+  updated_at_ms?: number;
+}
+
+export interface CodexAccountPoliciesResponse {
+  status: ExtensionReadStatus;
+  items: CodexAccountPolicy[];
+}
+
+export interface CodexActivationLog {
+  log_id: string;
+  server_id?: string;
+  billing_domain: string;
+  account_id: string;
+  workspace_id?: string;
+  window_scope: string;
+  cycle_bucket?: string;
+  run_id?: string;
+  step_id?: string;
+  trigger_source: string;
+  schedule_mode?: CodexScheduleMode | string;
+  window_state: CodexWindowState | string;
+  status: CodexActivationStatus | string;
+  skip_reason?: string;
+  error_code?: string;
+  error_message?: string;
+  observed_used_percent?: number | null;
+  observed_reset_at_ms?: number;
+  confirmed_reset_at_ms?: number;
+  weekly_used_percent?: number | null;
+  latency_ms?: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface CodexActivationLogsResponse {
+  status: ExtensionReadStatus;
+  items: CodexActivationLog[];
+}
+
+export interface CodexActivationSchedulePreviewRequest {
+  schedule_mode: CodexScheduleMode;
+  schedule_config: CodexScheduleConfig;
+  quiet_hours?: CodexQuietHoursConfig;
+  daily_budget?: number;
+  allowed_plan_types?: string[];
+  confirmed_reset_at_ms?: number;
+  count?: number;
+}
+
+export interface CodexActivationSchedulePreviewResponse {
+  preview_id: string;
+  valid: boolean;
+  errors?: string[];
+  warnings?: string[];
+  next_fire_times_ms: number[];
+  next_fire_times_iso: string[];
+  eligible_accounts: number;
+  estimated_daily_calls: number;
+  estimated_daily_tokens: number;
+}
+
+export interface CodexActivationTriggerRequest {
+  account_ids?: string[];
+  reconcile_only?: boolean;
+  preview_id?: string;
+}
+
+export interface CodexActivationTriggerResponse {
+  status: string;
+  results: CodexActivationLog[];
+}
+
+export interface CodexProbePolicyConfig {
+  server_id?: string;
+  action: CodexProbeAction;
+  auto_recheck_on_passive: boolean;
+  scheduled_enabled: boolean;
+  scheduled_interval_min: number;
+  hourly_budget_per_target: number;
+  default_model: string;
+  audio_capable_models?: string[];
+  lease_duration_sec: number;
+  policy_rev?: number;
+  updated_at_ms?: number;
+}
+
+export interface CodexProbePolicyResponse {
+  status: ExtensionReadStatus;
+  policy: CodexProbePolicyConfig;
+}
+
+export interface CodexProbeTargetSpec {
+  target_kind: 'auth' | 'provider' | 'key';
+  target_id: string;
+  binding_rev?: string;
+  display_name?: string;
+  model?: string;
+  audio_capable?: boolean;
+}
+
+export interface CodexProbeBudgetPreviewTarget {
+  target_kind: string;
+  target_id: string;
+  model: string;
+  audio_capable: boolean;
+  hourly_used: number;
+  hourly_limit: number;
+  can_run: boolean;
+  blocked_reason?: string;
+  estimated_steps: number;
+  estimated_tokens: number;
+}
+
+export interface CodexProbeBudgetPreviewResponse {
+  preview_id: string;
+  eligible_count: number;
+  blocked_count: number;
+  total_estimated_steps: number;
+  total_estimated_tokens: number;
+  targets: CodexProbeBudgetPreviewTarget[];
+}
+
+export interface CodexProbeRunRecord {
+  run_id: string;
+  server_id?: string;
+  boot_id?: string;
+  target_kind: 'auth' | 'provider' | 'key' | string;
+  target_id: string;
+  binding_rev?: string;
+  display_name?: string;
+  model: string;
+  trigger_source: string;
+  status: string;
+  verdict: CodexProbeVerdict | string;
+  text_step_status: string;
+  text_top_p?: number | null;
+  text_top_p_ok?: boolean | null;
+  text_latency_ms: number;
+  text_input_tokens: number;
+  text_output_tokens: number;
+  audio_capable: boolean;
+  audio_step_status: CodexAudioProbeStatus | string;
+  audio_reply?: string;
+  audio_http_status?: number;
+  audio_latency_ms: number;
+  audio_input_tokens: number;
+  audio_output_tokens: number;
+  response_model?: string;
+  service_tier?: string;
+  safety_buffering_enabled?: boolean | null;
+  safety_buffering_faster_model?: string;
+  cf_ray?: string;
+  cf_ray_pop?: string;
+  action_taken?: string;
+  suppressed_reason?: string;
+  detail_json?: string;
+  started_at_ms: number;
+  finished_at_ms?: number;
+  updated_at_ms: number;
+}
+
+export interface CodexProbeRunsResponse {
+  status: ExtensionReadStatus;
+  items: CodexProbeRunRecord[];
+}
+
+export interface CodexProbeRunDetailResponse {
+  status: ExtensionReadStatus;
+  item: CodexProbeRunRecord | null;
+}
+
+export interface CodexTargetDegradationSummary {
+  target_kind: 'auth' | 'provider' | 'key' | string;
+  target_id: string;
+  binding_rev?: string;
+  display_name?: string;
+  model?: string;
+  badge: CodexDegradationBadge;
+  badge_reason?: string;
+  passive_anomaly_count: number;
+  active_anomaly_count_3h: number;
+  latest_top_p?: number | null;
+  latest_audio_status?: CodexAudioProbeStatus | string;
+  service_tier?: string;
+  safety_buffering_enabled?: boolean | null;
+  safety_buffering_faster_model?: string;
+  cf_ray_pop?: string;
+  active_action?: string;
+  suppressed_reason?: string;
+  latest_run_id?: string;
+  last_observed_at_ms?: number;
+  last_probed_at_ms?: number;
+}
+
+export interface CodexTargetDegradationListResponse {
+  status: ExtensionReadStatus;
+  items: CodexTargetDegradationSummary[];
+}
+
+export interface CodexResponseObservationRecord {
+  server_id?: string;
+  boot_id?: string;
+  attempt_id: string;
+  logical_request_id?: string;
+  traffic_kind: 'business' | 'activation' | 'probe' | string;
+  target_kind?: string;
+  target_id?: string;
+  auth_id?: string;
+  auth_index?: string;
+  provider?: string;
+  model?: string;
+  response_model?: string;
+  transport?: string;
+  schema_version: number;
+  request_top_p?: number | null;
+  request_top_p_source: string;
+  response_top_p?: number | null;
+  top_p_comparable: boolean;
+  top_p_anomalous: boolean;
+  service_tier?: string;
+  safety_buffering_enabled?: boolean | null;
+  safety_buffering_faster_model?: string;
+  cf_ray?: string;
+  cf_ray_pop?: string;
+  http_status: number;
+  observed_at_ms: number;
+}
+
+export interface CodexObservationsResponse {
+  status: ExtensionReadStatus;
+  items: CodexResponseObservationRecord[];
+}
+
+export interface CodexCoverageWindowRecord {
+  server_id?: string;
+  boot_id?: string;
+  window_start_ms: number;
+  window_end_ms: number;
+  first_seq: number;
+  last_seq: number;
+  expected_count: number;
+  observed_count: number;
+  complete: boolean;
+  updated_at_ms: number;
+}
+
+export interface CodexCoverageResponse {
+  status: ExtensionReadStatus;
+  items: CodexCoverageWindowRecord[];
+}

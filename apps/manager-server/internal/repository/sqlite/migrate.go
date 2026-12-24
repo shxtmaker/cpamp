@@ -1623,6 +1623,9 @@ func Migrate(db *sql.DB) error {
 	if err := MigrateExtCPAWave1(db); err != nil {
 		return err
 	}
+	if err := MigrateExtCPAWave2(db); err != nil {
+		return err
+	}
 	return writeSchemaCompatibility(db, minimum)
 }
 

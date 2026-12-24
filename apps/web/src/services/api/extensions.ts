@@ -1,5 +1,24 @@
 import axios, { type AxiosRequestConfig } from 'axios';
 import type {
+  CodexAccountPoliciesResponse,
+  CodexAccountPolicy,
+  CodexActivationLogsResponse,
+  CodexActivationSchedulePreviewRequest,
+  CodexActivationSchedulePreviewResponse,
+  CodexActivationSettings,
+  CodexActivationSettingsResponse,
+  CodexActivationTriggerRequest,
+  CodexActivationTriggerResponse,
+  CodexCoverageResponse,
+  CodexObservationsResponse,
+  CodexProbeBudgetPreviewResponse,
+  CodexProbePolicyConfig,
+  CodexProbePolicyResponse,
+  CodexProbeRunDetailResponse,
+  CodexProbeRunRecord,
+  CodexProbeRunsResponse,
+  CodexProbeTargetSpec,
+  CodexTargetDegradationListResponse,
   ExtensionCapabilitiesResponse,
   ExtensionReadStatus,
   GroupPolicyResponse,
@@ -192,15 +211,22 @@ const runRequest = async <T>(operation: () => Promise<T>): Promise<T> => {
 const makeAxiosConfig = (
   url: string,
   managementKey?: string,
-  options?: { signal?: AbortSignal; extraHeaders?: Record<string, string>; timeout?: number }
+  options?: {
+    signal?: AbortSignal;
+    extraHeaders?: Record<string, string>;
+    timeout?: number;
+    params?: Record<string, unknown>;
+  }
 ): AxiosRequestConfig =>
   withSameOriginEdgeAuthAxiosConfig(url, {
     timeout: options?.timeout ?? EXTENSIONS_TIMEOUT_MS,
     signal: options?.signal,
+    params: options?.params,
     headers: buildExtensionHeaders(managementKey, options?.extraHeaders),
   }) ?? {
     timeout: options?.timeout ?? EXTENSIONS_TIMEOUT_MS,
     signal: options?.signal,
+    params: options?.params,
     headers: buildExtensionHeaders(managementKey, options?.extraHeaders),
   };
 
@@ -560,6 +586,305 @@ export const extensionsApi = {
         makeAxiosConfig(url, managementKey, { extraHeaders })
       );
       return response.data;
+    });
+  },
+
+  // =========================================================================
+  // Wave 2: Codex Plus 5h 智能激活与 GPT 降智检测扩展 API
+  // =========================================================================
+
+  getCodexActivationSettings: async (
+    managerServiceBase: string,
+    managementKey?: string,
+    signal?: AbortSignal
+  ): Promise<CodexActivationSettingsResponse> => {
+    const url = buildExtensionUrl(managerServiceBase, '/codex/activation/settings');
+    return runRequest(async () => {
+      const response = await axios.get<CodexActivationSettingsResponse>(
+        url,
+        makeAxiosConfig(url, managementKey, { signal })
+      );
+      return response.data;
+    });
+  },
+
+  saveCodexActivationSettings: async (
+    managerServiceBase: string,
+    managementKey: string | undefined,
+    payload: CodexActivationSettings
+  ): Promise<CodexActivationSettingsResponse> => {
+    const url = buildExtensionUrl(managerServiceBase, '/codex/activation/settings');
+    return runRequest(async () => {
+      const response = await axios.put<CodexActivationSettingsResponse>(
+        url,
+        payload,
+        makeAxiosConfig(url, managementKey)
+      );
+      return response.data;
+    });
+  },
+
+  previewCodexActivationSchedule: async (
+    managerServiceBase: string,
+    managementKey: string | undefined,
+    payload: CodexActivationSchedulePreviewRequest,
+    signal?: AbortSignal
+  ): Promise<CodexActivationSchedulePreviewResponse> => {
+    const url = buildExtensionUrl(managerServiceBase, '/codex/activation/preview');
+    return runRequest(async () => {
+      const response = await axios.post<CodexActivationSchedulePreviewResponse>(
+        url,
+        payload,
+        makeAxiosConfig(url, managementKey, { signal })
+      );
+      return response.data;
+    });
+  },
+
+  listCodexAccountPolicies: async (
+    managerServiceBase: string,
+    managementKey?: string,
+    signal?: AbortSignal
+  ): Promise<CodexAccountPoliciesResponse> => {
+    const url = buildExtensionUrl(managerServiceBase, '/codex/activation/policies');
+    return runRequest(async () => {
+      const response = await axios.get<CodexAccountPoliciesResponse>(
+        url,
+        makeAxiosConfig(url, managementKey, { signal })
+      );
+      return {
+        status: response.data?.status ?? 'ok',
+        items: Array.isArray(response.data?.items) ? response.data.items : [],
+      };
+    });
+  },
+
+  saveCodexAccountPolicy: async (
+    managerServiceBase: string,
+    managementKey: string | undefined,
+    accountId: string,
+    payload: CodexAccountPolicy
+  ): Promise<{ status?: ExtensionReadStatus; item: CodexAccountPolicy }> => {
+    const url = buildExtensionUrl(
+      managerServiceBase,
+      `/codex/activation/policies/${encodeURIComponent(accountId)}`
+    );
+    return runRequest(async () => {
+      const response = await axios.put<{ status?: ExtensionReadStatus; item: CodexAccountPolicy }>(
+        url,
+        payload,
+        makeAxiosConfig(url, managementKey)
+      );
+      return response.data;
+    });
+  },
+
+  listCodexActivationLogs: async (
+    managerServiceBase: string,
+    managementKey?: string,
+    params?: { account_id?: string; limit?: number },
+    signal?: AbortSignal
+  ): Promise<CodexActivationLogsResponse> => {
+    const url = buildExtensionUrl(managerServiceBase, '/codex/activation/logs');
+    return runRequest(async () => {
+      const response = await axios.get<CodexActivationLogsResponse>(
+        url,
+        makeAxiosConfig(url, managementKey, { signal, params })
+      );
+      return {
+        status: response.data?.status ?? 'ok',
+        items: Array.isArray(response.data?.items) ? response.data.items : [],
+      };
+    });
+  },
+
+  triggerCodexActivation: async (
+    managerServiceBase: string,
+    managementKey: string | undefined,
+    payload: CodexActivationTriggerRequest
+  ): Promise<CodexActivationTriggerResponse> => {
+    const url = buildExtensionUrl(managerServiceBase, '/codex/activation/trigger');
+    return runRequest(async () => {
+      const response = await axios.post<CodexActivationTriggerResponse>(
+        url,
+        payload,
+        makeAxiosConfig(url, managementKey)
+      );
+      return response.data;
+    });
+  },
+
+  getCodexProbePolicy: async (
+    managerServiceBase: string,
+    managementKey?: string,
+    signal?: AbortSignal
+  ): Promise<CodexProbePolicyResponse> => {
+    const url = buildExtensionUrl(managerServiceBase, '/codex/probe/settings');
+    return runRequest(async () => {
+      const response = await axios.get<CodexProbePolicyResponse>(
+        url,
+        makeAxiosConfig(url, managementKey, { signal })
+      );
+      return response.data;
+    });
+  },
+
+  saveCodexProbePolicy: async (
+    managerServiceBase: string,
+    managementKey: string | undefined,
+    payload: CodexProbePolicyConfig
+  ): Promise<CodexProbePolicyResponse> => {
+    const url = buildExtensionUrl(managerServiceBase, '/codex/probe/settings');
+    return runRequest(async () => {
+      const response = await axios.put<CodexProbePolicyResponse>(
+        url,
+        payload,
+        makeAxiosConfig(url, managementKey)
+      );
+      return response.data;
+    });
+  },
+
+  previewCodexProbeBudget: async (
+    managerServiceBase: string,
+    managementKey: string | undefined,
+    targets: CodexProbeTargetSpec[],
+    signal?: AbortSignal
+  ): Promise<CodexProbeBudgetPreviewResponse> => {
+    const url = buildExtensionUrl(managerServiceBase, '/codex/probe/preview');
+    return runRequest(async () => {
+      const response = await axios.post<CodexProbeBudgetPreviewResponse>(
+        url,
+        { targets },
+        makeAxiosConfig(url, managementKey, { signal })
+      );
+      return response.data;
+    });
+  },
+
+  runCodexSingleProbe: async (
+    managerServiceBase: string,
+    managementKey: string | undefined,
+    payload: { target: CodexProbeTargetSpec; trigger_source?: string; preview_id?: string }
+  ): Promise<{ status?: string; item: CodexProbeRunRecord }> => {
+    const url = buildExtensionUrl(managerServiceBase, '/codex/probe/run');
+    return runRequest(async () => {
+      const response = await axios.post<{ status?: string; item: CodexProbeRunRecord }>(
+        url,
+        payload,
+        makeAxiosConfig(url, managementKey)
+      );
+      return response.data;
+    });
+  },
+
+  runCodexBatchProbe: async (
+    managerServiceBase: string,
+    managementKey: string | undefined,
+    payload: { targets: CodexProbeTargetSpec[]; trigger_source?: string; preview_id?: string }
+  ): Promise<{ status?: string; items: CodexProbeRunRecord[] }> => {
+    const url = buildExtensionUrl(managerServiceBase, '/codex/probe/batch');
+    return runRequest(async () => {
+      const response = await axios.post<{ status?: string; items: CodexProbeRunRecord[] }>(
+        url,
+        payload,
+        makeAxiosConfig(url, managementKey)
+      );
+      return response.data;
+    });
+  },
+
+  listCodexProbeRuns: async (
+    managerServiceBase: string,
+    managementKey?: string,
+    params?: { target_id?: string; limit?: number },
+    signal?: AbortSignal
+  ): Promise<CodexProbeRunsResponse> => {
+    const url = buildExtensionUrl(managerServiceBase, '/codex/probe/runs');
+    return runRequest(async () => {
+      const response = await axios.get<CodexProbeRunsResponse>(
+        url,
+        makeAxiosConfig(url, managementKey, { signal, params })
+      );
+      return {
+        status: response.data?.status ?? 'ok',
+        items: Array.isArray(response.data?.items) ? response.data.items : [],
+      };
+    });
+  },
+
+  getCodexProbeRun: async (
+    managerServiceBase: string,
+    managementKey: string | undefined,
+    runId: string,
+    signal?: AbortSignal
+  ): Promise<CodexProbeRunDetailResponse> => {
+    const url = buildExtensionUrl(
+      managerServiceBase,
+      `/codex/probe/runs/${encodeURIComponent(runId)}`
+    );
+    return runRequest(async () => {
+      const response = await axios.get<CodexProbeRunDetailResponse>(
+        url,
+        makeAxiosConfig(url, managementKey, { signal })
+      );
+      return response.data;
+    });
+  },
+
+  listCodexTargetDegradations: async (
+    managerServiceBase: string,
+    managementKey?: string,
+    signal?: AbortSignal
+  ): Promise<CodexTargetDegradationListResponse> => {
+    const url = buildExtensionUrl(managerServiceBase, '/codex/probe/targets');
+    return runRequest(async () => {
+      const response = await axios.get<CodexTargetDegradationListResponse>(
+        url,
+        makeAxiosConfig(url, managementKey, { signal })
+      );
+      return {
+        status: response.data?.status ?? 'ok',
+        items: Array.isArray(response.data?.items) ? response.data.items : [],
+      };
+    });
+  },
+
+  listCodexObservations: async (
+    managerServiceBase: string,
+    managementKey?: string,
+    params?: { target_id?: string; limit?: number },
+    signal?: AbortSignal
+  ): Promise<CodexObservationsResponse> => {
+    const url = buildExtensionUrl(managerServiceBase, '/codex/observations');
+    return runRequest(async () => {
+      const response = await axios.get<CodexObservationsResponse>(
+        url,
+        makeAxiosConfig(url, managementKey, { signal, params })
+      );
+      return {
+        status: response.data?.status ?? 'ok',
+        items: Array.isArray(response.data?.items) ? response.data.items : [],
+      };
+    });
+  },
+
+  listCodexCoverageWindows: async (
+    managerServiceBase: string,
+    managementKey?: string,
+    params?: { limit?: number },
+    signal?: AbortSignal
+  ): Promise<CodexCoverageResponse> => {
+    const url = buildExtensionUrl(managerServiceBase, '/codex/coverage');
+    return runRequest(async () => {
+      const response = await axios.get<CodexCoverageResponse>(
+        url,
+        makeAxiosConfig(url, managementKey, { signal, params })
+      );
+      return {
+        status: response.data?.status ?? 'ok',
+        items: Array.isArray(response.data?.items) ? response.data.items : [],
+      };
     });
   },
 };
