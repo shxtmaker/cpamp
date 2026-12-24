@@ -89,9 +89,17 @@ func TestTrialHoldGracefulEmptyReadsWithoutSQL500(t *testing.T) {
 		t.Fatalf("ListCoverageWindows = (len=%d, th=%v, err=%v), want (0, true, nil)", len(items), th, err)
 	}
 
-	// 写操作在冻结期间必须返回 ErrWriteFrozen，绝不修改数据库。
-	if err := repo.SaveActivationSettings(ctx, codexcontract.ActivationSettings{ServerID: "srv-1", Enabled: true}); !errors.Is(err, ErrWriteFrozen) {
-		t.Fatalf("SaveActivationSettings err = %v, want ErrWriteFrozen", err)
+	// 写操作在冻结期间必须返回 ErrWriteFrozen，且携带 trial_hold/write_frozen 与 HTTPStatus()==503。
+	writeErr := repo.SaveActivationSettings(ctx, codexcontract.ActivationSettings{ServerID: "srv-1", Enabled: true})
+	if !errors.Is(writeErr, ErrWriteFrozen) {
+		t.Fatalf("SaveActivationSettings err = %v, want ErrWriteFrozen", writeErr)
+	}
+	var coded interface{ HTTPStatus() int }
+	if !errors.As(writeErr, &coded) || coded.HTTPStatus() != 503 {
+		t.Fatalf("ErrWriteFrozen must expose HTTPStatus()==503, got %v", writeErr)
+	}
+	if !errors.As(ErrTrialHoldUninitialized, &coded) || coded.HTTPStatus() != 503 {
+		t.Fatalf("ErrTrialHoldUninitialized must expose HTTPStatus()==503")
 	}
 
 	// 释放写冻结并建表后，读查询正常返回 trialHold=false。
@@ -177,7 +185,18 @@ func TestClaimActivationDispatchConcurrentDedupeAndDailyBudget(t *testing.T) {
 		t.Fatalf("daily budget used = %d, want 1", budget.UsedCount)
 	}
 
-	// 场景 2：同一日不同周期（第 2 次）应成功；第 3 次（超过 DailyLimit=2）应回滚并返回 BudgetExhausted=true。
+	// 场景 2：先将第 1 个周期标记为 confirmed 后，再申请同一日不同周期（第 2 次）应成功；
+	// 确认第 2 次后，第 3 次（超过 DailyLimit=2）应回滚并返回 BudgetExhausted=true。
+	firstLogs, _, _ := repo.ListActivationLogs(ctx, "srv-1", "acc-1", 10)
+	if len(firstLogs) != 1 {
+		t.Fatalf("expected 1 claimed log after concurrent race, got %d", len(firstLogs))
+	}
+	firstLogs[0].Status = codexcontract.ActivationStatusConfirmed
+	firstLogs[0].ConfirmedResetAtMS = 1_700_018_000_000
+	if err := repo.UpdateActivationLog(ctx, firstLogs[0]); err != nil {
+		t.Fatalf("confirm first cycle log: %v", err)
+	}
+
 	res2, err := repo.ClaimActivationDispatch(ctx, codexcontract.ClaimActivationDispatchInput{
 		Log: codexcontract.ActivationLog{
 			LogID:         "log-cycle-2",
@@ -199,6 +218,46 @@ func TestClaimActivationDispatchConcurrentDedupeAndDailyBudget(t *testing.T) {
 	})
 	if err != nil || !res2.Claimed || res2.DailyUsed != 2 {
 		t.Fatalf("second cycle claim = (%#v, %v), want Claimed=true DailyUsed=2", res2, err)
+	}
+
+	// 场景 2b：当 log-cycle-2 仍处于 dispatching（未收敛）时，即使跨过 5h 墙钟桶边界、dedupe_key 不同，
+	// 并发/重复抢占也必须被原子阻断返回 DuplicateCycle=true + ExistingLog，绝不新发第 2 个 run_id！
+	crossBoundaryRes, err := repo.ClaimActivationDispatch(ctx, codexcontract.ClaimActivationDispatchInput{
+		Log: codexcontract.ActivationLog{
+			LogID:         "log-cycle-cross-boundary",
+			ServerID:      "srv-1",
+			BillingDomain: "codex",
+			AccountID:     "acc-1",
+			WorkspaceID:   "ws-1",
+			WindowScope:   "5h",
+			CycleBucket:   "5h:102",
+			DedupeKey:     "codex|acc-1|ws-1|5h|5h:102",
+			RunID:         "run-cross-boundary",
+			StepID:        "activate",
+			TriggerSource: "scheduled",
+			WindowState:   codexcontract.WindowStateUnactivatedReady,
+			CreatedAtMS:   1_700_038_000_000,
+		},
+		DailyBucket: "2026-12-24",
+		DailyLimit:  5,
+	})
+	if err != nil || crossBoundaryRes.Claimed || !crossBoundaryRes.DuplicateCycle || crossBoundaryRes.ExistingLog == nil || crossBoundaryRes.ExistingLog.RunID != "run-cycle-2" {
+		t.Fatalf("cross-boundary claim during dispatching = (%#v, %v), want DuplicateCycle=true ExistingLog.RunID=run-cycle-2", crossBoundaryRes, err)
+	}
+
+	// 验证 ListUncertainActivationLogs 同时包含崩溃遗留的 dispatching 记录，以便按原 run_id 对账收敛。
+	unresolved, th, err := repo.ListUncertainActivationLogs(ctx, "srv-1", 10)
+	if err != nil || th || len(unresolved) != 1 || unresolved[0].RunID != "run-cycle-2" || unresolved[0].Status != codexcontract.ActivationStatusDispatching {
+		t.Fatalf("ListUncertainActivationLogs = (%#v, th=%v, err=%v), want 1 dispatching row", unresolved, th, err)
+	}
+
+	// 将第 2 次标记为 confirmed 后，第 3 次（超过 DailyLimit=2）应回滚并返回 BudgetExhausted=true。
+	if err := repo.UpdateActivationLog(ctx, codexcontract.ActivationLog{
+		LogID:              "log-cycle-2",
+		Status:             codexcontract.ActivationStatusConfirmed,
+		ConfirmedResetAtMS: 1_700_038_000_000,
+	}); err != nil {
+		t.Fatalf("confirm second cycle log: %v", err)
 	}
 
 	res3, err := repo.ClaimActivationDispatch(ctx, codexcontract.ClaimActivationDispatchInput{

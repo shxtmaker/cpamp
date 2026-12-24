@@ -119,6 +119,7 @@ func (m *Manager) processWave2Payload(ctx context.Context, _ RuntimeConfig, payl
 	}
 
 	// 1. 提取并发送 response_observation（非致命：Trial Hold / 表未就绪不影响主采集）。
+	// 注意：仅真实业务流量触发被动降智观测回调（passiveCB）；activation/probe 主动流量绝不误触发被动回调。
 	if hasObs && !isJSONNull(obsRaw) {
 		var dto cpaext.ResponseObservationDTO
 		if err := json.Unmarshal(obsRaw, &dto); err == nil {
@@ -128,7 +129,7 @@ func (m *Manager) processWave2Payload(ctx context.Context, _ RuntimeConfig, payl
 			if sink != nil {
 				_ = sink.RecordResponseObservation(ctx, rec)
 			}
-			if passiveCB != nil {
+			if passiveCB != nil && !isActive {
 				passiveCB(ctx, rec)
 			}
 		}

@@ -947,3 +947,192 @@ func TestPlanAllowlistSparkScopeAndSchedulerQuietHoursLifecycle(t *testing.T) {
 		svc.Stop()
 	})
 }
+
+func TestCrashOrphanedDispatchingReconcileAndHTTPStatusErrors(t *testing.T) {
+	ctx := context.Background()
+	baseNow := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
+	target := cpaext.RoutingTargetDTO{
+		TargetID:    "auth-crash-1",
+		TargetKind:  "auth",
+		Provider:    "codex",
+		DisplayName: "crash@example.com",
+		AuthIndex:   "idx-crash",
+		BindingRev:  "rev-crash",
+		Available:   true,
+	}
+
+	t.Run("CrashOrphanedDispatchingRowReconciledViaOriginalRunIDWithoutNewPost", func(t *testing.T) {
+		clk := newFakeClock(baseNow)
+		repo := newTestExtCodexRepo(t, true)
+		spy := &spyQuotaWriter{}
+		var postCount, getCount atomic.Int32
+		verifiedReset := baseNow.Add(5 * time.Hour).UnixMilli()
+
+		// 模拟进程在 ClaimActivationDispatch 提交 status='dispatching' 后立即崩溃，遗留 2 分钟前的孤儿行。
+		orphanTime := baseNow.Add(-2 * time.Minute).UnixMilli()
+		claimRes, err := repo.ClaimActivationDispatch(ctx, codexcontract.ClaimActivationDispatchInput{
+			Log: codexcontract.ActivationLog{
+				LogID:         "act-orphan-1",
+				ServerID:      "srv-codex-1",
+				BillingDomain: "codex",
+				AccountID:     target.TargetID,
+				WorkspaceID:   "ws-crash",
+				WindowScope:   "5h",
+				CycleBucket:   "5h:999",
+				DedupeKey:     "codex|auth-crash-1|ws-crash|5h|5h:999",
+				RunID:         "actrun_orphan_orig",
+				StepID:        "activate",
+				TriggerSource: "scheduled",
+				WindowState:   codexcontract.WindowStateUnactivatedReady,
+				CreatedAtMS:   orphanTime,
+				UpdatedAtMS:   orphanTime,
+			},
+			DailyBucket: "2026-12-24",
+			DailyLimit:  2,
+		})
+		if err != nil || !claimRes.Claimed {
+			t.Fatalf("seed orphaned dispatching row failed: res=%#v err=%v", claimRes, err)
+		}
+
+		auth := newDefaultFakeAuthority(func(_ context.Context, req cpaext.ManagementRequest) (cpaext.ManagementResponse, error) {
+			switch {
+			case req.Path == cpaRoutingTargetsPath:
+				return codexTargetsResp(target), nil
+			case req.Path == cpaQuotaReadPath:
+				return jsonResp(http.StatusOK, cpaext.QuotaReadResponseDTO{
+					Status:           "ok",
+					Complete:         true,
+					ObservedAtUnixMS: clk.Now().UnixMilli(),
+					Metadata:         map[string]any{"plan_type": "plus", "workspace_id": "ws-crash"},
+					Metrics: []cpaext.QuotaMetricDTO{
+						{Key: "window.5h", Kind: "window", Period: "5h", UsedPercent: f64p(1), ResetAtMS: i64p(verifiedReset)},
+						{Key: "window.7d", Kind: "window", Period: "7d", UsedPercent: f64p(20)},
+					},
+				}), nil
+			case req.Path == cpaDiagnosticRunsPath && req.Method == http.MethodPost:
+				postCount.Add(1)
+				return jsonResp(http.StatusOK, nil), nil
+			case req.Path == cpaDiagnosticRunsPath+"/actrun_orphan_orig" && req.Method == http.MethodGet:
+				getCount.Add(1)
+				return jsonResp(http.StatusOK, cpaext.DiagnosticRunResponseDTO{
+					ID: "actrun_orphan_orig", RunID: "actrun_orphan_orig", StepID: "activate",
+					Status: cpaext.DiagnosticStatusSucceeded, InnerHTTPStatus: 200,
+				}), nil
+			}
+			return jsonResp(http.StatusNotFound, nil), nil
+		})
+
+		svc := New(Config{Authority: auth, Store: repo, QuotaWriter: spy, Now: clk.Now, Sleep: clk.Sleep})
+		enableActivationSettings(t, svc)
+
+		// 后台 tick 必须自动通过原 run_id 对账崩溃孤儿 dispatching 行，且绝不新发 POST。
+		svc.RunSchedulerTick(ctx)
+		if postCount.Load() != 0 {
+			t.Fatalf("reconciling orphaned dispatching row must NOT POST new run_id; postCount=%d", postCount.Load())
+		}
+		if getCount.Load() != 1 {
+			t.Fatalf("expected 1 GET on original run_id, got %d", getCount.Load())
+		}
+		logs, _, err := repo.ListActivationLogs(ctx, "srv-codex-1", target.TargetID, 10)
+		if err != nil || len(logs) != 1 || logs[0].Status != codexcontract.ActivationStatusConfirmed || logs[0].ConfirmedResetAtMS != verifiedReset {
+			t.Fatalf("orphaned dispatching log not reconciled to confirmed: %#v err=%v", logs, err)
+		}
+		if len(spy.requests) != 1 {
+			t.Fatalf("expected 1 quotasnapshot write after reconcile, got %d", len(spy.requests))
+		}
+	})
+
+	t.Run("Cross5hBoundaryConcurrentClaimBlockedByUnresolvedDispatching", func(t *testing.T) {
+		// 两个并发协程跨越 5h 墙钟边界（不同 cycle_bucket / dedupe_key）抢占同一账号：
+		// 仅允许 1 个成功，另一个必须因未收敛 dispatching 行而回滚返回 DuplicateCycle=true。
+		repo := newTestExtCodexRepo(t, true)
+		const n = 8
+		var claimed, dup atomic.Int32
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				bucket := fmt.Sprintf("5h:%d", 500+(idx%2)) // 故意跨越相邻两个 5h 墙钟桶
+				res, err := repo.ClaimActivationDispatch(ctx, codexcontract.ClaimActivationDispatchInput{
+					Log: codexcontract.ActivationLog{
+						LogID:         fmt.Sprintf("act-xb-%d", idx),
+						ServerID:      "srv-codex-1",
+						BillingDomain: "codex",
+						AccountID:     target.TargetID,
+						WorkspaceID:   "ws-xb",
+						WindowScope:   "5h",
+						CycleBucket:   bucket,
+						DedupeKey:     fmt.Sprintf("codex|%s|ws-xb|5h|%s", target.TargetID, bucket),
+						RunID:         fmt.Sprintf("run-xb-%d", idx),
+						StepID:        "activate",
+						CreatedAtMS:   baseNow.UnixMilli() + int64(idx),
+					},
+					DailyBucket: "2026-12-24",
+					DailyLimit:  5,
+				})
+				if err != nil {
+					t.Errorf("ClaimActivationDispatch error: %v", err)
+					return
+				}
+				if res.Claimed {
+					claimed.Add(1)
+				} else if res.DuplicateCycle && res.ExistingLog != nil {
+					dup.Add(1)
+				}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		if claimed.Load() != 1 || dup.Load() != n-1 {
+			t.Fatalf("cross-boundary concurrent claim: claimed=%d dup=%d, want 1/%d", claimed.Load(), dup.Load(), n-1)
+		}
+	})
+
+	t.Run("TrialHoldAndReadOnlyAuthorityErrorsExposeHTTPStatus", func(t *testing.T) {
+		clk := newFakeClock(baseNow)
+		repo := newTestExtCodexRepo(t, true)
+		var coded interface{ HTTPStatus() int }
+
+		// 1. 启动写冻结 -> 503 + 包含 trial_hold/write_frozen
+		auth := newDefaultFakeAuthority(func(_ context.Context, _ cpaext.ManagementRequest) (cpaext.ManagementResponse, error) {
+			return jsonResp(http.StatusOK, nil), nil
+		})
+		svc := New(Config{Authority: auth, Store: repo, Now: clk.Now, Sleep: clk.Sleep})
+
+		middleware.EngageProcessStartupWriteFreeze()
+		_, err := svc.SaveSettings(ctx, DefaultActivationSettings("srv-codex-1"), "sess")
+		middleware.ReleaseProcessStartupWriteFreeze()
+		if err == nil || !errors.As(err, &coded) || coded.HTTPStatus() != http.StatusServiceUnavailable {
+			t.Fatalf("write freeze SaveSettings err = %v, want HTTPStatus 503", err)
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), "trial_hold") {
+			t.Fatalf("write freeze error should contain trial_hold, got %q", err.Error())
+		}
+
+		// 2. 只读原因映射：server_id_mismatch -> 409, trial_hold_uninitialized -> 503, 常规只读 -> 403
+		for _, tc := range []struct {
+			reason     string
+			wantStatus int
+		}{
+			{reason: cpaext.TrialHoldUninitializedStatus, wantStatus: http.StatusServiceUnavailable},
+			{reason: cpaext.ReasonTrialHoldActive, wantStatus: http.StatusServiceUnavailable},
+			{reason: cpaext.ReasonServerIDMismatch, wantStatus: http.StatusConflict},
+			{reason: cpaext.ReasonIdentityNotPersisted, wantStatus: http.StatusConflict},
+			{reason: cpaext.ReasonInstallationIncomplete, wantStatus: http.StatusPreconditionRequired},
+			{reason: cpaext.ReasonExtensionsUnsupported, wantStatus: http.StatusNotImplemented},
+			{reason: "custom_readonly_policy", wantStatus: http.StatusForbidden},
+		} {
+			auth.mu.Lock()
+			auth.snapshot.Writable = false
+			auth.snapshot.ReadOnlyReason = tc.reason
+			auth.mu.Unlock()
+			_, roErr := svc.SaveSettings(ctx, DefaultActivationSettings("srv-codex-1"), "sess")
+			if roErr == nil || !errors.As(roErr, &coded) || coded.HTTPStatus() != tc.wantStatus {
+				t.Fatalf("reason=%q err=%v, want HTTPStatus %d", tc.reason, roErr, tc.wantStatus)
+			}
+		}
+	})
+}

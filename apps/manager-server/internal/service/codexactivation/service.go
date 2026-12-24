@@ -57,6 +57,61 @@ var (
 	_ codexcontract.ActivationService = (*Service)(nil)
 )
 
+// httpStatusError 为服务层错误携带精确 HTTP 状态码，供 extcodex HTTP 控制器准确映射（503/403/409/428/501）。
+type httpStatusError struct {
+	status int
+	msg    string
+}
+
+func (e *httpStatusError) Error() string   { return e.msg }
+func (e *httpStatusError) HTTPStatus() int { return e.status }
+
+var (
+	// ErrTrialHoldUninitialized 表示 Wave 2 表在 60s Trial Hold 写冻结期尚未初始化。
+	ErrTrialHoldUninitialized error = &httpStatusError{
+		status: http.StatusServiceUnavailable,
+		msg:    "codexactivation: wave2 schema uninitialized (" + cpaext.TrialHoldUninitializedStatus + ")",
+	}
+	// ErrWriteFrozen 表示当前处于 60s Trial Hold 或启动写冻结，禁止写入。
+	ErrWriteFrozen error = &httpStatusError{
+		status: http.StatusServiceUnavailable,
+		msg:    "codexactivation: writes suspended (write_frozen during trial_hold)",
+	}
+)
+
+func readOnlyAuthorityError(reason string) error {
+	trimmed := strings.TrimSpace(reason)
+	switch trimmed {
+	case cpaext.TrialHoldUninitializedStatus:
+		return ErrTrialHoldUninitialized
+	case cpaext.ReasonTrialHoldActive:
+		return ErrWriteFrozen
+	case cpaext.ReasonInstallationIncomplete:
+		return &httpStatusError{
+			status: http.StatusPreconditionRequired,
+			msg:    "codexactivation: gateway authority is read-only (" + trimmed + ")",
+		}
+	case cpaext.ReasonIdentityNotPersisted, cpaext.ReasonServerIDMismatch:
+		return &httpStatusError{
+			status: http.StatusConflict,
+			msg:    "codexactivation: gateway authority is read-only (" + trimmed + ")",
+		}
+	case cpaext.ReasonExtensionsUnsupported:
+		return &httpStatusError{
+			status: http.StatusNotImplemented,
+			msg:    "codexactivation: gateway authority is read-only (" + trimmed + ")",
+		}
+	default:
+		if trimmed == "" {
+			trimmed = "read_only"
+		}
+		return &httpStatusError{
+			status: http.StatusForbidden,
+			msg:    "codexactivation: gateway authority is read-only (" + trimmed + ")",
+		}
+	}
+}
+
 // Config 配置 Codex Plus 5h 智能激活服务。
 type Config struct {
 	Authority                 cpaext.GatewayExtensionAuthority
@@ -288,7 +343,7 @@ func (s *Service) SaveSettings(ctx context.Context, settings codexcontract.Activ
 		return codexcontract.ActivationSettings{}, err
 	}
 	if trialHold {
-		return codexcontract.ActivationSettings{}, errors.New("codexactivation: wave2 schema uninitialized during trial hold")
+		return codexcontract.ActivationSettings{}, ErrTrialHoldUninitialized
 	}
 	normalized.PolicyRev = existing.PolicyRev + 1
 	normalized.UpdatedAtMS = s.now().UTC().UnixMilli()
@@ -460,7 +515,7 @@ func (s *Service) SaveAccountPolicy(ctx context.Context, policy codexcontract.Ac
 		return codexcontract.AccountPolicy{}, err
 	}
 	if trialHold {
-		return codexcontract.AccountPolicy{}, errors.New("codexactivation: wave2 schema uninitialized during trial hold")
+		return codexcontract.AccountPolicy{}, ErrTrialHoldUninitialized
 	}
 	policy.PolicyRev = existing.PolicyRev + 1
 	policy.UpdatedAtMS = s.now().UTC().UnixMilli()
@@ -745,12 +800,18 @@ func (s *Service) RunSchedulerTick(ctx context.Context) {
 		policyMap[p.AccountID] = p
 	}
 
-	// 1. 优先对账已有 uncertain 记录（仅查原 run_id 与只读 quota-read，即使总停也可安全完成只读对账）。
+	// 1. 优先对账已有 uncertain / 崩溃遗留 dispatching 记录（仅查原 run_id 与只读 quota-read，即使总停也可安全完成只读对账）。
 	uncertainLogs, _, err := s.store.ListUncertainActivationLogs(ctx, snap.ServerID, 50)
 	if err == nil {
 		for _, uLog := range uncertainLogs {
 			if ctx.Err() != nil {
 				return
+			}
+			// 若是本进程/同实例刚抢占不足 60s 的 dispatching 记录，避免干扰正在进行的单次网络调用；
+			// 超过 60s 仍停留 dispatching 的视为崩溃孤儿，按原 run_id 只读对账收敛。
+			if uLog.Status == codexcontract.ActivationStatusDispatching &&
+				s.now().UTC().UnixMilli()-uLog.UpdatedAtMS < int64(time.Minute/time.Millisecond) {
+				continue
 			}
 			t := targetMap[uLog.AccountID]
 			if t.TargetID == "" {
@@ -1773,7 +1834,7 @@ func (s *Service) resolveReadServerID(ctx context.Context) (serverID string, uns
 
 func (s *Service) requireWritableAuthority(ctx context.Context) (cpaext.AuthoritySnapshot, error) {
 	if middleware.IsProcessStartupWriteFreezeActive() || middleware.IsProcessTrialHoldActive() {
-		return cpaext.AuthoritySnapshot{}, errors.New("codexactivation: writes suspended during trial hold")
+		return cpaext.AuthoritySnapshot{}, ErrWriteFrozen
 	}
 	if s.authority == nil {
 		return cpaext.AuthoritySnapshot{}, cpaext.ErrAuthorityNotConfigured
@@ -1783,7 +1844,7 @@ func (s *Service) requireWritableAuthority(ctx context.Context) (cpaext.Authorit
 		return cpaext.AuthoritySnapshot{}, err
 	}
 	if !snap.Writable {
-		return snap, fmt.Errorf("codexactivation: gateway authority is read-only (%s)", snap.ReadOnlyReason)
+		return snap, readOnlyAuthorityError(snap.ReadOnlyReason)
 	}
 	if snap.ServerID == "" {
 		return snap, cpaext.ErrIdentityNotPersisted

@@ -265,21 +265,28 @@ func TestWave2ActiveTrafficIsolatedFromBusinessUsageAndHandler(t *testing.T) {
 	mgr := NewManager(testConfig(t, "auto"), db)
 	sink := &captureObservationSink{}
 	handler := &recordingUsageHandler{}
+	var passiveCallbacks int
 	mgr.SetObservationSink(sink)
 	mgr.SetUsageEventHandler(handler)
 	mgr.SetObservationServerIDResolver(func() string { return "srv-wave2" })
+	mgr.SetPassiveObservationHandler(func(_ context.Context, _ codexcontract.ResponseObservationRecord) {
+		passiveCallbacks++
+	})
 
 	if err := mgr.processItemsForRunWithOutcome(context.Background(), RuntimeConfig{}, []string{activationPayload, probePayload}, "src-1", "http", false, nil); err != nil {
 		t.Fatalf("processItemsForRunWithOutcome: %v", err)
 	}
 
-	// 主业务 usage_events 表必须 0 条，UsageEventHandler 必须 0 次触发。
+	// 主业务 usage_events 表必须 0 条，UsageEventHandler 必须 0 次触发，被动降智回调必须 0 次触发。
 	count, _, err := db.Counts(context.Background())
 	if err != nil || count != 0 {
 		t.Fatalf("active traffic polluted usage_events: count=%d err=%v", count, err)
 	}
 	if len(handler.events) != 0 {
 		t.Fatalf("active traffic reached HandleUsageEvents: len=%d", len(handler.events))
+	}
+	if passiveCallbacks != 0 {
+		t.Fatalf("active activation/probe traffic must NOT trigger passive observation callback; got %d", passiveCallbacks)
 	}
 
 	// 主动成本表必须准确记录 2 条（activation + probe），且 probe 的 response_observation 也已落表。

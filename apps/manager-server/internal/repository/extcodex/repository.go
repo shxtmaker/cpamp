@@ -15,6 +15,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/codexcontract"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaext"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/sqliteutil"
 	modernsqlite "modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
@@ -26,12 +27,26 @@ const (
 	immediateTxBaseBackoff = 4 * time.Millisecond
 )
 
+type statusCodedError struct {
+	code int
+	msg  string
+}
+
+func (e *statusCodedError) Error() string   { return e.msg }
+func (e *statusCodedError) HTTPStatus() int { return e.code }
+
 var (
 	// ErrTrialHoldUninitialized 表示 Wave 2 扩展表尚未初始化（60s Trial Hold 写冻结期）。
-	ErrTrialHoldUninitialized = errors.New("extcodex: ext_cpa wave2 tables not initialized (trial hold)")
+	ErrTrialHoldUninitialized error = &statusCodedError{
+		code: 503,
+		msg:  "extcodex: ext_cpa wave2 tables not initialized (" + cpaext.TrialHoldUninitializedStatus + ")",
+	}
 
 	// ErrWriteFrozen 表示当前进程处于 60s Trial Hold 或启动写冻结，禁止写入。
-	ErrWriteFrozen = errors.New("extcodex: ext_cpa wave2 writes are frozen during trial hold")
+	ErrWriteFrozen error = &statusCodedError{
+		code: 503,
+		msg:  "extcodex: ext_cpa wave2 writes are write_frozen during trial_hold",
+	}
 
 	errExplicitRollback = errors.New("extcodex: explicit rollback")
 )
@@ -478,6 +493,26 @@ func (r *Repository) ClaimActivationDispatch(ctx context.Context, input codexcon
 
 	var res codexcontract.ClaimActivationDispatchResult
 	txErr := r.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		// 0. 原子拦截该账号尚未收敛的 dispatching / uncertain 飞行任务，防止跨 5h 墙钟桶边界并发重发新 run_id。
+		if unresolved, uErr := queryUnresolvedActivationLogConn(ctx, conn, entry.ServerID, entry.AccountID); uErr == nil {
+			existingCopy := unresolved
+			var curUsed int
+			_ = conn.QueryRowContext(ctx,
+				`SELECT used_count FROM ext_cpa_task_budgets
+				 WHERE server_id = ? AND task_kind = 'activation' AND target_id = ? AND bucket_key = ?`,
+				entry.ServerID, entry.AccountID, input.DailyBucket,
+			).Scan(&curUsed)
+			res = codexcontract.ClaimActivationDispatchResult{
+				Claimed:        false,
+				DuplicateCycle: true,
+				DailyUsed:      curUsed,
+				ExistingLog:    &existingCopy,
+			}
+			return errExplicitRollback
+		} else if !errors.Is(uErr, sql.ErrNoRows) {
+			return uErr
+		}
+
 		// 1. 检查日预算
 		var usedCount, storedLimit int
 		budgetErr := conn.QueryRowContext(ctx,
@@ -734,6 +769,7 @@ func (r *Repository) ListUncertainActivationLogs(ctx context.Context, serverID s
 	if limit <= 0 {
 		limit = defaultQueryLimit
 	}
+	// 同时返回 status='uncertain' 与崩溃遗留的 status='dispatching' 记录，确保均能按原 run_id 对账收敛，绝不新发 run_id。
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT log_id, server_id, billing_domain, account_id, workspace_id, window_scope, cycle_bucket,
 		        dedupe_key, run_id, step_id, trigger_source, schedule_mode, window_state, status,
@@ -741,10 +777,10 @@ func (r *Repository) ListUncertainActivationLogs(ctx context.Context, serverID s
 		        confirmed_reset_at_ms, weekly_used_percent, latency_ms, input_tokens, output_tokens,
 		        created_at_ms, updated_at_ms
 		 FROM ext_cpa_codex_activation_logs
-		 WHERE server_id = ? AND status = ?
+		 WHERE server_id = ? AND status IN (?, ?)
 		 ORDER BY created_at_ms ASC, log_id ASC
 		 LIMIT ?`,
-		serverID, codexcontract.ActivationStatusUncertain, limit,
+		serverID, codexcontract.ActivationStatusUncertain, codexcontract.ActivationStatusDispatching, limit,
 	)
 	if err != nil {
 		return nil, false, err
@@ -1334,6 +1370,22 @@ func queryActivationLogByDedupeConn(ctx context.Context, conn *sql.Conn, serverI
 		 WHERE server_id = ? AND dedupe_key = ?
 		 LIMIT 1`,
 		serverID, dedupeKey,
+	)
+	return scanActivationLog(row)
+}
+
+func queryUnresolvedActivationLogConn(ctx context.Context, conn *sql.Conn, serverID, accountID string) (codexcontract.ActivationLog, error) {
+	row := conn.QueryRowContext(ctx,
+		`SELECT log_id, server_id, billing_domain, account_id, workspace_id, window_scope, cycle_bucket,
+		        dedupe_key, run_id, step_id, trigger_source, schedule_mode, window_state, status,
+		        skip_reason, error_code, error_message, observed_used_percent, observed_reset_at_ms,
+		        confirmed_reset_at_ms, weekly_used_percent, latency_ms, input_tokens, output_tokens,
+		        created_at_ms, updated_at_ms
+		 FROM ext_cpa_codex_activation_logs
+		 WHERE server_id = ? AND account_id = ? AND status IN (?, ?)
+		 ORDER BY created_at_ms DESC, log_id DESC
+		 LIMIT 1`,
+		serverID, accountID, codexcontract.ActivationStatusDispatching, codexcontract.ActivationStatusUncertain,
 	)
 	return scanActivationLog(row)
 }
