@@ -32,7 +32,7 @@ import {
   type AuthJsonFilePayload,
   type AuthJsonInputType,
 } from '@/features/authFiles/sessionAuthConverter';
-import { isRuntimeOnlyAuthFile } from '@/features/authFiles/constants';
+import { isNonRefreshableAuthFile, isRuntimeOnlyAuthFile } from '@/features/authFiles/constants';
 import {
   getAuthFileNameFromSelectionKey,
   getAuthFilePatchTarget,
@@ -1793,6 +1793,13 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
 
   const handleCredentialRefresh = useCallback(
     async (item: AuthFileItem) => {
+      if (isNonRefreshableAuthFile(item)) {
+        showNotification(
+          '静态 PAT / 订阅 API Key 不可自动或手动刷新（零上游刷新请求），到期后请通过离线导入轮换凭据。',
+          'info'
+        );
+        return;
+      }
       const operationKey = getAuthFileSelectionKey(item);
       if (!operationKey || credentialRefreshPendingRef.current.has(operationKey)) return;
 
