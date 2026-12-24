@@ -23,6 +23,12 @@ import type {
   ExtensionReadStatus,
   GroupPolicyResponse,
   GroupPolicySaveRequest,
+  OAuthExtensionCallbackRequest,
+  OAuthExtensionChannelsResponse,
+  OAuthExtensionImportRequest,
+  OAuthExtensionImportResponse,
+  OAuthExtensionSession,
+  OAuthExtensionSessionCreateRequest,
   ProviderQuotaConfig,
   ProviderQuotaQueryRequest,
   ProviderQuotaQueryResponse,
@@ -885,6 +891,147 @@ export const extensionsApi = {
         status: response.data?.status ?? 'ok',
         items: Array.isArray(response.data?.items) ? response.data.items : [],
       };
+    });
+  },
+
+  // =========================================================================
+  // Wave 3: 受控双模 OAuth 会话与离线 PAT/CLI JSON 导入扩展 API（禁走 /v0 回退）
+  // =========================================================================
+
+  getOAuthExtensionChannels: async (
+    managerServiceBase: string,
+    managementKey?: string,
+    signal?: AbortSignal
+  ): Promise<OAuthExtensionChannelsResponse> => {
+    if (isPanelLiteBuild()) {
+      return {
+        status: 'unsupported',
+        supported: false,
+        writable: false,
+        channels: {},
+      };
+    }
+    const url = buildExtensionUrl(managerServiceBase, '/oauth/channels');
+    try {
+      const response = await axios.get<OAuthExtensionChannelsResponse>(
+        url,
+        makeAxiosConfig(url, managementKey, { signal })
+      );
+      const data = response.data;
+      return {
+        status: data?.status ?? 'ok',
+        supported: Boolean(data?.supported),
+        writable: Boolean(data?.writable),
+        read_only_reason: data?.read_only_reason,
+        server_id: data?.server_id,
+        boot_id: data?.boot_id,
+        connection_epoch: data?.connection_epoch,
+        channels: isRecord(data?.channels) ? data.channels : {},
+      };
+    } catch (error) {
+      const normalized = toExtensionsApiError(error);
+      if (normalized.status === 404 || normalized.status === 501) {
+        return {
+          status: 'unsupported',
+          supported: false,
+          writable: false,
+          channels: {},
+        };
+      }
+      throw normalized;
+    }
+  },
+
+  createOAuthExtensionSession: async (
+    managerServiceBase: string,
+    managementKey: string | undefined,
+    payload: OAuthExtensionSessionCreateRequest,
+    signal?: AbortSignal
+  ): Promise<OAuthExtensionSession> => {
+    const url = buildExtensionUrl(managerServiceBase, '/oauth/sessions');
+    return runRequest(async () => {
+      const response = await axios.post<OAuthExtensionSession>(
+        url,
+        payload,
+        makeAxiosConfig(url, managementKey, { signal })
+      );
+      return response.data;
+    });
+  },
+
+  getOAuthExtensionSession: async (
+    managerServiceBase: string,
+    managementKey: string | undefined,
+    sessionId: string,
+    signal?: AbortSignal
+  ): Promise<OAuthExtensionSession> => {
+    const url = buildExtensionUrl(
+      managerServiceBase,
+      `/oauth/sessions/${encodeURIComponent(sessionId)}`
+    );
+    return runRequest(async () => {
+      const response = await axios.get<OAuthExtensionSession>(
+        url,
+        makeAxiosConfig(url, managementKey, { signal })
+      );
+      return response.data;
+    });
+  },
+
+  submitOAuthExtensionCallback: async (
+    managerServiceBase: string,
+    managementKey: string | undefined,
+    sessionId: string,
+    payload: OAuthExtensionCallbackRequest,
+    signal?: AbortSignal
+  ): Promise<OAuthExtensionSession> => {
+    const url = buildExtensionUrl(
+      managerServiceBase,
+      `/oauth/sessions/${encodeURIComponent(sessionId)}/callback`
+    );
+    return runRequest(async () => {
+      const response = await axios.post<OAuthExtensionSession>(
+        url,
+        payload,
+        makeAxiosConfig(url, managementKey, { signal })
+      );
+      return response.data;
+    });
+  },
+
+  cancelOAuthExtensionSession: async (
+    managerServiceBase: string,
+    managementKey: string | undefined,
+    sessionId: string,
+    signal?: AbortSignal
+  ): Promise<OAuthExtensionSession> => {
+    const url = buildExtensionUrl(
+      managerServiceBase,
+      `/oauth/sessions/${encodeURIComponent(sessionId)}`
+    );
+    return runRequest(async () => {
+      const response = await axios.delete<OAuthExtensionSession>(
+        url,
+        makeAxiosConfig(url, managementKey, { signal })
+      );
+      return response.data;
+    });
+  },
+
+  importOAuthExtensionCredential: async (
+    managerServiceBase: string,
+    managementKey: string | undefined,
+    payload: OAuthExtensionImportRequest,
+    signal?: AbortSignal
+  ): Promise<OAuthExtensionImportResponse> => {
+    const url = buildExtensionUrl(managerServiceBase, '/oauth/import');
+    return runRequest(async () => {
+      const response = await axios.post<OAuthExtensionImportResponse>(
+        url,
+        payload,
+        makeAxiosConfig(url, managementKey, { signal })
+      );
+      return response.data;
     });
   },
 };

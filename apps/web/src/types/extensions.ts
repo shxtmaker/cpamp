@@ -8,20 +8,70 @@ export type ExtensionCapabilityKey =
   | 'runtime_lease_v1'
   | 'quota_read_v1'
   | 'diagnostic_run_v1'
-  | 'key_headers_v1';
+  | 'key_headers_v1'
+  | 'oauth_extensions_v1';
 
 export type ExtensionReadStatus = 'ok' | 'trial_hold_uninitialized' | 'unsupported';
 
+export type OAuthCapabilityDimension =
+  | 'login'
+  | 'import'
+  | 'refresh'
+  | 'models'
+  | 'inference'
+  | 'streaming'
+  | 'quota'
+  | 'groupable';
+
+export type OAuthCapabilityStatus = 'verified' | 'unverified' | 'unsupported';
+
+export type SubscriptionChannelId =
+  | 'qoder-cn'
+  | 'qoder-global'
+  | 'qwencode'
+  | 'glm-coding'
+  | 'workbuddy-cn'
+  | 'workbuddy-global'
+  | 'codebuddy-cn'
+  | 'trae-cn';
+
+export const SUBSCRIPTION_CHANNEL_IDS: readonly SubscriptionChannelId[] = [
+  'qoder-cn',
+  'qoder-global',
+  'qwencode',
+  'glm-coding',
+  'workbuddy-cn',
+  'workbuddy-global',
+  'codebuddy-cn',
+  'trae-cn',
+] as const;
+
+export const OAUTH_CAPABILITY_DIMENSIONS: readonly OAuthCapabilityDimension[] = [
+  'login',
+  'import',
+  'refresh',
+  'models',
+  'inference',
+  'streaming',
+  'quota',
+  'groupable',
+] as const;
+
 export interface OAuthChannelCapability {
-  login: string;
-  import: string;
-  refresh: string;
-  models: string;
-  inference: string;
-  streaming: string;
-  quota: string;
-  groupable: string;
-  region?: string;
+  login: OAuthCapabilityStatus | string;
+  import: OAuthCapabilityStatus | string;
+  refresh: OAuthCapabilityStatus | string;
+  models: OAuthCapabilityStatus | string;
+  inference: OAuthCapabilityStatus | string;
+  streaming: OAuthCapabilityStatus | string;
+  quota: OAuthCapabilityStatus | string;
+  groupable: OAuthCapabilityStatus | string;
+  region?: 'cn' | 'global' | string;
+  display_name?: string;
+  flows?: Array<'browser' | 'device' | 'client_credentials' | string>;
+  import_modes?: Array<'pat' | 'api_key' | 'cli_json' | 'token_json' | 'client_credentials' | string>;
+  requires_enterprise_host?: boolean;
+  notes?: string;
   evidence_source?: string;
 }
 
@@ -647,4 +697,112 @@ export interface CodexCoverageWindowRecord {
 export interface CodexCoverageResponse {
   status: ExtensionReadStatus;
   items: CodexCoverageWindowRecord[];
+}
+
+// =============================================================================
+// Wave 3: 受控双模 OAuth 会话、离线凭据导入与 8 区域订阅能力矩阵契约类型
+// =============================================================================
+
+export type OAuthExtensionFlow = 'browser' | 'device' | 'client_credentials';
+
+export type OAuthExtensionImportMode =
+  | 'pat'
+  | 'api_key'
+  | 'cli_json'
+  | 'token_json'
+  | 'client_credentials';
+
+export type OAuthExtensionSessionStatus =
+  | 'pending'
+  | 'polling'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'expired';
+
+export interface OAuthExtensionSessionCreateRequest {
+  provider: SubscriptionChannelId | string;
+  flow?: OAuthExtensionFlow;
+  proxy_url?: string;
+  custom_host?: string;
+  allowed_hosts?: string[];
+  client_id?: string;
+  client_secret?: string;
+  target_auth_id?: string;
+  label?: string;
+  prefix?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface OAuthExtensionSession {
+  session_id: string;
+  provider: SubscriptionChannelId | string;
+  region?: 'cn' | 'global' | string;
+  flow: OAuthExtensionFlow | string;
+  status: OAuthExtensionSessionStatus;
+  auth_url?: string;
+  redirect_uri?: string;
+  state?: string;
+  user_code?: string;
+  verification_uri?: string;
+  verification_uri_complete?: string;
+  poll_interval_sec?: number;
+  expires_at_ms: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+  auth_id?: string;
+  file_name?: string;
+  account_label?: string;
+  error_code?: string;
+  error_message?: string;
+  connection_epoch?: number;
+  server_id?: string;
+  boot_id?: string;
+}
+
+export interface OAuthExtensionCallbackRequest {
+  callback_url: string;
+  code?: string;
+  state?: string;
+}
+
+export interface OAuthExtensionImportRequest {
+  provider: SubscriptionChannelId | string;
+  mode: OAuthExtensionImportMode;
+  token?: string;
+  raw_json?: string;
+  client_id?: string;
+  client_secret?: string;
+  custom_host?: string;
+  allowed_hosts?: string[];
+  proxy_url?: string;
+  label?: string;
+  prefix?: string;
+  target_auth_id?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface OAuthExtensionImportResponse {
+  status: string;
+  provider: SubscriptionChannelId | string;
+  region?: 'cn' | 'global' | string;
+  auth_id: string;
+  file_name?: string;
+  account_label?: string;
+  auth_kind?: string;
+  non_refreshable: boolean;
+  shadow_reconciliation?: Record<string, unknown>;
+  server_id?: string;
+  boot_id?: string;
+}
+
+export interface OAuthExtensionChannelsResponse {
+  status: ExtensionReadStatus;
+  supported: boolean;
+  writable: boolean;
+  read_only_reason?: string;
+  server_id?: string;
+  boot_id?: string;
+  connection_epoch?: number;
+  channels: Record<string, OAuthChannelCapability>;
 }

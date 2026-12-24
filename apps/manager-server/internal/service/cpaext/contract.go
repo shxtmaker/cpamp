@@ -21,6 +21,9 @@ const (
 	// HeaderClientSession isolates per-browser-tab OAuth and long-running task ownership.
 	HeaderClientSession = "X-CPAMP-Client-Session"
 
+	// HeaderConnectionEpoch propagates Manager's monotonic connection epoch to CPA OAuth sessions.
+	HeaderConnectionEpoch = "X-CPAMP-Connection-Epoch"
+
 	// HeaderWriterEpoch, HeaderSlotRevision, and HeaderBootID carry lease concurrency headers.
 	HeaderWriterEpoch  = "X-CPA-Writer-Epoch"
 	HeaderSlotRevision = "X-CPA-Slot-Revision"
@@ -31,11 +34,12 @@ const (
 	TrialHoldUninitializedStatus = "trial_hold_uninitialized"
 
 	// Capability keys mirrored from CLIProxyAPI /v8/management/extensions/capabilities.
-	CapGroupRoutingV1  = "group_routing_v1"
-	CapRuntimeLeaseV1  = "runtime_lease_v1"
-	CapQuotaReadV1     = "quota_read_v1"
-	CapDiagnosticRunV1 = "diagnostic_run_v1"
-	CapKeyHeadersV1    = "key_headers_v1"
+	CapGroupRoutingV1    = "group_routing_v1"
+	CapRuntimeLeaseV1    = "runtime_lease_v1"
+	CapQuotaReadV1       = "quota_read_v1"
+	CapDiagnosticRunV1   = "diagnostic_run_v1"
+	CapKeyHeadersV1      = "key_headers_v1"
+	CapOAuthExtensionsV1 = "oauth_extensions_v1"
 )
 
 // AuthoritySnapshot captures one consistent point-in-time gateway authority state.
@@ -93,18 +97,23 @@ type GatewayExtensionAuthority interface {
 	WriteAllowed(ctx context.Context) (bool, string)
 }
 
-// OAuthChannelCapabilityDTO mirrors CPA OAuth channel capability flags.
+// OAuthChannelCapabilityDTO mirrors CPA 8-dimensional OAuth channel capability flags.
 type OAuthChannelCapabilityDTO struct {
-	Login          string `json:"login"`
-	Import         string `json:"import"`
-	Refresh        string `json:"refresh"`
-	Models         string `json:"models"`
-	Inference      string `json:"inference"`
-	Streaming      string `json:"streaming"`
-	Quota          string `json:"quota"`
-	Groupable      string `json:"groupable"`
-	Region         string `json:"region,omitempty"`
-	EvidenceSource string `json:"evidence_source,omitempty"`
+	Login                  string   `json:"login"`
+	Import                 string   `json:"import"`
+	Refresh                string   `json:"refresh"`
+	Models                 string   `json:"models"`
+	Inference              string   `json:"inference"`
+	Streaming              string   `json:"streaming"`
+	Quota                  string   `json:"quota"`
+	Groupable              string   `json:"groupable"`
+	Region                 string   `json:"region,omitempty"`
+	DisplayName            string   `json:"display_name,omitempty"`
+	Flows                  []string `json:"flows,omitempty"`
+	ImportModes            []string `json:"import_modes,omitempty"`
+	RequiresEnterpriseHost bool     `json:"requires_enterprise_host,omitempty"`
+	Notes                  string   `json:"notes,omitempty"`
+	EvidenceSource         string   `json:"evidence_source,omitempty"`
 }
 
 // CapabilitiesDTO mirrors CPA GET /v8/management/extensions/capabilities.

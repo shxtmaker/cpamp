@@ -49,6 +49,7 @@ type Router struct {
 	QuotaHandler   http.Handler
 	RoutingHandler http.Handler
 	CodexHandler   http.Handler
+	OAuthHandler   http.Handler
 }
 
 // ServeSubpath dispatches a request already authenticated by fresh.go or
@@ -91,6 +92,12 @@ func (rt *Router) ServeSubpath(w http.ResponseWriter, r *http.Request, subpath s
 	case clean == "codex" || strings.HasPrefix(clean, "codex/"):
 		if rt != nil && rt.CodexHandler != nil {
 			rt.CodexHandler.ServeHTTP(w, req)
+			return
+		}
+		writeNotImplemented(w, clean)
+	case clean == "oauth" || strings.HasPrefix(clean, "oauth/"):
+		if rt != nil && rt.OAuthHandler != nil {
+			rt.OAuthHandler.ServeHTTP(w, req)
 			return
 		}
 		writeNotImplemented(w, clean)

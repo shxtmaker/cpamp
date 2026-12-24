@@ -13,6 +13,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
 	extcodexctrl "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/extcodex"
+	extoauthctrl "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/extoauth"
 	extquotactrl "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/extquota"
 	extroutingctrl "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/extrouting"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/extmount"
@@ -29,6 +30,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/extrouting"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeyapply"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/providerquota"
+	subadapters "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/providerquota/adapters"
 )
 
 // extensionServices 封装 Wave 1/Wave 2 扩展后台服务集合，统一由 fresh 与 upgrade 服务器管理启停生命周期。
@@ -122,6 +124,7 @@ func buildExtensionRouter(
 			vault = v
 		}
 	}
+	subadapters.RegisterAll(authority)
 	quotaSvc := providerquota.NewService(authority, quotaRepo, vault, providerquota.ServiceOptions{
 		WriterID: writerID,
 	})
@@ -141,6 +144,7 @@ func buildExtensionRouter(
 		SlotReader: quotaRepo,
 	})
 	codexHandler := extcodexctrl.NewHandler(authority, activationSvc, probeSvc)
+	oauthHandler := extoauthctrl.NewHandler(authority)
 
 	if collectorMgr != nil {
 		collectorMgr.SetObservationSink(codexRepo)
@@ -152,6 +156,7 @@ func buildExtensionRouter(
 		QuotaHandler:   quotaHandler,
 		RoutingHandler: routingHandler,
 		CodexHandler:   codexHandler,
+		OAuthHandler:   oauthHandler,
 	}, &extensionServices{
 		quota:      quotaSvc,
 		activation: activationSvc,
