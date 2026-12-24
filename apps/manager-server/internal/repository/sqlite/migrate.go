@@ -1620,6 +1620,9 @@ func Migrate(db *sql.DB) error {
 	if err := ensureModelPriceColumns(db); err != nil {
 		return err
 	}
+	if err := MigrateExtCPAWave1(db); err != nil {
+		return err
+	}
 	return writeSchemaCompatibility(db, minimum)
 }
 

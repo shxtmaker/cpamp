@@ -130,6 +130,7 @@ export interface ModelAlias {
 }
 
 export interface ApiKeyEntry {
+  id?: string;
   apiKey: string;
   weight?: number;
   proxyUrl?: string;
@@ -174,6 +175,7 @@ export interface ProviderV8GroupSource {
 }
 
 export interface GeminiKeyConfig {
+  id?: string;
   name?: string;
   apiKey: string;
   priority?: number;
@@ -190,6 +192,7 @@ export interface GeminiKeyConfig {
 }
 
 export interface ProviderKeyConfig {
+  id?: string;
   name?: string;
   apiKey: string;
   priority?: number;
@@ -216,6 +219,7 @@ export interface ProviderKeyConfig {
 }
 
 export interface OpenAIProviderConfig {
+  id?: string;
   name: string;
   prefix?: string;
   baseUrl: string;

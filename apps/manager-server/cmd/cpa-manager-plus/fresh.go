@@ -19,6 +19,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/freshbootstrap"
 	healthcontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/health"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/upgradewizard"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/extmount"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/fullweb"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/requestbody"
@@ -208,6 +209,7 @@ type freshApplication struct {
 	keyApply           *freshkeyapply.Service
 	updates            *updatecheck.Service
 	gatewayConfig      *freshconfig.Service
+	extRouter          *extmount.Router
 	// pluginCapability is the short-lived proof behind X-CPA-SUPPORT-PLUGIN.
 	// It is nil until the application knows which connection it serves.
 	pluginCapability *pluginCapabilityProbe
@@ -1427,6 +1429,8 @@ func (a *freshApplication) canonicalAPI(w http.ResponseWriter, r *http.Request) 
 	switch {
 	case resource == "gateway/config" || strings.HasPrefix(resource, "gateway/config/"):
 		a.gatewayConfiguration(w, r, strings.TrimPrefix(strings.TrimPrefix(resource, "gateway/config"), "/"))
+	case resource == "extensions" || strings.HasPrefix(resource, "extensions/"):
+		a.serveExtensions(w, r, op, strings.TrimPrefix(strings.TrimPrefix(resource, "extensions"), "/"))
 	case resource == "plugins/runtime" || strings.HasPrefix(resource, "plugins/runtime/"):
 		a.pluginRuntime(w, r, strings.TrimPrefix(strings.TrimPrefix(resource, "plugins/runtime"), "/"))
 	case resource == "plugins/store-source":

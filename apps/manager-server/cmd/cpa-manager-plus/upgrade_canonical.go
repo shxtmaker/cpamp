@@ -19,6 +19,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/routing"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/upgradesurface"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/extmount"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/fullweb"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/requestbody"
@@ -63,6 +64,7 @@ type upgradeCanonicalServer struct {
 	runtimeJournal     *freshRuntimeJournal
 	updates            *updatecheck.Service
 	configService      *upgradeConfigService
+	extRouter          *extmount.Router
 	runtimeLifecycleMu runtimeLifecycleMutex
 	pluginCapability   *pluginCapabilityProbe
 	managedLifecycleEpoch atomic.Uint64
@@ -678,6 +680,8 @@ func (u *upgradeCanonicalServer) serveCanonicalAPI(w http.ResponseWriter, r *htt
 		w.WriteHeader(http.StatusServiceUnavailable)
 	case resource == "gateway/config" || strings.HasPrefix(resource, "gateway/config/"):
 		u.serveGatewayConfig(w, r, resource)
+	case resource == "extensions" || strings.HasPrefix(resource, "extensions/"):
+		u.serveExtensions(w, r, op, strings.TrimPrefix(strings.TrimPrefix(resource, "extensions"), "/"))
 	case resource == "plugins/runtime" || strings.HasPrefix(resource, "plugins/runtime/"):
 		u.servePluginRuntime(w, r, resource)
 	case resource == "plugins/store-source":
