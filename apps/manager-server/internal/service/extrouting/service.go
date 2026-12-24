@@ -872,10 +872,10 @@ func resolveStrongETag(ifMatchHeader, bodyETag string) (string, error) {
 		return "", newServiceError(ErrPreconditionRequired, http.StatusPreconditionRequired, "precondition_required", "strong If-Match ETag is required")
 	}
 	if hdr != "" && isWeakOrWildcardETag(hdr) {
-		return "", newServiceError(ErrPreconditionRequired, http.StatusPreconditionRequired, "weak_etag_rejected", "weak or wildcard If-Match ETag is not permitted")
+		return "", newServiceError(ErrPreconditionFailed, http.StatusPreconditionFailed, "weak_etag_rejected", "weak or wildcard If-Match ETag is not permitted")
 	}
 	if body != "" && isWeakOrWildcardETag(body) {
-		return "", newServiceError(ErrPreconditionRequired, http.StatusPreconditionRequired, "weak_etag_rejected", "weak or wildcard ETag is not permitted")
+		return "", newServiceError(ErrPreconditionFailed, http.StatusPreconditionFailed, "weak_etag_rejected", "weak or wildcard ETag is not permitted")
 	}
 	if hdr != "" && body != "" && !etagsEquivalent(hdr, body) {
 		return "", newServiceError(ErrInvalidRequest, http.StatusBadRequest, "etag_mismatch", "If-Match header does not match body etag")

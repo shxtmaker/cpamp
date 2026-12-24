@@ -166,10 +166,14 @@ func TestHTTPHandlerMountedInExtmountRouter(t *testing.T) {
 		t.Fatalf("GET routing/group-policy = %d etag=%q body=%s", policyRec.Code, policyRec.Header().Get("ETag"), policyRec.Body.String())
 	}
 
-	// 2. Weak ETag or missing ETag rejected with 428.
+	// 2. Weak or wildcard ETag rejected with 412; missing ETag rejected with 428.
 	weakRec := serve(http.MethodPut, "routing/group-policy", "tab-1", `W/"etag-1"`, `{"provider-groups":[],"group-routing":{"enabled":false}}`)
-	if weakRec.Code != http.StatusPreconditionRequired {
-		t.Fatalf("weak If-Match = %d %s, want 428", weakRec.Code, weakRec.Body.String())
+	if weakRec.Code != http.StatusPreconditionFailed {
+		t.Fatalf("weak If-Match = %d %s, want 412", weakRec.Code, weakRec.Body.String())
+	}
+	wildcardRec := serve(http.MethodPut, "routing/group-policy", "tab-1", `*`, `{"provider-groups":[],"group-routing":{"enabled":false}}`)
+	if wildcardRec.Code != http.StatusPreconditionFailed {
+		t.Fatalf("wildcard If-Match = %d %s, want 412", wildcardRec.Code, wildcardRec.Body.String())
 	}
 	missingETagRec := serve(http.MethodPut, "routing/group-policy", "tab-1", "", `{"provider-groups":[],"group-routing":{"enabled":false}}`)
 	if missingETagRec.Code != http.StatusPreconditionRequired {
