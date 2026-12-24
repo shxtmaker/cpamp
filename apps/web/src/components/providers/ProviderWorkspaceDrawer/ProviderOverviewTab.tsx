@@ -23,8 +23,14 @@ import {
   IconModelCluster,
   IconSlidersHorizontal,
 } from '@/components/ui/icons';
+import { CodexDegradationStatusCard } from '@/components/codex/CodexDegradationStatusCard';
+import { isCodexProbeEligibleProviderKind } from '@/components/codex/codexFormatters';
 import { useNotificationStore } from '@/stores';
-import { coolingPolicyFromOverride, type ProviderQuotaSnapshot } from '@/types';
+import {
+  coolingPolicyFromOverride,
+  type CodexTargetDegradationSummary,
+  type ProviderQuotaSnapshot,
+} from '@/types';
 import { copyToClipboard } from '@/utils/clipboard';
 import { normalizeCredentialWeight } from '@/utils/credentialWeight';
 import { maskApiKey } from '@/utils/format';
@@ -57,9 +63,12 @@ export interface ProviderOverviewTabProps {
   managerServiceAvailable?: boolean;
   managerServiceBase?: string;
   quotaSnapshot?: ProviderQuotaSnapshot | null;
+  degradationSummary?: CodexTargetDegradationSummary | null;
   extensionWritable?: boolean;
   extensionTrialHold?: boolean;
   onQuotaSnapshotUpdated?: (rowKey: string, snapshot: ProviderQuotaSnapshot) => void;
+  onProbeDegradation?: (row: ProviderRow) => void;
+  onOpenDegradationReport?: (row: ProviderRow, summary: CodexTargetDegradationSummary) => void;
   onSwitchTab: (tab: ProviderDrawerTab) => void;
   onToggleEnabled?: (row: ProviderRow, enabled: boolean) => void;
 }
@@ -79,9 +88,12 @@ export function ProviderOverviewTab({
   managerServiceAvailable = false,
   managerServiceBase = '',
   quotaSnapshot = null,
+  degradationSummary = null,
   extensionWritable = false,
   extensionTrialHold = false,
   onQuotaSnapshotUpdated,
+  onProbeDegradation,
+  onOpenDegradationReport,
   onSwitchTab,
   onToggleEnabled,
 }: ProviderOverviewTabProps) {
@@ -408,6 +420,21 @@ export function ProviderOverviewTab({
           writable={extensionWritable}
           trialHold={extensionTrialHold}
           onSnapshotUpdated={onQuotaSnapshotUpdated}
+        />
+      )}
+
+      {managerServiceAvailable && isCodexProbeEligibleProviderKind(row.kind) && (
+        <CodexDegradationStatusCard
+          managerServiceAvailable={managerServiceAvailable}
+          summary={degradationSummary}
+          trialHold={extensionTrialHold}
+          writable={extensionWritable}
+          onRunProbe={onProbeDegradation ? () => onProbeDegradation(row) : undefined}
+          onOpenReport={
+            degradationSummary && onOpenDegradationReport
+              ? () => onOpenDegradationReport(row, degradationSummary)
+              : undefined
+          }
         />
       )}
 

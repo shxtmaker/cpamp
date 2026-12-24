@@ -13,6 +13,7 @@ import { Button } from '@/components/ui/Button';
 import { SelectionCheckbox } from '@/components/ui/SelectionCheckbox';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import {
+  IconActivity,
   IconBinary,
   IconCheck,
   IconCopy,
@@ -24,6 +25,8 @@ import {
   IconShield,
   IconTrash2,
 } from '@/components/ui/icons';
+import { CodexDegradationBadge } from '@/components/codex/CodexDegradationBadge';
+import { isCodexProbeEligibleProviderKind } from '@/components/codex/codexFormatters';
 import { copyToClipboard } from '@/utils/clipboard';
 import {
   resolveCompactQuotaSummary,
@@ -240,6 +243,9 @@ export function ProviderCardGrid({
   routingStrategy,
   globalDisableCooling,
   quotasByRowKey,
+  degradationsByRowKey,
+  onOpenDegradationReport,
+  onProbeDegradation,
 }: ProviderCardGridProps) {
   const { t, i18n } = useTranslation();
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -299,6 +305,9 @@ export function ProviderCardGrid({
         const quotaSnapshot = quotasByRowKey?.get(row.key) ?? null;
         const compactQuota = resolveCompactQuotaSummary(quotaSnapshot, t);
         const leaseBadge = resolveLeaseBadgeInfo(quotaSnapshot, t);
+        const degradationSummary = degradationsByRowKey?.get(row.key) ?? null;
+        const showDegradationBadge =
+          isCodexProbeEligibleProviderKind(row.kind) && Boolean(degradationSummary);
         const statusBadgeToneClass =
           statusInfo.tone === 'good'
             ? styles.badgeGood
@@ -634,6 +643,18 @@ export function ProviderCardGrid({
                     {leaseBadge.label}
                   </span>
                 ) : null}
+
+                {showDegradationBadge && degradationSummary ? (
+                  <CodexDegradationBadge
+                    compact
+                    summary={degradationSummary}
+                    onClick={
+                      degradationSummary.latest_run_id && onOpenDegradationReport
+                        ? () => onOpenDegradationReport(row, degradationSummary)
+                        : undefined
+                    }
+                  />
+                ) : null}
               </div>
 
               {row.baseUrl ? (
@@ -858,6 +879,22 @@ export function ProviderCardGrid({
               </div>
 
               <div className={styles.cardFooterRight}>
+                {isCodexProbeEligibleProviderKind(row.kind) && onProbeDegradation ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    iconOnly
+                    className={styles.cardActionButton}
+                    data-testid={`card-codex-probe-btn-${row.key}`}
+                    onClick={() => onProbeDegradation(row)}
+                    disabled={actionsDisabled}
+                    aria-label={t('codex_ext.run_single_probe', { defaultValue: 'GPT 降智双探针' })}
+                    title={t('codex_ext.run_single_probe', { defaultValue: 'GPT 降智双探针' })}
+                  >
+                    <IconActivity size={14} />
+                  </Button>
+                ) : null}
                 {onHealthCheckRow ? (
                   <Button
                     type="button"

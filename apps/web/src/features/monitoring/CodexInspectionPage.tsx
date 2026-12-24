@@ -31,6 +31,9 @@ import {
 } from '@/features/monitoring/codexInspection';
 import { Button } from '@/components/ui/Button';
 import { CodexInspectionLogsPanel } from '@/features/monitoring/components/CodexInspectionLogsPanel';
+import { CodexActivationPanel } from '@/features/monitoring/components/CodexActivationPanel';
+import { CodexDegradationConsole } from '@/features/monitoring/components/CodexDegradationConsole';
+import { isPanelLiteRuntime } from '@/components/codex';
 import { CodexInspectionResultsPanel } from '@/features/monitoring/components/CodexInspectionResultsPanel';
 import { CodexInspectionStatusPanel } from '@/features/monitoring/components/CodexInspectionStatusPanel';
 import { InspectionConfigDrawer } from '@/features/monitoring/components/InspectionConfigDrawer';
@@ -87,6 +90,8 @@ import styles from './CodexInspectionPage.module.scss';
 interface CodexInspectionPageProps {
   embedded?: boolean;
   modeControl?: ReactNode;
+  managerServiceAvailable?: boolean;
+  managerServiceBase?: string;
   onSnapshotChange?: (snapshot: CredentialInspectionSnapshot) => void;
   onCredentialsChanged?: (
     target?: CodexReauthTarget | null,
@@ -99,6 +104,8 @@ interface CodexInspectionPageProps {
 export function CodexInspectionPage({
   embedded = false,
   modeControl,
+  managerServiceAvailable = false,
+  managerServiceBase = '',
   onSnapshotChange,
   onCredentialsChanged,
   onCodexReauthStart,
@@ -180,6 +187,9 @@ export function CodexInspectionPage({
     () => initialUiStateRef.current.resultPageSize
   );
   const [codexReauthTarget, setCodexReauthTarget] = useState<CodexReauthTarget | null>(null);
+  const [workspaceTab, setWorkspaceTab] = useState<'inspection' | 'activation' | 'degradation'>(
+    'inspection'
+  );
   const logCounterRef = useRef(initialLastRun?.logs.length ?? 0);
   const sessionRef = useRef<CodexInspectionSession | null>(null);
   const activeSessionIdRef = useRef<string | null>(null);
@@ -1324,143 +1334,207 @@ export function CodexInspectionPage({
     t,
   });
 
+  const showCodexExtensions =
+    Boolean(managerServiceAvailable) && Boolean(managerServiceBase) && !isPanelLiteRuntime();
+
   return (
     <div className={styles.page} data-embedded={embedded || undefined}>
-      <CodexInspectionStatusPanel
-        statusTone={statusTone}
-        statusLabel={statusLabel}
-        lastFinishedValue={lastFinishedValue}
-        pendingActionCount={pendingActionCount}
-        summaryCards={summaryCards}
-        progress={progress}
-        progressLabel={progressLabel}
-        showProgressBar={showProgressBar}
-        runStatus={runStatus}
-        runButtonLabel={runButtonLabel}
-        executing={executing}
-        isInspectionInFlight={isInspectionInFlight}
-        runDisabled={runStatus === 'running' || executing || connectionStatus !== 'connected'}
-        configOverviewItems={configOverviewItems}
-        configOverviewTitle={t('monitoring.codex_inspection_config_overview_title')}
-        configOverviewEditLabel={t('monitoring.codex_inspection_config_overview_edit')}
-        modeControl={modeControl}
-        showBackLink={!embedded}
-        t={t}
-        onEditConfig={openSettingsModal}
-        onRunInspection={handleRunInspection}
-        onPauseInspection={handlePauseInspection}
-        onStopInspection={handleStopInspection}
-      />
+      {showCodexExtensions ? (
+        <div
+          className={styles.codexWorkspaceTabsBar}
+          role="tablist"
+          aria-label={t('codex_ext.workspace_title', {
+            defaultValue: 'Codex 5h 智能激活与 GPT 降智巡检',
+          })}
+          data-testid="local-codex-workspace-tabs"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={workspaceTab === 'inspection'}
+            className={`${styles.codexWorkspaceTab} ${
+              workspaceTab === 'inspection' ? styles.codexWorkspaceTabActive : ''
+            }`}
+            onClick={() => setWorkspaceTab('inspection')}
+          >
+            {t('codex_ext.tab_credential_inspection', { defaultValue: '凭证健康巡检' })}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={workspaceTab === 'activation'}
+            className={`${styles.codexWorkspaceTab} ${
+              workspaceTab === 'activation' ? styles.codexWorkspaceTabActive : ''
+            }`}
+            onClick={() => setWorkspaceTab('activation')}
+          >
+            {t('codex_ext.tab_activation_panel', { defaultValue: '5h 智能激活' })}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={workspaceTab === 'degradation'}
+            className={`${styles.codexWorkspaceTab} ${
+              workspaceTab === 'degradation' ? styles.codexWorkspaceTabActive : ''
+            }`}
+            onClick={() => setWorkspaceTab('degradation')}
+          >
+            {t('codex_ext.tab_degradation_console', { defaultValue: 'GPT 降智巡检' })}
+          </button>
+        </div>
+      ) : null}
 
-      <CodexInspectionResultsPanel
-        result={result}
-        filteredResults={resultPagination.pageItems}
-        pendingActionCount={pendingActionCount}
-        manualActionCount={filterCounts.reauth}
-        reauthActionCount={reauthResults.length}
-        handlingFilterCounts={handlingFilterCounts}
-        filterCounts={filterCounts}
-        handlingFilter={handlingFilter}
-        actionFilter={actionFilter}
-        pagination={resultPagination}
-        pageSize={resultPageSize}
-        pageSizeOptions={CODEX_INSPECTION_RESULT_PAGE_SIZE_OPTIONS}
-        executing={executing}
-        isInspectionInFlight={isInspectionInFlight}
-        xaiInferenceEnabled={result?.settings.xaiInferenceEnabled ?? false}
-        t={t}
-        onActionFilterChange={handleActionFilterChange}
-        onHandlingFilterChange={handleHandlingFilterChange}
-        onPageChange={setResultPage}
-        onPageSizeChange={handleResultPageSizeChange}
-        onExecutePlanned={handleExecutePlanned}
-        onExecuteSingle={handleExecuteSingle}
-        onReauthAccount={handleOpenCodexReauth}
-        onDeleteReauthPlanned={reauthResults.length > 0 ? handleDeleteReauthPlanned : undefined}
-        onDeleteReauthSingle={reauthResults.length > 0 ? handleDeleteSingleReauth : undefined}
-        onOpenCredential={
-          onOpenCredential
-            ? (item) =>
-                onOpenCredential({
-                  fileName: item.fileName,
-                  runtimeId: item.runtimeId ?? null,
-                  provider: item.provider,
-                  authIndex: item.authIndex ?? null,
-                  accountId: item.accountId ?? null,
-                  accountSnapshot: item.accountSnapshot ?? null,
-                })
-            : undefined
-        }
-        filterLabel={filterLabel}
-        handlingFilterLabel={handlingFilterLabel}
-      />
-
-      <CodexInspectionLogsPanel
-        logs={localLogEntries}
-        logsCollapsed={logsCollapsed}
-        levelFilter={logLevelFilter}
-        logListRef={logListRef}
-        locale={i18n.language}
-        t={t}
-        onLevelFilterChange={handleLogLevelFilterChange}
-        onCopyLogs={() => void handleCopyLogs()}
-        onJumpToLatest={handleJumpToLatest}
-        onClearLogs={handleClearLogs}
-        onToggleCollapsed={handleToggleLogsCollapsed}
-      />
-
-      <InspectionConfigDrawer
-        open={isSettingsModalOpen}
-        title={t('monitoring.codex_inspection_settings_title')}
-        description={t('monitoring.codex_inspection_settings_desc')}
-        closeLabel={t('common.close')}
-        focusField={configFocusField}
-        onClose={handleCloseSettingsDrawer}
-        footer={
-          <>
-            <div className={styles.configDrawerStatus}>
-              {hasUnsavedSettings ? (
-                <span className={styles.serverUnsavedBadge}>
-                  {t('monitoring.server_codex_inspection_unsaved')}
-                </span>
-              ) : (
-                <span>{t('monitoring.server_codex_inspection_saved_applied')}</span>
-              )}
-            </div>
-            <div className={styles.configDrawerActions}>
-              <Button
-                variant="secondary"
-                size="sm"
-                className={styles.settingsResetButton}
-                onClick={handleResetSettings}
-              >
-                {t('monitoring.codex_inspection_settings_reset_button')}
-              </Button>
-              <Button size="sm" onClick={handleSaveSettings}>
-                {t('common.save')}
-              </Button>
-            </div>
-          </>
-        }
-      >
-        <InspectionConfigFields
-          draft={settingsDraft}
-          errors={settingsFieldErrors}
-          t={t}
-          onFieldChange={handleSettingsDraftChange}
-          onXaiInferenceEnabledChange={handleXaiInferenceEnabledChange}
-          onAutoActionModeChange={handleAutoActionModeChange}
-          onAutoRecoverEnabledChange={handleAutoRecoverEnabledChange}
+      {showCodexExtensions && workspaceTab === 'activation' ? (
+        <CodexActivationPanel
+          managerServiceAvailable={managerServiceAvailable}
+          managerServiceBase={managerServiceBase}
+          managementKey={managementKey}
         />
-      </InspectionConfigDrawer>
+      ) : showCodexExtensions && workspaceTab === 'degradation' ? (
+        <CodexDegradationConsole
+          managerServiceAvailable={managerServiceAvailable}
+          managerServiceBase={managerServiceBase}
+          managementKey={managementKey}
+        />
+      ) : (
+        <>
+          <CodexInspectionStatusPanel
+            statusTone={statusTone}
+            statusLabel={statusLabel}
+            lastFinishedValue={lastFinishedValue}
+            pendingActionCount={pendingActionCount}
+            summaryCards={summaryCards}
+            progress={progress}
+            progressLabel={progressLabel}
+            showProgressBar={showProgressBar}
+            runStatus={runStatus}
+            runButtonLabel={runButtonLabel}
+            executing={executing}
+            isInspectionInFlight={isInspectionInFlight}
+            runDisabled={runStatus === 'running' || executing || connectionStatus !== 'connected'}
+            configOverviewItems={configOverviewItems}
+            configOverviewTitle={t('monitoring.codex_inspection_config_overview_title')}
+            configOverviewEditLabel={t('monitoring.codex_inspection_config_overview_edit')}
+            modeControl={modeControl}
+            showBackLink={!embedded}
+            t={t}
+            onEditConfig={openSettingsModal}
+            onRunInspection={handleRunInspection}
+            onPauseInspection={handlePauseInspection}
+            onStopInspection={handleStopInspection}
+          />
 
-      <CodexReauthDialog
-        open={Boolean(codexReauthTarget)}
-        target={codexReauthTarget}
-        requestScope={authFilesRequestScope}
-        onClose={() => setCodexReauthTarget(null)}
-        onSuccess={handleCodexReauthSuccess}
-      />
+          <CodexInspectionResultsPanel
+            result={result}
+            filteredResults={resultPagination.pageItems}
+            pendingActionCount={pendingActionCount}
+            manualActionCount={filterCounts.reauth}
+            reauthActionCount={reauthResults.length}
+            handlingFilterCounts={handlingFilterCounts}
+            filterCounts={filterCounts}
+            handlingFilter={handlingFilter}
+            actionFilter={actionFilter}
+            pagination={resultPagination}
+            pageSize={resultPageSize}
+            pageSizeOptions={CODEX_INSPECTION_RESULT_PAGE_SIZE_OPTIONS}
+            executing={executing}
+            isInspectionInFlight={isInspectionInFlight}
+            xaiInferenceEnabled={result?.settings.xaiInferenceEnabled ?? false}
+            t={t}
+            onActionFilterChange={handleActionFilterChange}
+            onHandlingFilterChange={handleHandlingFilterChange}
+            onPageChange={setResultPage}
+            onPageSizeChange={handleResultPageSizeChange}
+            onExecutePlanned={handleExecutePlanned}
+            onExecuteSingle={handleExecuteSingle}
+            onReauthAccount={handleOpenCodexReauth}
+            onDeleteReauthPlanned={reauthResults.length > 0 ? handleDeleteReauthPlanned : undefined}
+            onDeleteReauthSingle={reauthResults.length > 0 ? handleDeleteSingleReauth : undefined}
+            onOpenCredential={
+              onOpenCredential
+                ? (item) =>
+                    onOpenCredential({
+                      fileName: item.fileName,
+                      runtimeId: item.runtimeId ?? null,
+                      provider: item.provider,
+                      authIndex: item.authIndex ?? null,
+                      accountId: item.accountId ?? null,
+                      accountSnapshot: item.accountSnapshot ?? null,
+                    })
+                : undefined
+            }
+            filterLabel={filterLabel}
+            handlingFilterLabel={handlingFilterLabel}
+          />
+
+          <CodexInspectionLogsPanel
+            logs={localLogEntries}
+            logsCollapsed={logsCollapsed}
+            levelFilter={logLevelFilter}
+            logListRef={logListRef}
+            locale={i18n.language}
+            t={t}
+            onLevelFilterChange={handleLogLevelFilterChange}
+            onCopyLogs={() => void handleCopyLogs()}
+            onJumpToLatest={handleJumpToLatest}
+            onClearLogs={handleClearLogs}
+            onToggleCollapsed={handleToggleLogsCollapsed}
+          />
+
+          <InspectionConfigDrawer
+            open={isSettingsModalOpen}
+            title={t('monitoring.codex_inspection_settings_title')}
+            description={t('monitoring.codex_inspection_settings_desc')}
+            closeLabel={t('common.close')}
+            focusField={configFocusField}
+            onClose={handleCloseSettingsDrawer}
+            footer={
+              <>
+                <div className={styles.configDrawerStatus}>
+                  {hasUnsavedSettings ? (
+                    <span className={styles.serverUnsavedBadge}>
+                      {t('monitoring.server_codex_inspection_unsaved')}
+                    </span>
+                  ) : (
+                    <span>{t('monitoring.server_codex_inspection_saved_applied')}</span>
+                  )}
+                </div>
+                <div className={styles.configDrawerActions}>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    className={styles.settingsResetButton}
+                    onClick={handleResetSettings}
+                  >
+                    {t('monitoring.codex_inspection_settings_reset_button')}
+                  </Button>
+                  <Button size="sm" onClick={handleSaveSettings}>
+                    {t('common.save')}
+                  </Button>
+                </div>
+              </>
+            }
+          >
+            <InspectionConfigFields
+              draft={settingsDraft}
+              errors={settingsFieldErrors}
+              t={t}
+              onFieldChange={handleSettingsDraftChange}
+              onXaiInferenceEnabledChange={handleXaiInferenceEnabledChange}
+              onAutoActionModeChange={handleAutoActionModeChange}
+              onAutoRecoverEnabledChange={handleAutoRecoverEnabledChange}
+            />
+          </InspectionConfigDrawer>
+
+          <CodexReauthDialog
+            open={Boolean(codexReauthTarget)}
+            target={codexReauthTarget}
+            requestScope={authFilesRequestScope}
+            onClose={() => setCodexReauthTarget(null)}
+            onSuccess={handleCodexReauthSuccess}
+          />
+        </>
+      )}
     </div>
   );
 }

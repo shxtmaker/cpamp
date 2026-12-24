@@ -22,6 +22,9 @@ import { Select, type SelectOption } from '@/components/ui/Select';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import { CodexInspectionConfigOverview } from '@/features/monitoring/components/CodexInspectionConfigOverview';
 import { CodexInspectionLogsPanel } from '@/features/monitoring/components/CodexInspectionLogsPanel';
+import { CodexActivationPanel } from '@/features/monitoring/components/CodexActivationPanel';
+import { CodexDegradationConsole } from '@/features/monitoring/components/CodexDegradationConsole';
+import { isPanelLiteRuntime } from '@/components/codex';
 import { Panel } from '@/features/monitoring/components/CodexInspectionPanels';
 import { CodexInspectionResultsPanel } from '@/features/monitoring/components/CodexInspectionResultsPanel';
 import { CodexInspectionStopButton } from '@/features/monitoring/components/CodexInspectionStopButton';
@@ -749,6 +752,9 @@ export function ServerCodexInspectionPage({
   const showConfirmation = useNotificationStore((state) => state.showConfirmation);
 
   const [serviceBase, setServiceBase] = useState('');
+  const [workspaceTab, setWorkspaceTab] = useState<'inspection' | 'activation' | 'degradation'>(
+    'inspection'
+  );
   const [managerConfig, setManagerConfig] = useState<ManagerConfig | null>(null);
   const [draft, setDraft] = useState<ServerCodexInspectionDraft>(() => toDraft(null));
   const [runs, setRuns] = useState<CodexInspectionRun[]>([]);
@@ -2456,55 +2462,125 @@ export function ServerCodexInspectionPage({
     }
   }, [serverLogEntries, showNotification, t]);
 
+  const resolvedManagerBase = serviceBase || featureAvailability.managerServiceBase;
+  const showCodexExtensions =
+    Boolean(featureAvailability.managerServiceAvailable) &&
+    Boolean(resolvedManagerBase) &&
+    !isPanelLiteRuntime();
+
   return (
     <div className={styles.page} data-embedded={embedded || undefined}>
-      {error ? (
-        <div className={styles.topErrorBar} role="alert" aria-live="polite">
-          <span>{error}</span>
-          <div className={styles.topErrorActions}>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => void refreshRuns()}
-              loading={loading}
-            >
-              {t('common.retry')}
-            </Button>
-          </div>
+      {showCodexExtensions ? (
+        <div
+          className={styles.codexWorkspaceTabsBar}
+          role="tablist"
+          aria-label={t('codex_ext.workspace_title', {
+            defaultValue: 'Codex 5h 智能激活与 GPT 降智巡检',
+          })}
+          data-testid="server-codex-workspace-tabs"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={workspaceTab === 'inspection'}
+            data-testid="server-codex-tab-inspection"
+            className={`${styles.codexWorkspaceTab} ${
+              workspaceTab === 'inspection' ? styles.codexWorkspaceTabActive : ''
+            }`}
+            onClick={() => setWorkspaceTab('inspection')}
+          >
+            {t('codex_ext.tab_credential_inspection', { defaultValue: '凭证健康巡检' })}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={workspaceTab === 'activation'}
+            data-testid="server-codex-tab-activation"
+            className={`${styles.codexWorkspaceTab} ${
+              workspaceTab === 'activation' ? styles.codexWorkspaceTabActive : ''
+            }`}
+            onClick={() => setWorkspaceTab('activation')}
+          >
+            {t('codex_ext.tab_activation_panel', { defaultValue: '5h 智能激活' })}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={workspaceTab === 'degradation'}
+            data-testid="server-codex-tab-degradation"
+            className={`${styles.codexWorkspaceTab} ${
+              workspaceTab === 'degradation' ? styles.codexWorkspaceTabActive : ''
+            }`}
+            onClick={() => setWorkspaceTab('degradation')}
+          >
+            {t('codex_ext.tab_degradation_console', { defaultValue: 'GPT 降智巡检' })}
+          </button>
         </div>
       ) : null}
-      {renderStatusPanel()}
-      <div className={styles.serverDetailGrid}>
-        {renderRunsPanel()}
-        <div className={styles.serverDetailPanels}>
-          {currentDetail?.run.error ? (
-            <div className={styles.serverError} role="alert">
-              {currentDetail.run.error}
+
+      {showCodexExtensions && workspaceTab === 'activation' ? (
+        <CodexActivationPanel
+          managerServiceAvailable={featureAvailability.managerServiceAvailable}
+          managerServiceBase={resolvedManagerBase}
+          managementKey={managementKey}
+        />
+      ) : showCodexExtensions && workspaceTab === 'degradation' ? (
+        <CodexDegradationConsole
+          managerServiceAvailable={featureAvailability.managerServiceAvailable}
+          managerServiceBase={resolvedManagerBase}
+          managementKey={managementKey}
+        />
+      ) : (
+        <>
+          {error ? (
+            <div className={styles.topErrorBar} role="alert" aria-live="polite">
+              <span>{error}</span>
+              <div className={styles.topErrorActions}>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => void refreshRuns()}
+                  loading={loading}
+                >
+                  {t('common.retry')}
+                </Button>
+              </div>
             </div>
           ) : null}
-          {renderResultsPanel()}
-          <CodexInspectionLogsPanel
-            logs={serverLogEntries}
-            logsCollapsed={logsCollapsed}
-            levelFilter={logLevelFilter}
-            logListRef={logListRef}
-            locale={i18n.language}
-            t={t}
-            onLevelFilterChange={handleLogLevelFilterChange}
-            onCopyLogs={() => void handleCopyLogs()}
-            onJumpToLatest={handleJumpToLatestLog}
-            onToggleCollapsed={handleToggleLogsCollapsed}
+          {renderStatusPanel()}
+          <div className={styles.serverDetailGrid}>
+            {renderRunsPanel()}
+            <div className={styles.serverDetailPanels}>
+              {currentDetail?.run.error ? (
+                <div className={styles.serverError} role="alert">
+                  {currentDetail.run.error}
+                </div>
+              ) : null}
+              {renderResultsPanel()}
+              <CodexInspectionLogsPanel
+                logs={serverLogEntries}
+                logsCollapsed={logsCollapsed}
+                levelFilter={logLevelFilter}
+                logListRef={logListRef}
+                locale={i18n.language}
+                t={t}
+                onLevelFilterChange={handleLogLevelFilterChange}
+                onCopyLogs={() => void handleCopyLogs()}
+                onJumpToLatest={handleJumpToLatestLog}
+                onToggleCollapsed={handleToggleLogsCollapsed}
+              />
+            </div>
+          </div>
+          {renderConfigDrawer()}
+          <CodexReauthDialog
+            open={Boolean(codexReauthTarget)}
+            target={codexReauthTarget}
+            requestScope={authFilesRequestScope}
+            onClose={() => setCodexReauthTarget(null)}
+            onSuccess={handleCodexReauthSuccess}
           />
-        </div>
-      </div>
-      {renderConfigDrawer()}
-      <CodexReauthDialog
-        open={Boolean(codexReauthTarget)}
-        target={codexReauthTarget}
-        requestScope={authFilesRequestScope}
-        onClose={() => setCodexReauthTarget(null)}
-        onSuccess={handleCodexReauthSuccess}
-      />
+        </>
+      )}
     </div>
   );
 }

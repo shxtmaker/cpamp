@@ -33,6 +33,8 @@ import {
   translateDetailEnum,
 } from '@/features/accounts/model/accountsPagePresentation';
 import { formatCompactNumber } from '@/utils/usage';
+import { CodexDegradationStatusCard } from '@/components/codex/CodexDegradationStatusCard';
+import type { CodexTargetDegradationSummary } from '@/types';
 import { CopyableText } from '../CopyableText';
 import { AccountDetailFieldList } from './AccountDetailFieldList';
 import styles from '@/features/accounts/AccountsPage.module.scss';
@@ -55,6 +57,11 @@ interface AccountDiagnosticsTabProps {
   nextBeforeId: number | null;
   onRefreshEvents: () => void;
   onLoadMoreEvents: (beforeMs: number | null, beforeId: number | null) => void;
+  managerServiceAvailable?: boolean;
+  codexDegradationSummary?: CodexTargetDegradationSummary | null;
+  codexDegradationTrialHold?: boolean;
+  onProbeCodexDegradation?: () => void;
+  onOpenCodexDegradationReport?: () => void;
 }
 
 export function AccountDiagnosticsTab({
@@ -75,6 +82,11 @@ export function AccountDiagnosticsTab({
   nextBeforeId,
   onRefreshEvents,
   onLoadMoreEvents,
+  managerServiceAvailable = false,
+  codexDegradationSummary = null,
+  codexDegradationTrialHold = false,
+  onProbeCodexDegradation,
+  onOpenCodexDegradationReport,
 }: AccountDiagnosticsTabProps) {
   const { t, i18n } = useTranslation();
   const conclusion = detailView.strategy.conclusion;
@@ -156,6 +168,17 @@ export function AccountDiagnosticsTab({
           ) : null}
         </div>
       </DrawerSectionCard>
+
+      {managerServiceAvailable && row.provider === 'codex' ? (
+        <CodexDegradationStatusCard
+          managerServiceAvailable={managerServiceAvailable}
+          summary={codexDegradationSummary}
+          trialHold={codexDegradationTrialHold}
+          writable={!codexDegradationTrialHold}
+          onRunProbe={onProbeCodexDegradation}
+          onOpenReport={onOpenCodexDegradationReport}
+        />
+      ) : null}
 
       <DrawerSectionCard
         variant="default"

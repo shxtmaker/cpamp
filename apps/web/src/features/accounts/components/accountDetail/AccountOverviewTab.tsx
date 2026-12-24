@@ -32,6 +32,8 @@ import {
   type MetricSummaryCardTone,
 } from '@/components/common/MetricSummaryCard';
 import { statusBarDataFromRecentRequests } from '@/utils/recentRequests';
+import { CodexDegradationStatusCard } from '@/components/codex/CodexDegradationStatusCard';
+import type { CodexTargetDegradationSummary } from '@/types';
 import { AccountDetailFieldList, AccountDetailFieldValue } from './AccountDetailFieldList';
 import styles from '@/features/accounts/AccountsPage.module.scss';
 
@@ -39,6 +41,12 @@ interface AccountOverviewTabProps {
   detailView: AccountDetailViewModel;
   getHealthStatusClass: (status: AccountListHealthStatusKey) => string;
   onSelectTab: (tab: AccountDetailOverviewTargetTab) => void;
+  managerServiceAvailable?: boolean;
+  isCodexAccount?: boolean;
+  codexDegradationSummary?: CodexTargetDegradationSummary | null;
+  codexDegradationTrialHold?: boolean;
+  onProbeCodexDegradation?: () => void;
+  onOpenCodexDegradationReport?: () => void;
 }
 
 
@@ -88,7 +96,16 @@ const getActivityMetricTone = (metric: AccountDetailField): MetricSummaryCardTon
   return undefined;
 };
 
-export function AccountOverviewTab({ detailView, getHealthStatusClass }: AccountOverviewTabProps) {
+export function AccountOverviewTab({
+  detailView,
+  getHealthStatusClass,
+  managerServiceAvailable = false,
+  isCodexAccount = false,
+  codexDegradationSummary = null,
+  codexDegradationTrialHold = false,
+  onProbeCodexDegradation,
+  onOpenCodexDegradationReport,
+}: AccountOverviewTabProps) {
   const { t, i18n } = useTranslation();
   const { decision, capacity, credential, recentStatus, activity, attention } = detailView.overview;
   const recentStatusData = statusBarDataFromRecentRequests(recentStatus.recentRequests);
@@ -204,6 +221,17 @@ export function AccountOverviewTab({ detailView, getHealthStatusClass }: Account
           'data-overview-recent-status-message': 'true',
         }}
       />
+
+      {managerServiceAvailable && isCodexAccount ? (
+        <CodexDegradationStatusCard
+          managerServiceAvailable={managerServiceAvailable}
+          summary={codexDegradationSummary}
+          trialHold={codexDegradationTrialHold}
+          writable={!codexDegradationTrialHold}
+          onRunProbe={onProbeCodexDegradation}
+          onOpenReport={onOpenCodexDegradationReport}
+        />
+      ) : null}
 
       <div className={styles.overviewCardGrid}>
         <DrawerSectionCard

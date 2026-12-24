@@ -28,7 +28,11 @@ import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedT
 import { useConfigStore, useNotificationStore } from '@/stores';
 import { copyToClipboard } from '@/utils/clipboard';
 import { getProviderKindIcon, PROVIDER_KIND_LABELS } from '../ProviderTable/kindMeta';
-import type { ProviderQuotaSnapshot, ProviderV8GroupSource } from '@/types';
+import type {
+  CodexTargetDegradationSummary,
+  ProviderQuotaSnapshot,
+  ProviderV8GroupSource,
+} from '@/types';
 import type { ProviderKind, ProviderRow } from '../ProviderTable/rowData';
 import type { ProviderDrawerTab } from '../types';
 import type { ProviderRecentUsageMap } from '../utils';
@@ -85,11 +89,14 @@ export interface ProviderWorkspaceDrawerProps {
   managerServiceAvailable?: boolean;
   managerServiceBase?: string;
   quotaSnapshot?: ProviderQuotaSnapshot | null;
+  degradationSummary?: CodexTargetDegradationSummary | null;
   extensionWritable?: boolean;
   extensionTrialHold?: boolean;
   supportsKeyHeaders?: boolean;
   supportsGroupRouting?: boolean;
   onQuotaSnapshotUpdated?: (rowKey: string, snapshot: ProviderQuotaSnapshot) => void;
+  onProbeDegradation?: (row: ProviderRow) => void;
+  onOpenDegradationReport?: (row: ProviderRow, summary: CodexTargetDegradationSummary) => void;
   onClose: () => void;
   onSaved: (
     kind: ProviderKind,
@@ -142,11 +149,14 @@ export function ProviderWorkspaceDrawer({
   managerServiceAvailable = false,
   managerServiceBase = '',
   quotaSnapshot = null,
+  degradationSummary = null,
   extensionWritable = false,
   extensionTrialHold = false,
   supportsKeyHeaders = false,
   supportsGroupRouting = false,
   onQuotaSnapshotUpdated,
+  onProbeDegradation,
+  onOpenDegradationReport,
   onClose,
   onSaved,
   onToggleEnabled,
@@ -848,9 +858,12 @@ export function ProviderWorkspaceDrawer({
                 managerServiceAvailable={managerServiceAvailable}
                 managerServiceBase={managerServiceBase}
                 quotaSnapshot={quotaSnapshot}
+                degradationSummary={degradationSummary}
                 extensionWritable={extensionWritable}
                 extensionTrialHold={extensionTrialHold}
                 onQuotaSnapshotUpdated={onQuotaSnapshotUpdated}
+                onProbeDegradation={onProbeDegradation}
+                onOpenDegradationReport={onOpenDegradationReport}
                 onSwitchTab={switchTab}
                 onToggleEnabled={onToggleEnabled}
               />

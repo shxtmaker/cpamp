@@ -68,6 +68,8 @@ export function CredentialHealthInspectionWorkspace({
     <CodexInspectionPage
       embedded
       modeControl={modeControl}
+      managerServiceAvailable={availability.managerServiceAvailable}
+      managerServiceBase={availability.managerServiceBase}
       onSnapshotChange={onSnapshotChange}
       onCredentialsChanged={onCredentialsChanged}
       onCodexReauthStart={onCodexReauthStart}

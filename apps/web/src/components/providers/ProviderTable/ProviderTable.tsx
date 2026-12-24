@@ -17,9 +17,11 @@ import { DropdownMenu, type DropdownMenuItem } from '@/components/ui/DropdownMen
 import { SelectionCheckbox } from '@/components/ui/SelectionCheckbox';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import {
+  IconActivity,
   IconCheck,
   IconCopy,
   IconEye,
+  IconFileText,
   IconModelCluster,
   IconMoreVertical,
   IconSatellite,
@@ -28,8 +30,10 @@ import {
   IconTrash2,
   IconX,
 } from '@/components/ui/icons';
+import { CodexDegradationBadge } from '@/components/codex/CodexDegradationBadge';
+import { isCodexProbeEligibleProviderKind } from '@/components/codex/codexFormatters';
 import { copyToClipboard } from '@/utils/clipboard';
-import type { ProviderQuotaSnapshot } from '@/types';
+import type { CodexTargetDegradationSummary, ProviderQuotaSnapshot } from '@/types';
 import {
   resolveCompactQuotaSummary,
   resolveLeaseBadgeInfo,
@@ -68,6 +72,9 @@ export interface ProviderTableProps {
   routingStrategy?: string;
   globalDisableCooling?: boolean;
   quotasByRowKey?: ProviderQuotaMap;
+  degradationsByRowKey?: ReadonlyMap<string, CodexTargetDegradationSummary>;
+  onOpenDegradationReport?: (row: ProviderRow, summary: CodexTargetDegradationSummary) => void;
+  onProbeDegradation?: (row: ProviderRow) => void;
 }
 
 const TOOLTIP_MARGIN = 12;
@@ -839,13 +846,19 @@ export function ProviderSchedulingBlock({
 export function ProviderRecentRequestsBlock({
   row,
   quotaSnapshot,
+  degradationSummary,
+  onOpenDegradationReport,
 }: {
   row: ProviderRow;
   quotaSnapshot?: ProviderQuotaSnapshot | null;
+  degradationSummary?: CodexTargetDegradationSummary | null;
+  onOpenDegradationReport?: (row: ProviderRow, summary: CodexTargetDegradationSummary) => void;
 }) {
   const { t, i18n } = useTranslation();
   const compactQuota = resolveCompactQuotaSummary(quotaSnapshot, t);
   const leaseBadge = resolveLeaseBadgeInfo(quotaSnapshot, t);
+  const showDegradationBadge =
+    isCodexProbeEligibleProviderKind(row.kind) && Boolean(degradationSummary);
   const history = row.history;
   const hasHistoryMetrics = Boolean(history?.matched && history.totalRequests > 0);
   const totalCalls = row.stats.success + row.stats.failure;
@@ -954,7 +967,7 @@ export function ProviderRecentRequestsBlock({
         </div>
       ) : null}
 
-      {(compactQuota || leaseBadge) && (
+      {(compactQuota || leaseBadge || showDegradationBadge) && (
         <div className={styles.quotaCompactRow} data-testid="table-quota-compact-row">
           {compactQuota && (
             <span
@@ -986,6 +999,17 @@ export function ProviderRecentRequestsBlock({
               {leaseBadge.label}
             </span>
           )}
+          {showDegradationBadge && degradationSummary && (
+            <CodexDegradationBadge
+              compact
+              summary={degradationSummary}
+              onClick={
+                degradationSummary.latest_run_id && onOpenDegradationReport
+                  ? () => onOpenDegradationReport(row, degradationSummary)
+                  : undefined
+              }
+            />
+          )}
         </div>
       )}
     </div>
@@ -996,10 +1020,13 @@ interface ProviderRowActionGroupProps {
   row: ProviderRow;
   actionsDisabled: boolean;
   toggleDisabled: boolean;
+  degradationSummary?: CodexTargetDegradationSummary | null;
   onInspect?: (row: ProviderRow) => void;
   onOpenModels: (row: ProviderRow) => void;
   onOpenConnectivity?: (row: ProviderRow) => void;
   onHealthCheckRow?: (row: ProviderRow) => void;
+  onProbeDegradation?: (row: ProviderRow) => void;
+  onOpenDegradationReport?: (row: ProviderRow, summary: CodexTargetDegradationSummary) => void;
   onEdit: (row: ProviderRow) => void;
   onDelete: (row: ProviderRow) => void;
   onToggleEnabled?: (row: ProviderRow, enabled: boolean) => void;
@@ -1008,16 +1035,22 @@ interface ProviderRowActionGroupProps {
 const buildProviderMoreMenuItems = ({
   row,
   t,
+  degradationSummary,
   onInspect,
   onOpenModels,
   onOpenConnectivity,
+  onProbeDegradation,
+  onOpenDegradationReport,
   onDelete,
 }: {
   row: ProviderRow;
   t: (key: string, options?: Record<string, unknown>) => string;
+  degradationSummary?: CodexTargetDegradationSummary | null;
   onInspect?: (row: ProviderRow) => void;
   onOpenModels: (row: ProviderRow) => void;
   onOpenConnectivity?: (row: ProviderRow) => void;
+  onProbeDegradation?: (row: ProviderRow) => void;
+  onOpenDegradationReport?: (row: ProviderRow, summary: CodexTargetDegradationSummary) => void;
   onDelete: (row: ProviderRow) => void;
 }): DropdownMenuItem[] => {
   const items: DropdownMenuItem[] = [];
@@ -1043,6 +1076,26 @@ const buildProviderMoreMenuItems = ({
       onClick: () => onOpenConnectivity(row),
     });
   }
+  if (isCodexProbeEligibleProviderKind(row.kind) && onProbeDegradation) {
+    items.push({
+      key: 'codex-probe',
+      label: t('codex_ext.run_single_probe', { defaultValue: 'GPT 降智双探针' }),
+      icon: <IconActivity size={14} />,
+      onClick: () => onProbeDegradation(row),
+    });
+  }
+  if (
+    isCodexProbeEligibleProviderKind(row.kind) &&
+    degradationSummary?.latest_run_id &&
+    onOpenDegradationReport
+  ) {
+    items.push({
+      key: 'codex-probe-report',
+      label: t('codex_ext.view_full_report', { defaultValue: '查看降智报告' }),
+      icon: <IconFileText size={14} />,
+      onClick: () => onOpenDegradationReport(row, degradationSummary),
+    });
+  }
   items.push({
     key: 'divider-danger',
     type: 'divider',
@@ -1061,26 +1114,35 @@ export function ProviderMoreMenu({
   row,
   disabled,
   triggerClassName,
+  degradationSummary,
   onInspect,
   onOpenModels,
   onOpenConnectivity,
+  onProbeDegradation,
+  onOpenDegradationReport,
   onDelete,
 }: {
   row: ProviderRow;
   disabled: boolean;
   triggerClassName?: string;
+  degradationSummary?: CodexTargetDegradationSummary | null;
   onInspect?: (row: ProviderRow) => void;
   onOpenModels: (row: ProviderRow) => void;
   onOpenConnectivity?: (row: ProviderRow) => void;
+  onProbeDegradation?: (row: ProviderRow) => void;
+  onOpenDegradationReport?: (row: ProviderRow, summary: CodexTargetDegradationSummary) => void;
   onDelete: (row: ProviderRow) => void;
 }) {
   const { t } = useTranslation();
   const items = buildProviderMoreMenuItems({
     row,
     t,
+    degradationSummary,
     onInspect,
     onOpenModels,
     onOpenConnectivity,
+    onProbeDegradation,
+    onOpenDegradationReport,
     onDelete,
   });
   return (
@@ -1102,10 +1164,13 @@ export function ProviderRowActionGroup({
   row,
   actionsDisabled,
   toggleDisabled,
+  degradationSummary,
   onInspect,
   onOpenModels,
   onOpenConnectivity,
   onHealthCheckRow,
+  onProbeDegradation,
+  onOpenDegradationReport,
   onEdit,
   onDelete,
   onToggleEnabled,
@@ -1150,9 +1215,12 @@ export function ProviderRowActionGroup({
           row={row}
           disabled={actionsDisabled}
           triggerClassName={styles.moreMenuTrigger}
+          degradationSummary={degradationSummary}
           onInspect={onInspect}
           onOpenModels={onOpenModels}
           onOpenConnectivity={onOpenConnectivity}
+          onProbeDegradation={onProbeDegradation}
+          onOpenDegradationReport={onOpenDegradationReport}
           onDelete={onDelete}
         />
       </div>
@@ -1194,6 +1262,9 @@ export function ProviderTable({
   routingStrategy,
   globalDisableCooling,
   quotasByRowKey,
+  degradationsByRowKey,
+  onOpenDegradationReport,
+  onProbeDegradation,
 }: ProviderTableProps) {
   const { t } = useTranslation();
   const { copiedKey, handleCopyText } = useRowCopyFeedback();
@@ -1341,6 +1412,8 @@ export function ProviderTable({
                 <ProviderRecentRequestsBlock
                   row={row}
                   quotaSnapshot={quotasByRowKey?.get(row.key) ?? null}
+                  degradationSummary={degradationsByRowKey?.get(row.key) ?? null}
+                  onOpenDegradationReport={onOpenDegradationReport}
                 />
               </div>
 
@@ -1349,10 +1422,13 @@ export function ProviderTable({
                   row={row}
                   actionsDisabled={actionsDisabled}
                   toggleDisabled={resolvedToggleDisabled}
+                  degradationSummary={degradationsByRowKey?.get(row.key) ?? null}
                   onInspect={onInspect}
                   onOpenModels={handleOpenModels}
                   onOpenConnectivity={onOpenConnectivity}
                   onHealthCheckRow={onHealthCheckRow}
+                  onProbeDegradation={onProbeDegradation}
+                  onOpenDegradationReport={onOpenDegradationReport}
                   onEdit={onEdit}
                   onDelete={onDelete}
                   onToggleEnabled={onToggleEnabled}
