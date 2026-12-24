@@ -86,6 +86,10 @@ var protectedSourceSubtrees = map[string]map[string]bool{
 	"oauth": {
 		"auth-dir": true,
 	},
+	"routing": {
+		"provider-groups": true,
+		"group-routing":   true,
+	},
 }
 
 var sensitiveSourceKeyNames = map[string]bool{
@@ -517,7 +521,7 @@ func normalizeSourceLeafValue(val any) any {
 func validateSourceSchemaValues(doc map[string]any) error {
 	for _, key := range sortedMapKeys(doc) {
 		lower := strings.ToLower(key)
-		if (lower == "server" || lower == "oauth") && doc[key] != nil {
+		if protectedSourceSubtrees[lower] != nil && doc[key] != nil {
 			if _, ok := doc[key].(map[string]any); !ok {
 				return Rejection{Code: CodeSourceInvalidYAML, Field: lower, Message: fmt.Sprintf("%s must be a mapping", lower)}
 			}
@@ -892,7 +896,7 @@ func planSourceChanges(rawDoc, baselineDoc, targetDoc map[string]any) ([]freshst
 			return Rejection{Code: CodeSourceInvalidYAML, Field: path, Message: "null values cannot be added as new keys"}
 		}
 		parts := strings.Split(path, ".")
-		if len(parts) == 1 && rawPathHasProtectedOrStripped(rawDoc, path) {
+		if len(parts) == 1 && (rawPathHasProtectedOrStripped(rawDoc, path) || hasProtectedSubtree(path)) {
 			return Rejection{Code: CodeSourceProtectedPath, Field: path, Message: "cannot overwrite mapping containing protected keys"}
 		}
 		if isPayloadRulePath(path) && rawPathHasProtectedOrStripped(rawDoc, path) {
@@ -1006,7 +1010,7 @@ func planSourceChanges(rawDoc, baselineDoc, targetDoc map[string]any) ([]freshst
 			}
 			if nextChild, ok := nextVal.(map[string]any); ok {
 				if len(nextChild) == 0 {
-					if rawPathHasProtectedOrStripped(rawDoc, path) {
+					if rawPathHasProtectedOrStripped(rawDoc, path) || hasProtectedSubtree(path) {
 						return Rejection{Code: CodeSourceProtectedPath, Field: path, Message: "cannot overwrite mapping containing protected keys"}
 					}
 					// Empty map addition: only meaningful if not already empty.

@@ -1273,9 +1273,9 @@ func TestSourceModeRejectsCaseMismatchedKeysAgainstRawDocumentBeforeJournalOrCPA
 			wantCode: CodeSourceProtectedPath,
 		},
 		{
-			name:     "Routing collides with ordinary raw routing",
+			name:     "Routing collides with raw routing owning protected group subtrees",
 			yaml:     "oauth:\n  providers:\n    antigravity:\n      sensitive-words-replace:\n        foo: bar\nrequests:\n  passthrough-headers: true\nRouting:\n  strategy: fill-first\n",
-			wantCode: CodeSourceInvalidYAML,
+			wantCode: CodeSourceProtectedPath,
 		},
 		{
 			name:     "nested Routing.Strategy collides with ordinary raw routing.strategy",
@@ -1319,4 +1319,209 @@ func TestSourceModeRejectsCaseMismatchedKeysAgainstRawDocumentBeforeJournalOrCPA
 	if _, exists := kvMap["foo"]; exists {
 		t.Fatalf("expected atomic KVMap replacement to remove omitted lowercase foo, got %#v", kvMap)
 	}
+}
+
+func TestSourceModeProtectsRoutingProviderGroupsAndGroupRouting(t *testing.T) {
+	ctx := context.Background()
+
+	providerGroupsFixture := []any{
+		map[string]any{
+			"id":       "coding-primary",
+			"name":     "Coding Primary",
+			"enabled":  true,
+			"strategy": "weighted-round-robin",
+			"members": []any{
+				map[string]any{"kind": "provider", "id": "p_cmd_goat", "weight": json.Number("3")},
+			},
+		},
+	}
+	groupRoutingFixture := map[string]any{
+		"enabled":        true,
+		"max-attempts":   json.Number("3"),
+		"default-group":  "coding-primary",
+		"unbound-policy": "default",
+	}
+
+	t.Run("ReadSource strips provider-groups and group-routing and SaveSource preserves them across edits and deletes", func(t *testing.T) {
+		wire := &fakeWire{
+			document: map[string]any{
+				"routing": map[string]any{
+					"strategy":        "round-robin",
+					"retry":           map[string]any{"request-retry": json.Number("3")},
+					"provider-groups": cloneJSONValue(providerGroupsFixture),
+					"group-routing":   cloneJSONValue(groupRoutingFixture),
+				},
+			},
+		}
+		svc, _ := managedService(t, wire)
+
+		view, err := svc.ReadSource(ctx)
+		if err != nil {
+			t.Fatalf("ReadSource: %v", err)
+		}
+		for _, hidden := range []string{"provider-groups", "group-routing", "coding-primary", "p_cmd_goat", "unbound-policy"} {
+			if strings.Contains(view.YAML, hidden) {
+				t.Fatalf("ReadSource exposed protected routing subtree token %q:\n%s", hidden, view.YAML)
+			}
+		}
+		if !strings.Contains(view.YAML, "strategy: round-robin") {
+			t.Fatalf("ReadSource dropped normal routing.strategy:\n%s", view.YAML)
+		}
+
+		// 1. Editing routing.strategy and routing.retry must use PATCH and leave
+		// provider-groups and group-routing completely untouched.
+		edited := "routing:\n  retry:\n    request-retry: 5\n  strategy: fill-first\n"
+		op, err := svc.SaveSource(ctx, SourceRequest{
+			RequestID: strings.Repeat("7a", 16),
+			Expected:  Expected{Generation: view.Generation, Baseline: view.Baseline},
+			YAML:      edited,
+		})
+		if err != nil || op.State != "persisted" {
+			t.Fatalf("SaveSource editing routing.strategy = (%+v, %v)", op, err)
+		}
+		for _, put := range wire.puts {
+			if strings.EqualFold(put.path, "routing") || strings.HasPrefix(strings.ToLower(put.path), "routing.provider-groups") || strings.HasPrefix(strings.ToLower(put.path), "routing.group-routing") {
+				t.Fatalf("SaveSource emitted unsafe PUT %q: %+v", put.path, wire.puts)
+			}
+		}
+		for _, del := range wire.deletes {
+			if strings.EqualFold(del, "routing") || strings.HasPrefix(strings.ToLower(del), "routing.provider-groups") || strings.HasPrefix(strings.ToLower(del), "routing.group-routing") {
+				t.Fatalf("SaveSource emitted unsafe DELETE %q: %v", del, wire.deletes)
+			}
+		}
+		routingMap := wire.document["routing"].(map[string]any)
+		if routingMap["strategy"] != "fill-first" {
+			t.Fatalf("routing.strategy was not updated: %#v", routingMap)
+		}
+		if canonicalDigest(routingMap["provider-groups"]) != canonicalDigest(providerGroupsFixture) {
+			t.Fatalf("routing.provider-groups was altered or erased: %#v", routingMap["provider-groups"])
+		}
+		if canonicalDigest(routingMap["group-routing"]) != canonicalDigest(groupRoutingFixture) {
+			t.Fatalf("routing.group-routing was altered or erased: %#v", routingMap["group-routing"])
+		}
+
+		// 2. Omitting the entire routing section from YAML must expand to child
+		// deletes only, never DELETE routing, preserving protected subtrees.
+		view2, err := svc.ReadSource(ctx)
+		if err != nil {
+			t.Fatalf("ReadSource after edit: %v", err)
+		}
+		wire.patches, wire.puts, wire.deletes = nil, nil, nil
+		op2, err := svc.SaveSource(ctx, SourceRequest{
+			RequestID: strings.Repeat("7b", 16),
+			Expected:  Expected{Generation: view2.Generation, Baseline: view2.Baseline},
+			YAML:      "{}\n",
+		})
+		if err != nil || op2.State != "persisted" {
+			t.Fatalf("SaveSource omitting routing = (%+v, %v)", op2, err)
+		}
+		for _, del := range wire.deletes {
+			if strings.EqualFold(del, "routing") {
+				t.Fatalf("omitting routing emitted whole-section DELETE routing: %v", wire.deletes)
+			}
+		}
+		routingMap = wire.document["routing"].(map[string]any)
+		if canonicalDigest(routingMap["provider-groups"]) != canonicalDigest(providerGroupsFixture) {
+			t.Fatalf("omitting routing erased provider-groups: %#v", routingMap)
+		}
+		if canonicalDigest(routingMap["group-routing"]) != canonicalDigest(groupRoutingFixture) {
+			t.Fatalf("omitting routing erased group-routing: %#v", routingMap)
+		}
+
+		// 3. Re-adding routing.strategy when CPA routing only holds protected
+		// subtrees must emit PATCH routing, never PUT routing.
+		view3, err := svc.ReadSource(ctx)
+		if err != nil {
+			t.Fatalf("ReadSource when only protected routing keys exist: %v", err)
+		}
+		if strings.Contains(view3.YAML, "routing:") {
+			t.Fatalf("expected stripped-empty routing omitted from ReadSource YAML:\n%s", view3.YAML)
+		}
+		wire.patches, wire.puts, wire.deletes = nil, nil, nil
+		op3, err := svc.SaveSource(ctx, SourceRequest{
+			RequestID: strings.Repeat("7c", 16),
+			Expected:  Expected{Generation: view3.Generation, Baseline: view3.Baseline},
+			YAML:      "routing:\n  strategy: round-robin\n",
+		})
+		if err != nil || op3.State != "persisted" {
+			t.Fatalf("SaveSource re-adding routing.strategy = (%+v, %v)", op3, err)
+		}
+		if len(wire.puts) != 0 {
+			t.Fatalf("expected PATCH rather than PUT when adding routing.strategy over protected routing: puts=%+v", wire.puts)
+		}
+		routingMap = wire.document["routing"].(map[string]any)
+		if routingMap["strategy"] != "round-robin" ||
+			canonicalDigest(routingMap["provider-groups"]) != canonicalDigest(providerGroupsFixture) ||
+			canonicalDigest(routingMap["group-routing"]) != canonicalDigest(groupRoutingFixture) {
+			t.Fatalf("re-adding routing.strategy disturbed protected subtrees: %#v", routingMap)
+		}
+	})
+
+	t.Run("ValidateSourceRequest and SaveSource reject direct edits, nulling, empty-map overwrite, and non-map routing", func(t *testing.T) {
+		wire := &fakeWire{
+			document: map[string]any{
+				"routing": map[string]any{
+					"provider-groups": cloneJSONValue(providerGroupsFixture),
+					"group-routing":   cloneJSONValue(groupRoutingFixture),
+				},
+			},
+		}
+		svc, _ := managedService(t, wire)
+		view, err := svc.ReadSource(ctx)
+		if err != nil {
+			t.Fatalf("ReadSource: %v", err)
+		}
+
+		protectedCases := []string{
+			"routing:\n  provider-groups:\n    - id: g1\n      enabled: true\n",
+			"routing:\n  Provider-Groups: []\n",
+			"routing:\n  group-routing:\n    enabled: false\n",
+			"routing:\n  Group-Routing:\n    unbound-policy: deny\n",
+			"Routing:\n  group-routing:\n    enabled: true\n",
+		}
+		for i, rawYAML := range protectedCases {
+			err := ValidateSourceRequest(SourceRequest{
+				RequestID: strings.Repeat("8a", 15) + string([]byte{'0' + byte(i), 'a'}),
+				Expected:  Expected{Generation: view.Generation, Baseline: view.Baseline},
+				YAML:      rawYAML,
+			})
+			var rej Rejection
+			if !errors.As(err, &rej) || rej.Code != CodeSourceProtectedPath {
+				t.Fatalf("ValidateSourceRequest case %d (%q) = %v, want %s", i, rawYAML, err, CodeSourceProtectedPath)
+			}
+		}
+
+		// SaveSource must also reject routing: null, routing: {}, and routing: scalar without writing to CPA.
+		saveBlocked := []struct {
+			yaml     string
+			wantCode string
+		}{
+			{"routing: null\n", CodeSourceProtectedPath},
+			{"routing: {}\n", CodeSourceProtectedPath},
+			{"routing: disabled\n", CodeSourceInvalidYAML},
+		}
+		for i, tc := range saveBlocked {
+			_, err := svc.SaveSource(ctx, SourceRequest{
+				RequestID: strings.Repeat("8b", 15) + string([]byte{'0' + byte(i), 'b'}),
+				Expected:  Expected{Generation: view.Generation, Baseline: view.Baseline},
+				YAML:      tc.yaml,
+			})
+			var rej Rejection
+			if !errors.As(err, &rej) || rej.Code != tc.wantCode {
+				t.Fatalf("SaveSource(%q) = %v, want Rejection{%s}", tc.yaml, err, tc.wantCode)
+			}
+		}
+		if len(wire.patches) != 0 || len(wire.puts) != 0 || len(wire.deletes) != 0 {
+			t.Fatalf("blocked routing edits touched CPA: patches=%+v puts=%+v deletes=%+v", wire.patches, wire.puts, wire.deletes)
+		}
+	})
+
+	t.Run("protectedSourceSubtrees routing stays aligned with cpa.ProtectedRoutingSourceSubtreeKeys", func(t *testing.T) {
+		routingProtected := protectedSourceSubtrees["routing"]
+		for _, key := range cpa.ProtectedRoutingSourceSubtreeKeys() {
+			if !routingProtected[key] {
+				t.Fatalf("cpa.ProtectedRoutingSourceSubtreeKeys() key %q missing from protectedSourceSubtrees[\"routing\"]", key)
+			}
+		}
+	})
 }
