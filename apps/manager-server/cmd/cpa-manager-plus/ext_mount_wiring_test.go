@@ -17,7 +17,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-func TestExtensionMountWiringRoutesQuotaAndRoutingEndpoints(t *testing.T) {
+func TestExtensionMountWiringRoutesQuotaRoutingAndCodexEndpoints(t *testing.T) {
 	cpaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-CPA-SERVER-ID", "srv-wire-1")
@@ -29,7 +29,13 @@ func TestExtensionMountWiringRoutesQuotaAndRoutingEndpoints(t *testing.T) {
 				BootID:            "boot-wire-1",
 				ContractVersion:   "v1",
 				AppliedRev:        2,
-				Capabilities:      []string{cpaext.CapGroupRoutingV1, cpaext.CapRuntimeLeaseV1, cpaext.CapQuotaReadV1, cpaext.CapKeyHeadersV1},
+				Capabilities: []string{
+					cpaext.CapGroupRoutingV1,
+					cpaext.CapRuntimeLeaseV1,
+					cpaext.CapQuotaReadV1,
+					cpaext.CapDiagnosticRunV1,
+					cpaext.CapKeyHeadersV1,
+				},
 			})
 		case "/v8/management/routing/targets":
 			_ = json.NewEncoder(w).Encode(cpaext.RoutingTargetsDTO{
@@ -53,17 +59,18 @@ func TestExtensionMountWiringRoutesQuotaAndRoutingEndpoints(t *testing.T) {
 	defer db.Close()
 
 	authority := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", cpaSrv.URL, "mgmt-secret", 1, cpaSrv.Client())
-	rt, svc := buildExtensionRouter(db, config.Config{DataKey: "test-master-key-for-wire"}, "cpamp-test", authority)
-	if svc != nil {
-		defer svc.Stop()
+	rt, svcs := buildExtensionRouter(db, config.Config{DataKey: "test-master-key-for-wire"}, "cpamp-test", authority, nil, nil)
+	if svcs != nil {
+		defer svcs.Stop()
 	}
 
-	// 1. Before Wave 1 tables exist (simulating 60s Trial Hold write freeze),
+	// 1. Before Wave 1/Wave 2 tables exist (simulating 60s Trial Hold write freeze),
 	// read-only endpoints must return HTTP 200 status="trial_hold_uninitialized".
 	middleware.EngageProcessStartupWriteFreeze()
 	func() {
 		defer middleware.ReleaseProcessStartupWriteFreeze()
 		freshApp := &freshApplication{extRouter: rt}
+
 		req := httptest.NewRequest(http.MethodPost, "/cpamp/api/v2/extensions/quotas/query", strings.NewReader(`{"targets":[]}`))
 		rec := httptest.NewRecorder()
 		freshApp.serveExtensions(rec, req, bootstrap.FreshOperation{ProductComplete: true}, "quotas/query")
@@ -73,11 +80,34 @@ func TestExtensionMountWiringRoutesQuotaAndRoutingEndpoints(t *testing.T) {
 		if !strings.Contains(rec.Body.String(), sqliterepo.ExtCPATrialHoldUninitializedStatus) {
 			t.Fatalf("expected %q in response, got %s", sqliterepo.ExtCPATrialHoldUninitializedStatus, rec.Body.String())
 		}
+
+		codexReq := httptest.NewRequest(http.MethodGet, "/cpamp/api/v2/extensions/codex/activation/settings", nil)
+		codexRec := httptest.NewRecorder()
+		freshApp.serveExtensions(codexRec, codexReq, bootstrap.FreshOperation{ProductComplete: true}, "codex/activation/settings")
+		if codexRec.Code != http.StatusOK {
+			t.Fatalf("codex/activation/settings during trial hold = %d (%s), want 200", codexRec.Code, codexRec.Body.String())
+		}
+		if !strings.Contains(codexRec.Body.String(), sqliterepo.ExtCPATrialHoldUninitializedStatus) {
+			t.Fatalf("expected %q in codex settings response, got %s", sqliterepo.ExtCPATrialHoldUninitializedStatus, codexRec.Body.String())
+		}
+
+		probeReq := httptest.NewRequest(http.MethodGet, "/cpamp/api/v2/extensions/codex/probe/targets", nil)
+		probeRec := httptest.NewRecorder()
+		freshApp.serveExtensions(probeRec, probeReq, bootstrap.FreshOperation{ProductComplete: true}, "codex/probe/targets")
+		if probeRec.Code != http.StatusOK {
+			t.Fatalf("codex/probe/targets during trial hold = %d (%s), want 200", probeRec.Code, probeRec.Body.String())
+		}
+		if !strings.Contains(probeRec.Body.String(), sqliterepo.ExtCPATrialHoldUninitializedStatus) {
+			t.Fatalf("expected %q in codex probe targets response, got %s", sqliterepo.ExtCPATrialHoldUninitializedStatus, probeRec.Body.String())
+		}
 	}()
 
-	// 2. After Wave 1 migration, both fresh and upgrade_canonical paths serve capabilities and routing/targets.
+	// 2. After Wave 1 + Wave 2 migration, both fresh and upgrade_canonical paths serve capabilities, routing/targets, and codex routes.
 	if err := sqliterepo.MigrateExtCPAWave1(db); err != nil {
 		t.Fatalf("MigrateExtCPAWave1: %v", err)
+	}
+	if err := sqliterepo.MigrateExtCPAWave2(db); err != nil {
+		t.Fatalf("MigrateExtCPAWave2: %v", err)
 	}
 
 	freshApp := &freshApplication{extRouter: rt}
@@ -104,5 +134,15 @@ func TestExtensionMountWiringRoutesQuotaAndRoutingEndpoints(t *testing.T) {
 	}
 	if !strings.Contains(tgtRec.Body.String(), "prov-1") {
 		t.Fatalf("expected prov-1 in routing/targets body, got %s", tgtRec.Body.String())
+	}
+
+	probePolicyReq := httptest.NewRequest(http.MethodGet, "/cpamp/api/v2/extensions/codex/probe/settings", nil)
+	probePolicyRec := httptest.NewRecorder()
+	upgradeSrv.serveExtensions(probePolicyRec, probePolicyReq, model.UpgradeOperation{Stage: model.UpgradeStageComplete}, "codex/probe/settings")
+	if probePolicyRec.Code != http.StatusOK {
+		t.Fatalf("GET codex/probe/settings = %d (%s), want 200", probePolicyRec.Code, probePolicyRec.Body.String())
+	}
+	if !strings.Contains(probePolicyRec.Body.String(), `"alert_only"`) {
+		t.Fatalf("expected alert_only default policy in codex/probe/settings, got %s", probePolicyRec.Body.String())
 	}
 }

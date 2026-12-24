@@ -7,17 +7,23 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
+	extcodexctrl "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/extcodex"
 	extquotactrl "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/extquota"
 	extroutingctrl "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/extrouting"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/extmount"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	extcodexrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/extcodex"
 	extquotarepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/extquota"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/upgradeoperation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/codexactivation"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/codexprobe"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaext"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/extrouting"
@@ -25,12 +31,87 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/providerquota"
 )
 
+// extensionServices 封装 Wave 1/Wave 2 扩展后台服务集合，统一由 fresh 与 upgrade 服务器管理启停生命周期。
+type extensionServices struct {
+	quota      *providerquota.Service
+	activation *codexactivation.Service
+	probe      *codexprobe.Service
+}
+
+func (s *extensionServices) Start(ctx context.Context) {
+	if s == nil || ctx == nil {
+		return
+	}
+	if s.quota != nil {
+		s.quota.Start(ctx)
+	}
+	if s.activation != nil {
+		s.activation.Start(ctx)
+	}
+	if s.probe != nil {
+		s.probe.Start(ctx)
+	}
+}
+
+func (s *extensionServices) Stop() {
+	if s == nil {
+		return
+	}
+	if s.probe != nil {
+		s.probe.Stop()
+	}
+	if s.activation != nil {
+		s.activation.Stop()
+	}
+	if s.quota != nil {
+		s.quota.Stop()
+	}
+}
+
+func newCachedServerIDResolver(authority cpaext.GatewayExtensionAuthority) func() string {
+	var (
+		mu          sync.Mutex
+		cachedID    string
+		lastAttempt time.Time
+	)
+	return func() string {
+		mu.Lock()
+		if cachedID != "" && time.Since(lastAttempt) < 30*time.Second {
+			id := cachedID
+			mu.Unlock()
+			return id
+		}
+		if !lastAttempt.IsZero() && time.Since(lastAttempt) < 5*time.Second {
+			id := cachedID
+			mu.Unlock()
+			return id
+		}
+		lastAttempt = time.Now()
+		mu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		snap, err := authority.Snapshot(ctx)
+		if err == nil && strings.TrimSpace(snap.ServerID) != "" {
+			mu.Lock()
+			cachedID = strings.TrimSpace(snap.ServerID)
+			mu.Unlock()
+			return cachedID
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return cachedID
+	}
+}
+
 func buildExtensionRouter(
 	db *sql.DB,
 	cfg config.Config,
 	writerID string,
 	authority cpaext.GatewayExtensionAuthority,
-) (*extmount.Router, *providerquota.Service) {
+	quotaWriter codexactivation.QuotaSnapshotWriter,
+	collectorMgr *collector.Manager,
+) (*extmount.Router, *extensionServices) {
 	if db == nil || authority == nil {
 		return &extmount.Router{}, nil
 	}
@@ -49,10 +130,33 @@ func buildExtensionRouter(
 		DB: db,
 	})
 	routingHandler := extroutingctrl.NewHandler(routingSvc)
+
+	codexRepo := extcodexrepo.New(db)
+	activationSvc := codexactivation.New(codexactivation.Config{
+		Authority:   authority,
+		Store:       codexRepo,
+		QuotaWriter: quotaWriter,
+	})
+	probeSvc := codexprobe.New(authority, codexRepo, quotaSvc.Outbox(), codexprobe.Options{
+		SlotReader: quotaRepo,
+	})
+	codexHandler := extcodexctrl.NewHandler(authority, activationSvc, probeSvc)
+
+	if collectorMgr != nil {
+		collectorMgr.SetObservationSink(codexRepo)
+		collectorMgr.SetPassiveObservationHandler(probeSvc.OnPassiveObservation)
+		collectorMgr.SetObservationServerIDResolver(newCachedServerIDResolver(authority))
+	}
+
 	return &extmount.Router{
 		QuotaHandler:   quotaHandler,
 		RoutingHandler: routingHandler,
-	}, quotaSvc
+		CodexHandler:   codexHandler,
+	}, &extensionServices{
+		quota:      quotaSvc,
+		activation: activationSvc,
+		probe:      probeSvc,
+	}
 }
 
 func (a *freshApplication) initExtensions(db *sql.DB, cfg config.Config) {
@@ -61,7 +165,11 @@ func (a *freshApplication) initExtensions(db *sql.DB, cfg config.Config) {
 	}
 	authority := cpaext.NewAuthority(cpaext.AuthorityConfig{
 		SchemaReadyCheck: func(ctx context.Context) (bool, error) {
-			return sqliterepo.IsExtCPASchemaReady(ctx, db)
+			w1, err := sqliterepo.IsExtCPASchemaReady(ctx, db)
+			if err != nil || !w1 {
+				return false, err
+			}
+			return sqliterepo.IsExtCPAWave2SchemaReady(ctx, db)
 		},
 		ResolvePosture: func(ctx context.Context) (cpaext.PostureState, error) {
 			rec, err := a.store.Load(ctx)
@@ -106,9 +214,17 @@ func (a *freshApplication) initExtensions(db *sql.DB, cfg config.Config) {
 	if rec, err := a.store.Load(context.Background()); err == nil && strings.TrimSpace(rec.Operation.Identity.InstallationID) != "" {
 		writerID = "cpamp-" + strings.TrimSpace(rec.Operation.Identity.InstallationID)
 	}
-	a.extRouter, a.extQuotaSvc = buildExtensionRouter(db, cfg, writerID, authority)
-	if a.extQuotaSvc != nil && a.closeCtx != nil {
-		a.extQuotaSvc.Start(a.closeCtx)
+	var quotaWriter codexactivation.QuotaSnapshotWriter
+	var collectorMgr *collector.Manager
+	if a.legacyApp != nil {
+		if a.legacyApp.QuotaSnapshotService != nil {
+			quotaWriter = a.legacyApp.QuotaSnapshotService
+		}
+		collectorMgr = a.legacyApp.Collector
+	}
+	a.extRouter, a.extServices = buildExtensionRouter(db, cfg, writerID, authority, quotaWriter, collectorMgr)
+	if a.extServices != nil && a.closeCtx != nil {
+		a.extServices.Start(a.closeCtx)
 	}
 }
 
@@ -158,7 +274,11 @@ func (u *upgradeCanonicalServer) initExtensions(ctx context.Context, cfg config.
 
 	authority := cpaext.NewAuthority(cpaext.AuthorityConfig{
 		SchemaReadyCheck: func(ctx context.Context) (bool, error) {
-			return sqliterepo.IsExtCPASchemaReady(ctx, sqlDB)
+			w1, err := sqliterepo.IsExtCPASchemaReady(ctx, sqlDB)
+			if err != nil || !w1 {
+				return false, err
+			}
+			return sqliterepo.IsExtCPAWave2SchemaReady(ctx, sqlDB)
 		},
 		ResolvePosture: func(ctx context.Context) (cpaext.PostureState, error) {
 			op, err := u.loadCurrentOp(ctx)
@@ -211,15 +331,23 @@ func (u *upgradeCanonicalServer) initExtensions(ctx context.Context, cfg config.
 	if strings.TrimSpace(u.sourceFingerprint) != "" {
 		writerID = "cpamp-upgrade-" + strings.TrimSpace(u.sourceFingerprint)
 	}
-	u.extRouter, u.extQuotaSvc = buildExtensionRouter(sqlDB, cfg, writerID, authority)
-	if u.extQuotaSvc != nil && ctx != nil {
-		svc := u.extQuotaSvc
-		svc.Start(ctx)
+	var quotaWriter codexactivation.QuotaSnapshotWriter
+	var collectorMgr *collector.Manager
+	if u.appCtx != nil {
+		if u.appCtx.QuotaSnapshotService != nil {
+			quotaWriter = u.appCtx.QuotaSnapshotService
+		}
+		collectorMgr = u.appCtx.Collector
+	}
+	u.extRouter, u.extServices = buildExtensionRouter(sqlDB, cfg, writerID, authority, quotaWriter, collectorMgr)
+	if u.extServices != nil && ctx != nil {
+		svcs := u.extServices
+		svcs.Start(ctx)
 		u.bgWG.Add(1)
 		go func() {
 			defer u.bgWG.Done()
 			<-ctx.Done()
-			svc.Stop()
+			svcs.Stop()
 		}()
 	}
 }

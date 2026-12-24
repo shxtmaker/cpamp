@@ -30,7 +30,6 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 	cpaupdateservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaupdate"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshrouting"
-	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/providerquota"
 	proxysvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/proxy"
 	runtimeservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/runtime"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/updatecheck"
@@ -66,7 +65,7 @@ type upgradeCanonicalServer struct {
 	updates                       *updatecheck.Service
 	configService                 *upgradeConfigService
 	extRouter                     *extmount.Router
-	extQuotaSvc                   *providerquota.Service
+	extServices                   *extensionServices
 	runtimeLifecycleMu            runtimeLifecycleMutex
 	pluginCapability              *pluginCapabilityProbe
 	managedLifecycleEpoch         atomic.Uint64

@@ -1135,4 +1135,43 @@ func TestCrashOrphanedDispatchingReconcileAndHTTPStatusErrors(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("WriteVerifiedQuotaSnapshotTreatsCPACompletedStatusAsComplete", func(t *testing.T) {
+		clk := newFakeClock(baseNow)
+		repo := newTestExtCodexRepo(t, true)
+		spy := &spyQuotaWriter{}
+		svc := New(Config{
+			Authority: newDefaultFakeAuthority(func(_ context.Context, _ cpaext.ManagementRequest) (cpaext.ManagementResponse, error) {
+				return jsonResp(http.StatusOK, nil), nil
+			}),
+			Store:       repo,
+			QuotaWriter: spy,
+			Now:         clk.Now,
+			Sleep:       clk.Sleep,
+		})
+		reset5h := baseNow.Add(5 * time.Hour).UnixMilli()
+		reset7d := baseNow.Add(7 * 24 * time.Hour).UnixMilli()
+		resp := cpaext.QuotaReadResponseDTO{
+			Status:           "completed",
+			InnerHTTPStatus:  200,
+			Complete:         true,
+			ObservedAtUnixMS: baseNow.UnixMilli(),
+			Metadata:         map[string]any{"plan_type": "plus"},
+			Metrics: []cpaext.QuotaMetricDTO{
+				{Key: "window.5h", Kind: "window", Period: "5h", UsedPercent: f64p(1), ResetAtMS: i64p(reset5h)},
+				{Key: "window.7d", Kind: "window", Period: "7d", UsedPercent: f64p(12), ResetAtMS: i64p(reset7d)},
+			},
+		}
+		parsed := parseCodexQuotaRead(resp, codexcontract.AccountPolicy{AccountID: target.TargetID})
+		if err := svc.writeVerifiedQuotaSnapshot(ctx, "run-completed-1", target, codexcontract.AccountPolicy{AccountID: target.TargetID}, "ws-1", "plus", "crash@example.com", resp, parsed); err != nil {
+			t.Fatalf("writeVerifiedQuotaSnapshot failed: %v", err)
+		}
+		if len(spy.requests) != 1 || len(spy.requests[0].Entries) != 1 {
+			t.Fatalf("expected 1 quota write entry, got %+v", spy.requests)
+		}
+		gotMode := spy.requests[0].Entries[0].Observation.InventoryMode
+		if gotMode != "complete" {
+			t.Fatalf("InventoryMode = %q, want complete when CPA quota-read returns status=completed & Complete=true", gotMode)
+		}
+	})
 }

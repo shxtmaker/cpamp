@@ -1443,7 +1443,10 @@ func (s *Service) writeVerifiedQuotaSnapshot(
 	}
 	obsID := fmt.Sprintf("codex-activation:%s", firstNonEmpty(runID, newID("obs")))
 
-	statusOK := (strings.EqualFold(resp.Status, "ok") || strings.EqualFold(resp.Status, "succeeded") || resp.Status == "") &&
+	statusOK := (strings.EqualFold(resp.Status, "ok") ||
+		strings.EqualFold(resp.Status, "succeeded") ||
+		strings.EqualFold(resp.Status, "completed") ||
+		resp.Status == "") &&
 		resp.ErrorCode == "" &&
 		(resp.InnerHTTPStatus == 0 || (resp.InnerHTTPStatus >= 200 && resp.InnerHTTPStatus < 300))
 	inventoryMode := "partial"
