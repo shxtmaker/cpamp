@@ -1120,3 +1120,272 @@ func normalizePatternListValue(value any) ([]map[string]string, error) {
 		return nil, ErrInvalidConfigPath
 	}
 }
+
+// ExtensionConfigSection describes a CPA v8 extension configuration subtree
+// owned by a dedicated extension endpoint rather than the gateway scalar or
+// raw YAML source editor.
+type ExtensionConfigSection struct {
+	Path              string
+	Capability        string
+	ProtectedInSource bool
+}
+
+var extensionConfigSections = []ExtensionConfigSection{
+	{Path: "routing.provider-groups", Capability: "group_routing_v1", ProtectedInSource: true},
+	{Path: "routing.group-routing", Capability: "group_routing_v1", ProtectedInSource: true},
+}
+
+var extensionConfigSectionIndex = func() map[string]ExtensionConfigSection {
+	index := make(map[string]ExtensionConfigSection, len(extensionConfigSections))
+	for _, section := range extensionConfigSections {
+		index[strings.ToLower(section.Path)] = section
+	}
+	return index
+}()
+
+// ProviderExtensionField describes an optional Wave 1+ extension field carried
+// on CPA v8 provider or API-key entries.
+type ProviderExtensionField struct {
+	Name       string
+	Scope      string
+	Capability string
+	Optional   bool
+}
+
+var providerExtensionFields = []ProviderExtensionField{
+	{Name: "id", Scope: "provider", Capability: "group_routing_v1", Optional: true},
+	{Name: "id", Scope: "key", Capability: "group_routing_v1", Optional: true},
+	{Name: "headers", Scope: "key", Capability: "key_headers_v1", Optional: true},
+}
+
+var providerExtensionRootSections = map[string]bool{
+	"gemini-api-key":       true,
+	"interactions-api-key": true,
+	"vertex-api-key":       true,
+	"codex-api-key":        true,
+	"claude-api-key":       true,
+	"xai-api-key":          true,
+	"meta-api-key":         true,
+	"openai-compatibility": true,
+	"api-keys":             true,
+}
+
+var reservedKeyHeaderNames = map[string]bool{
+	"authorization":       true,
+	"proxy-authorization": true,
+	"host":                true,
+	"cookie":              true,
+	"content-length":      true,
+	"transfer-encoding":   true,
+}
+
+// ExtensionConfigSectionPaths returns all registered CPA extension config subtrees.
+func ExtensionConfigSectionPaths() []string {
+	paths := make([]string, 0, len(extensionConfigSections))
+	for _, section := range extensionConfigSections {
+		paths = append(paths, section.Path)
+	}
+	return paths
+}
+
+// LookupExtensionConfigSection looks up a CPA extension configuration section
+// by canonical dotted path (case-insensitive).
+func LookupExtensionConfigSection(path string) (ExtensionConfigSection, bool) {
+	section, ok := extensionConfigSectionIndex[strings.ToLower(strings.TrimSpace(path))]
+	return section, ok
+}
+
+// IsExtensionRoutingSection reports whether path names or falls inside a
+// Wave 1 routing extension section (routing.provider-groups or routing.group-routing).
+func IsExtensionRoutingSection(path string) bool {
+	lower := strings.ToLower(strings.TrimSpace(path))
+	if lower == "" {
+		return false
+	}
+	for _, section := range extensionConfigSections {
+		prefix := strings.ToLower(section.Path)
+		if lower == prefix || strings.HasPrefix(lower, prefix+".") || strings.HasPrefix(lower, prefix+"[") {
+			return true
+		}
+	}
+	return false
+}
+
+// ProtectedRoutingSourceSubtreeKeys returns the routing child keys protected
+// from raw YAML source-editor exposure and overwrites.
+func ProtectedRoutingSourceSubtreeKeys() []string {
+	keys := make([]string, 0, len(extensionConfigSections))
+	for _, section := range extensionConfigSections {
+		if section.ProtectedInSource && strings.HasPrefix(strings.ToLower(section.Path), "routing.") {
+			keys = append(keys, strings.TrimPrefix(strings.ToLower(section.Path), "routing."))
+		}
+	}
+	return keys
+}
+
+// ProviderExtensionFields returns the registered optional provider/key extension fields.
+func ProviderExtensionFields() []ProviderExtensionField {
+	return append([]ProviderExtensionField(nil), providerExtensionFields...)
+}
+
+// IsRecognizedProviderExtensionField reports whether field is a registered
+// extension attribute for the given scope ("provider" or "key").
+func IsRecognizedProviderExtensionField(scope, field string) bool {
+	normScope := strings.ToLower(strings.TrimSpace(scope))
+	normField := strings.ToLower(strings.TrimSpace(field))
+	for _, item := range providerExtensionFields {
+		if item.Scope == normScope && item.Name == normField {
+			return true
+		}
+	}
+	return false
+}
+
+// IsRecognizedCPAExtensionPath reports whether a dotted CPA configuration path
+// belongs to a recognized Wave 1+ extension section or optional provider/key
+// extension field (routing.provider-groups, routing.group-routing, static id,
+// or key_headers_v1 headers).
+func IsRecognizedCPAExtensionPath(path string) bool {
+	lower := strings.ToLower(strings.TrimSpace(path))
+	if lower == "" {
+		return false
+	}
+	if IsExtensionRoutingSection(lower) {
+		return true
+	}
+	cleaned := strings.ReplaceAll(lower, "[]", "")
+	parts := strings.Split(cleaned, ".")
+	if len(parts) < 2 || !providerExtensionRootSections[parts[0]] {
+		return false
+	}
+	last := parts[len(parts)-1]
+	if parts[0] == "openai-compatibility" {
+		if len(parts) == 2 && last == "id" {
+			return true
+		}
+		if len(parts) == 3 && parts[1] == "api-key-entries" && (last == "id" || last == "headers") {
+			return true
+		}
+		return false
+	}
+	if parts[0] == "api-keys" {
+		if len(parts) == 3 && (last == "id" || last == "headers") {
+			return true
+		}
+		if len(parts) == 4 && parts[2] == "api-key-entries" && (last == "id" || last == "headers") {
+			return true
+		}
+		return false
+	}
+	return len(parts) == 2 && (last == "id" || last == "headers")
+}
+
+// ValidateProviderStaticID validates an optional static provider or key id.
+// An empty string is valid (CPA assigns one when omitted).
+func ValidateProviderStaticID(id string) error {
+	if id == "" {
+		return nil
+	}
+	if strings.TrimSpace(id) != id || len(id) > 128 {
+		return ErrInvalidConfigPath
+	}
+	for _, r := range id {
+		if r <= 0x20 || r >= 0x7f || strings.ContainsRune("./:?#\\@*", r) {
+			return ErrInvalidConfigPath
+		}
+	}
+	return nil
+}
+
+// ValidateProviderKeyHeaders validates optional key-level custom HTTP headers
+// (key_headers_v1), rejecting malformed names, case-insensitive duplicates,
+// control characters, and reserved transport/authentication headers.
+func ValidateProviderKeyHeaders(headers map[string]string) error {
+	if len(headers) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(headers))
+	for name, value := range headers {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" || trimmed != name {
+			return ErrInvalidConfigPath
+		}
+		lower := strings.ToLower(name)
+		if reservedKeyHeaderNames[lower] {
+			return ErrInvalidConfigPath
+		}
+		if _, dup := seen[lower]; dup {
+			return ErrInvalidConfigPath
+		}
+		seen[lower] = struct{}{}
+		for _, r := range name {
+			if r <= 0x20 || r >= 0x7f || r == ':' {
+				return ErrInvalidConfigPath
+			}
+		}
+		for _, r := range value {
+			if r == '\r' || r == '\n' || r == 0 {
+				return ErrInvalidConfigPath
+			}
+		}
+	}
+	return nil
+}
+
+// ValidateProviderExtensionEntry validates optional Wave 1+ extension metadata
+// (static id and key_headers_v1 headers) on a provider object without rejecting
+// unknown upstream CPA fields.
+func ValidateProviderExtensionEntry(entry map[string]any) error {
+	if entry == nil {
+		return nil
+	}
+	if rawID, ok := entry["id"]; ok && rawID != nil {
+		id, ok := rawID.(string)
+		if !ok {
+			return ErrInvalidConfigPath
+		}
+		if err := ValidateProviderStaticID(id); err != nil {
+			return err
+		}
+	}
+	if rawHeaders, ok := entry["headers"]; ok && rawHeaders != nil {
+		headers, err := normalizeKVMapValue(rawHeaders)
+		if err != nil {
+			return ErrInvalidConfigPath
+		}
+		if err := ValidateProviderKeyHeaders(headers); err != nil {
+			return err
+		}
+	}
+	if rawKeys, ok := entry["api-key-entries"]; ok && rawKeys != nil {
+		items, ok := rawKeys.([]any)
+		if !ok {
+			return ErrInvalidConfigPath
+		}
+		for _, item := range items {
+			keyMap, ok := item.(map[string]any)
+			if !ok {
+				return ErrInvalidConfigPath
+			}
+			if rawID, hasID := keyMap["id"]; hasID && rawID != nil {
+				id, ok := rawID.(string)
+				if !ok {
+					return ErrInvalidConfigPath
+				}
+				if err := ValidateProviderStaticID(id); err != nil {
+					return err
+				}
+			}
+			if rawHeaders, hasHeaders := keyMap["headers"]; hasHeaders && rawHeaders != nil {
+				headers, err := normalizeKVMapValue(rawHeaders)
+				if err != nil {
+					return ErrInvalidConfigPath
+				}
+				if err := ValidateProviderKeyHeaders(headers); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}

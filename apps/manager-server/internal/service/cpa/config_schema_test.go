@@ -391,3 +391,114 @@ func TestIsConfigKVMapLeafAndReplaceRuleEdgeCases(t *testing.T) {
 		}
 	}
 }
+
+func TestWave1ExtensionSchemaRecognitionAndValidation(t *testing.T) {
+	// Pinned gateway leaf/group tables remain intact while Wave 1 extension
+	// routing sections and provider/key fields are registered explicitly.
+	sections := ExtensionConfigSectionPaths()
+	if len(sections) != 2 {
+		t.Fatalf("ExtensionConfigSectionPaths = %v, want 2 sections", sections)
+	}
+	for _, path := range []string{"routing.provider-groups", "routing.group-routing"} {
+		sec, ok := LookupExtensionConfigSection(path)
+		if !ok || !sec.ProtectedInSource || sec.Capability != "group_routing_v1" {
+			t.Fatalf("LookupExtensionConfigSection(%q) = (%+v, %v)", path, sec, ok)
+		}
+		if !IsExtensionRoutingSection(path) || !IsRecognizedCPAExtensionPath(path) {
+			t.Fatalf("expected %q to be recognized as routing extension section", path)
+		}
+	}
+	if !IsExtensionRoutingSection("routing.provider-groups[0].members") || !IsExtensionRoutingSection("Routing.Group-Routing.Default-Group") {
+		t.Fatal("expected nested/case-insensitive extension routing paths to be recognized")
+	}
+	if IsExtensionRoutingSection("routing.strategy") {
+		t.Fatal("routing.strategy must not be classified as an extension routing section")
+	}
+
+	protectedKeys := ProtectedRoutingSourceSubtreeKeys()
+	if len(protectedKeys) != 2 || protectedKeys[0] != "provider-groups" || protectedKeys[1] != "group-routing" {
+		t.Fatalf("ProtectedRoutingSourceSubtreeKeys = %v", protectedKeys)
+	}
+
+	// Provider and key extension fields (static id + key_headers_v1).
+	if !IsRecognizedProviderExtensionField("provider", "id") ||
+		!IsRecognizedProviderExtensionField("key", "id") ||
+		!IsRecognizedProviderExtensionField("key", "headers") ||
+		IsRecognizedProviderExtensionField("provider", "unknown") {
+		t.Fatal("unexpected provider/key extension field recognition")
+	}
+	for _, recognized := range []string{
+		"openai-compatibility[].id",
+		"openai-compatibility[].api-key-entries[].id",
+		"openai-compatibility[].api-key-entries[].headers",
+		"api-keys.openai.api-key-entries[].headers",
+		"api-keys.claude.id",
+		"claude-api-key[].id",
+		"codex-api-key[].headers",
+	} {
+		if !IsRecognizedCPAExtensionPath(recognized) {
+			t.Fatalf("expected extension path %q to be recognized", recognized)
+		}
+	}
+	if IsRecognizedCPAExtensionPath("routing.strategy") || IsRecognizedCPAExtensionPath("unknown.id") {
+		t.Fatal("unexpected non-extension path recognized")
+	}
+
+	// Static ID and key_headers_v1 validation.
+	for _, validID := range []string{"", "p_cmd_goat", "key-01_primary"} {
+		if err := ValidateProviderStaticID(validID); err != nil {
+			t.Fatalf("ValidateProviderStaticID(%q) = %v, want nil", validID, err)
+		}
+	}
+	for _, badID := range []string{" has space", "bad/id", "bad:id", "bad@id", strings.Repeat("a", 129)} {
+		if err := ValidateProviderStaticID(badID); !errors.Is(err, ErrInvalidConfigPath) {
+			t.Fatalf("ValidateProviderStaticID(%q) = %v, want ErrInvalidConfigPath", badID, err)
+		}
+	}
+
+	if err := ValidateProviderKeyHeaders(map[string]string{"X-Tenant-Id": "team-a", "X-Custom-Route": "fast"}); err != nil {
+		t.Fatalf("valid key headers rejected: %v", err)
+	}
+	for name, badHeaders := range map[string]map[string]string{
+		"reserved authorization":     {"Authorization": "Bearer secret"},
+		"reserved host":              {"host": "evil.example"},
+		"reserved cookie":            {"Cookie": "a=b"},
+		"reserved content-length":    {"Content-Length": "10"},
+		"reserved transfer-encoding": {"Transfer-Encoding": "chunked"},
+		"case duplicate":             {"X-Tag": "1", "x-tag": "2"},
+		"crlf value":                 {"X-Tag": "ok\r\nEvil: 1"},
+		"blank key":                  {" ": "v"},
+	} {
+		if err := ValidateProviderKeyHeaders(badHeaders); !errors.Is(err, ErrInvalidConfigPath) {
+			t.Fatalf("%s: expected ErrInvalidConfigPath, got %v", name, err)
+		}
+	}
+
+	entry := map[string]any{
+		"id":       "p_openai_main",
+		"name":     "OpenAI Main",
+		"base-url": "https://api.example.com/v1",
+		"api-key-entries": []any{
+			map[string]any{
+				"id":      "k_primary_1",
+				"api-key": "sk-test",
+				"headers": map[string]any{"X-Org": "eng"},
+			},
+		},
+	}
+	if err := ValidateProviderExtensionEntry(entry); err != nil {
+		t.Fatalf("valid provider extension entry rejected: %v", err)
+	}
+	badEntry := map[string]any{
+		"id": "p_openai_main",
+		"api-key-entries": []any{
+			map[string]any{
+				"id":      "k_bad",
+				"headers": map[string]any{"Authorization": "Bearer nope"},
+			},
+		},
+	}
+	if err := ValidateProviderExtensionEntry(badEntry); !errors.Is(err, ErrInvalidConfigPath) {
+		t.Fatalf("provider entry with reserved key header = %v, want ErrInvalidConfigPath", err)
+	}
+}
