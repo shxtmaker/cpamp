@@ -107,6 +107,9 @@ func (a *freshApplication) initExtensions(db *sql.DB, cfg config.Config) {
 		writerID = "cpamp-" + strings.TrimSpace(rec.Operation.Identity.InstallationID)
 	}
 	a.extRouter, a.extQuotaSvc = buildExtensionRouter(db, cfg, writerID, authority)
+	if a.extQuotaSvc != nil && a.closeCtx != nil {
+		a.extQuotaSvc.Start(a.closeCtx)
+	}
 }
 
 func (a *freshApplication) serveExtensions(w http.ResponseWriter, r *http.Request, op bootstrap.FreshOperation, subpath string) {
@@ -117,7 +120,7 @@ func (a *freshApplication) serveExtensions(w http.ResponseWriter, r *http.Reques
 	rt.ServeSubpath(w, r, subpath, op.ProductComplete)
 }
 
-func (u *upgradeCanonicalServer) initExtensions(cfg config.Config) {
+func (u *upgradeCanonicalServer) initExtensions(ctx context.Context, cfg config.Config) {
 	if u == nil || u.db == nil || u.db.SQLDB() == nil {
 		return
 	}
@@ -209,6 +212,16 @@ func (u *upgradeCanonicalServer) initExtensions(cfg config.Config) {
 		writerID = "cpamp-upgrade-" + strings.TrimSpace(u.sourceFingerprint)
 	}
 	u.extRouter, u.extQuotaSvc = buildExtensionRouter(sqlDB, cfg, writerID, authority)
+	if u.extQuotaSvc != nil && ctx != nil {
+		svc := u.extQuotaSvc
+		svc.Start(ctx)
+		u.bgWG.Add(1)
+		go func() {
+			defer u.bgWG.Done()
+			<-ctx.Done()
+			svc.Stop()
+		}()
+	}
 }
 
 func (u *upgradeCanonicalServer) serveExtensions(w http.ResponseWriter, r *http.Request, op model.UpgradeOperation, subpath string) {

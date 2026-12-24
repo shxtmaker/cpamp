@@ -217,7 +217,7 @@ func attachCompletedUpgradeRouting(
 	if err := u.initCanonicalResources(ctx, cfg, dep); err != nil {
 		return failClosed("upgrade_authority_unavailable", err)
 	}
-	u.initExtensions(cfg)
+	u.initExtensions(ctx, cfg)
 	u.bindCollectorLifecycleLocker(dep.CollectorWorker)
 	if dep.DesiredStateOut != nil {
 		*dep.DesiredStateOut = upgradeDesiredStateStore{owner: u}

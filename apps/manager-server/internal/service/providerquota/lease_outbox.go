@@ -43,7 +43,7 @@ func ComputeSlotID(serverID, targetKind, targetID, bindingRev, modelScope, sourc
 	normScope := normalizeModelScope(modelScope)
 	raw := strings.Join([]string{
 		strings.TrimSpace(serverID),
-		strings.TrimSpace(targetKind),
+		strings.ToLower(strings.TrimSpace(targetKind)),
 		strings.TrimSpace(targetID),
 		strings.TrimSpace(bindingRev),
 		normScope,
