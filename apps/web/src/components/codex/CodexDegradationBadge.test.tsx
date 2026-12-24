@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { CodexTargetDegradationSummary } from '@/types';
 import { CodexDegradationBadge } from './CodexDegradationBadge';
 import { CodexDegradationStatusCard } from './CodexDegradationStatusCard';
-import { isTopPNormal } from './codexFormatters';
+import { isTopPNormal, resolveCodexAuthProbeTarget } from './codexFormatters';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -49,6 +49,49 @@ describe('CodexDegradationBadge & CodexDegradationStatusCard', () => {
     expect(isTopPNormal(0.98)).toBe(false);
     expect(isTopPNormal(0.98, true)).toBe(true);
     expect(isTopPNormal(null)).toBeNull();
+  });
+
+  it('resolves canonical Codex auth target_id preferring matchedSummary -> raw.id -> fileName -> authIndex and omitting audio_capable', () => {
+    const withMatched = resolveCodexAuthProbeTarget({
+      matchedSummary: { target_id: 'canonical-auth-id', binding_rev: 'rev-9', model: 'gpt-6.3-astra' },
+      rawId: 'other-id',
+      fileName: 'codex-1.json',
+      authIndex: 'idx-99',
+      displayName: 'alice@example.com',
+    });
+    expect(withMatched).toEqual({
+      target_kind: 'auth',
+      target_id: 'canonical-auth-id',
+      binding_rev: 'rev-9',
+      display_name: 'alice@example.com',
+      model: 'gpt-6.3-astra',
+    });
+    expect('audio_capable' in withMatched).toBe(false);
+
+    const withRawId = resolveCodexAuthProbeTarget({
+      matchedSummary: null,
+      rawId: 'auth-id-from-cpa',
+      fileName: 'codex-2.json',
+      authIndex: 'idx-2',
+      displayName: 'bob@example.com',
+    });
+    expect(withRawId.target_id).toBe('auth-id-from-cpa');
+
+    const withFileNameFallback = resolveCodexAuthProbeTarget({
+      matchedSummary: null,
+      rawId: '',
+      fileName: 'codex-3.json',
+      authIndex: 'idx-3',
+    });
+    expect(withFileNameFallback.target_id).toBe('codex-3.json');
+
+    const withAuthIndexLastResort = resolveCodexAuthProbeTarget({
+      matchedSummary: null,
+      rawId: '',
+      fileName: '',
+      authIndex: 'idx-4',
+    });
+    expect(withAuthIndexLastResort.target_id).toBe('idx-4');
   });
 
   it('renders 正常, 疑似降智, 确认降智, and 已抑制：无可用替代路径 badges with reasons', () => {

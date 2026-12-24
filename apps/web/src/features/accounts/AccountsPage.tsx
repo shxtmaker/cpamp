@@ -371,8 +371,8 @@ import {
   CodexBudgetPreviewModal,
   CodexDegradationBadge,
   CodexProbeReportModal,
-  DEFAULT_ACTIVATION_MODEL,
   isPanelLiteRuntime,
+  resolveCodexAuthProbeTarget,
   useCodexDegradations,
   useCodexSingleProbe,
 } from '@/components/codex';
@@ -1714,18 +1714,6 @@ export function AccountsPage() {
       await codexDegradations.refresh();
     },
   });
-  const buildCodexAccountProbeTarget = useCallback(
-    (row: AccountRow): CodexProbeTargetSpec => ({
-      target_kind: 'auth',
-      target_id:
-        String(row.authIndex ?? '').trim() ||
-        String(row.raw.id ?? '').trim() ||
-        row.fileName,
-      display_name: row.accountLabel || row.fileName,
-      model: DEFAULT_ACTIVATION_MODEL,
-    }),
-    []
-  );
   const resolveCodexAccountDegradation = useCallback(
     (row: AccountRow): CodexTargetDegradationSummary | null => {
       if (!canUseCodexDegradationControls || row.provider !== CODEX_CONFIG.type) {
@@ -1733,10 +1721,10 @@ export function AccountsPage() {
       }
       return codexDegradations.findSummary(
         [
-          row.authIndex,
           typeof row.raw.id === 'string' ? row.raw.id : '',
-          typeof row.raw.account_id === 'string' ? row.raw.account_id : '',
           row.fileName,
+          row.authIndex,
+          typeof row.raw.account_id === 'string' ? row.raw.account_id : '',
           row.accountLabel,
           row.selectionKey,
         ],
@@ -1744,6 +1732,19 @@ export function AccountsPage() {
       );
     },
     [canUseCodexDegradationControls, codexDegradations]
+  );
+  const buildCodexAccountProbeTarget = useCallback(
+    (row: AccountRow): CodexProbeTargetSpec => {
+      const matchedSummary = resolveCodexAccountDegradation(row);
+      return resolveCodexAuthProbeTarget({
+        matchedSummary,
+        rawId: typeof row.raw.id === 'string' ? row.raw.id : '',
+        fileName: row.fileName,
+        authIndex: row.authIndex,
+        displayName: row.accountLabel || row.fileName,
+      });
+    },
+    [resolveCodexAccountDegradation]
   );
   const [documentVisible, setDocumentVisible] = useState(
     () => typeof document === 'undefined' || document.visibilityState !== 'hidden'

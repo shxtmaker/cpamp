@@ -338,11 +338,19 @@ describe('CodexDegradationConsole & CodexMonitoringWorkspaceCard', () => {
       })
     );
 
-    // Batch probe with budget preview confirmation
+    // Batch probe with budget preview confirmation (must omit audio_capable so backend catalog/input_modalities stay authoritative)
     await act(async () => {
       await root.findByProps({ 'data-testid': 'batch-probe-trigger-btn' }).props.onClick();
     });
     expect(mocks.previewCodexProbeBudget).toHaveBeenCalledTimes(1);
+    const previewTargets = mocks.previewCodexProbeBudget.mock.calls[0][2] as Array<
+      Record<string, unknown>
+    >;
+    expect(previewTargets).toHaveLength(2);
+    for (const targetSpec of previewTargets) {
+      expect(targetSpec.audio_capable).toBeUndefined();
+      expect('audio_capable' in targetSpec).toBe(false);
+    }
     await act(async () => {
       await root.findByProps({ 'data-testid': 'budget-preview-confirm-btn' }).props.onClick();
     });
@@ -351,6 +359,23 @@ describe('CodexDegradationConsole & CodexMonitoringWorkspaceCard', () => {
       'admin-key',
       expect.objectContaining({ preview_id: 'probe-prev-555' })
     );
+    const batchPayload = mocks.runCodexBatchProbe.mock.calls[0][2] as {
+      targets: Array<Record<string, unknown>>;
+    };
+    for (const targetSpec of batchPayload.targets) {
+      expect(targetSpec.audio_capable).toBeUndefined();
+    }
+
+    // Single probe button also omits audio_capable
+    await act(async () => {
+      await root.findByProps({ 'data-testid': 'single-probe-btn-codex-auth-1' }).props.onClick();
+    });
+    const singlePreviewTargets = mocks.previewCodexProbeBudget.mock.calls[1][2] as Array<
+      Record<string, unknown>
+    >;
+    expect(singlePreviewTargets).toHaveLength(1);
+    expect(singlePreviewTargets[0].audio_capable).toBeUndefined();
+    expect('audio_capable' in singlePreviewTargets[0]).toBe(false);
 
     // Switch to Runs tab and open full dual-probe report modal
     act(() => {

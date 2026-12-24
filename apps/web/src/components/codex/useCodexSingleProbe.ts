@@ -169,7 +169,6 @@ export function useCodexSingleProbe({
           binding_rev: run.binding_rev,
           display_name: run.display_name,
           model: run.model,
-          audio_capable: run.audio_capable,
         }
       );
       setReportOpen(true);

@@ -104,7 +104,6 @@ function toTargetSpec(
   policy: CodexProbePolicyConfig
 ): CodexProbeTargetSpec {
   const model = summary.model || policy.default_model || DEFAULT_ACTIVATION_MODEL;
-  const audioCapable = (policy.audio_capable_models ?? []).includes(model);
   return {
     target_kind:
       summary.target_kind === 'provider' || summary.target_kind === 'key'
@@ -114,7 +113,6 @@ function toTargetSpec(
     binding_rev: summary.binding_rev,
     display_name: summary.display_name,
     model,
-    audio_capable: audioCapable,
   };
 }
 

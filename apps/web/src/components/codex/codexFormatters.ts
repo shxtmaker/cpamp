@@ -448,3 +448,38 @@ export function validateCronExpressionClient(expr: string): string | null {
 export function isCodexProbeEligibleProviderKind(kind: string): boolean {
   return kind === 'openai' || kind === 'codex';
 }
+
+export interface CodexAuthTargetIdentityInput {
+  matchedSummary?: {
+    target_id?: string | null;
+    binding_rev?: string | null;
+    model?: string | null;
+  } | null;
+  rawId?: string | null;
+  fileName?: string | null;
+  authIndex?: string | null;
+  displayName?: string | null;
+}
+
+/**
+ * 解析 Codex OAuth 账号探测的规范 target_id：
+ * 优先复用已匹配的降智摘要 target_id，其次 CPA 规范 auth.ID (`raw.id`)，其次文件名，最后回退 authIndex，
+ * 避免与 CPA `BuildRoutingTargets` 的 `auth:<auth.ID>` 分桶割裂导致双次确认门禁失效。
+ */
+export function resolveCodexAuthProbeTarget(input: CodexAuthTargetIdentityInput) {
+  const targetId =
+    String(input.matchedSummary?.target_id ?? '').trim() ||
+    String(input.rawId ?? '').trim() ||
+    String(input.fileName ?? '').trim() ||
+    String(input.authIndex ?? '').trim();
+  return {
+    target_kind: 'auth' as const,
+    target_id: targetId,
+    ...(input.matchedSummary?.binding_rev
+      ? { binding_rev: input.matchedSummary.binding_rev }
+      : {}),
+    display_name:
+      String(input.displayName ?? '').trim() || String(input.fileName ?? '').trim() || targetId,
+    model: String(input.matchedSummary?.model ?? '').trim() || DEFAULT_ACTIVATION_MODEL,
+  };
+}
