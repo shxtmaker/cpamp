@@ -3,6 +3,7 @@
  */
 
 import { apiClient, type ScopedApiRequestConfig } from './client';
+import { isV8OpenAIKeyHeadersSupported } from './extensions';
 import {
   getPersistedOpenAIKeyEntryIndex,
   hasOpenAIKeyEntryConfiguration,
@@ -1025,6 +1026,8 @@ const serializeAuthIndex = (value?: string) => {
 
 const serializeApiKeyEntry = (entry: ApiKeyEntry) => {
   const payload: Record<string, unknown> = {};
+  const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+  if (id) payload.id = id;
   const apiKey = entry.apiKey?.trim();
   if (apiKey) {
     payload['api-key'] = apiKey;
@@ -1042,6 +1045,8 @@ const serializeApiKeyEntry = (entry: ApiKeyEntry) => {
 
 const serializeProviderKey = (config: ProviderKeyConfig) => {
   const payload: Record<string, unknown> = {};
+  const id = typeof config.id === 'string' ? config.id.trim() : '';
+  if (id) payload.id = id;
   const apiKey = config.apiKey?.trim();
   if (apiKey) payload['api-key'] = apiKey;
   const authIndex = serializeAuthIndex(config.authIndex);
@@ -1161,6 +1166,8 @@ const serializeClaudeUpdatePayload = (original: ProviderKeyConfig, value: Provid
 
 const serializeVertexKey = (config: ProviderKeyConfig) => {
   const payload: Record<string, unknown> = {};
+  const id = typeof config.id === 'string' ? config.id.trim() : '';
+  if (id) payload.id = id;
   const apiKey = config.apiKey?.trim();
   if (apiKey) payload['api-key'] = apiKey;
   const authIndex = serializeAuthIndex(config.authIndex);
@@ -1183,6 +1190,8 @@ const serializeVertexKey = (config: ProviderKeyConfig) => {
 
 const serializeGeminiKey = (config: GeminiKeyConfig) => {
   const payload: Record<string, unknown> = {};
+  const id = typeof config.id === 'string' ? config.id.trim() : '';
+  if (id) payload.id = id;
   const apiKey = config.apiKey?.trim();
   const baseUrl = config.baseUrl?.trim();
   if (!apiKey && !baseUrl) {
@@ -1215,6 +1224,8 @@ const serializeOpenAIProvider = (provider: OpenAIProviderConfig) => {
           .map((entry) => serializeApiKeyEntry(entry))
       : [],
   };
+  const id = typeof provider.id === 'string' ? provider.id.trim() : '';
+  if (id) payload.id = id;
   const authIndex = serializeAuthIndex(provider.authIndex);
   if (authIndex) payload['auth-index'] = authIndex;
   if (provider.prefix?.trim()) payload.prefix = provider.prefix.trim();
@@ -1545,6 +1556,7 @@ const cleanModelRecordForV8Family = (family: ProviderV8Family, model: unknown): 
 };
 
 const V8_BASE_NATIVE_GROUP_ALLOWED_FIELDS = [
+  'id',
   'name',
   'base-url',
   'keys',
@@ -1889,6 +1901,7 @@ const normalizeCloakForV8Write = (cloak: Record<string, unknown>): Record<string
 };
 
 const V8_OPENAI_COMPATIBILITY_GROUP_ALLOWED_FIELDS: Record<string, true> = {
+  id: true,
   name: true,
   priority: true,
   disabled: true,
@@ -2056,6 +2069,9 @@ const cleanV8GroupsForWrite = (
       const rawKeys = Array.isArray(group.keys) ? group.keys : [];
       nextGroup.keys = rawKeys.filter(isRecord).map((entry) => {
         const cleanedEntry: Record<string, unknown> = {};
+        if (typeof entry.id === 'string' && entry.id.trim()) {
+          cleanedEntry.id = entry.id.trim();
+        }
         const rawApiKey = entry['api-key'] ?? entry.apiKey ?? entry.api_key;
         if (rawApiKey !== undefined) {
           cleanedEntry['api-key'] = rawApiKey;
@@ -2066,6 +2082,18 @@ const cleanV8GroupsForWrite = (
         const rawProxyUrl = entry['proxy-url'] ?? entry.proxyUrl ?? entry.proxy_url;
         if (rawProxyUrl !== undefined) {
           cleanedEntry['proxy-url'] = rawProxyUrl;
+        }
+        if (isV8OpenAIKeyHeadersSupported() && isRecord(entry.headers)) {
+          const cleanedHeaders: Record<string, string> = {};
+          Object.entries(entry.headers).forEach(([headerKey, headerVal]) => {
+            const k = headerKey.trim();
+            if (k && typeof headerVal === 'string') {
+              cleanedHeaders[k] = headerVal;
+            }
+          });
+          if (Object.keys(cleanedHeaders).length > 0) {
+            cleanedEntry.headers = cleanedHeaders;
+          }
         }
         const rawConnectionPool =
           entry['connection-pool'] ?? entry.connectionPool ?? entry.connection_pool;
@@ -2108,7 +2136,7 @@ const cleanV8GroupsForWrite = (
       }
     });
 
-    const allowedMemberFields = new Set<string>(['api-key', ...getFamilyKeyOnlyFields(family)]);
+    const allowedMemberFields = new Set<string>(['id', 'api-key', ...getFamilyKeyOnlyFields(family)]);
     allowedGroupFields.forEach((field) => {
       if (field !== 'name' && field !== 'base-url' && field !== 'keys') {
         allowedMemberFields.add(field);

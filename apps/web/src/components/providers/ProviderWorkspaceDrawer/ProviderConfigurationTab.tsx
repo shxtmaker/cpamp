@@ -1,4 +1,4 @@
-import { useState, type Dispatch, type SetStateAction } from 'react';
+import { useState, type Dispatch, type ReactNode, type SetStateAction } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/Button';
 import { HeaderInputList } from '@/components/ui/HeaderInputList';
@@ -14,18 +14,12 @@ import {
   IconScrollText,
   IconShield,
   IconSlidersHorizontal,
-  IconTrash2,
 } from '@/components/ui/icons';
 import { parseSensitiveWordsText, type ProviderDrawerFormState } from './useProviderDrawerEditor';
 import type { CloakConfig } from '@/types';
-import {
-  MAX_CREDENTIAL_WEIGHT,
-  getCredentialWeightError,
-  toCredentialWeightInputValue,
-} from '@/utils/credentialWeight';
-import { preservePersistedOpenAIKeyEntry, updateOpenAIApiKey } from '@/utils/openAIKeyEntries';
 import { CoolingPolicySelect } from '../CoolingPolicySelect';
 import { CredentialWeightInput } from '../CredentialWeightInput';
+import { ProviderKeyCardList } from '../ProviderKeyCardList';
 import type { ProviderKind } from '../ProviderTable/rowData';
 import { buildApiKeyEntry, resolveClaudeFingerprintSelection } from '../utils';
 import styles from './ProviderWorkspaceDrawer.module.scss';
@@ -38,6 +32,9 @@ export interface ProviderConfigurationTabProps {
   saving: boolean;
   actionsDisabled: boolean;
   v8AliasSupported?: boolean;
+  supportsKeyHeaders?: boolean;
+  scopeKey?: string;
+  groupBindingSlot?: ReactNode;
   onOpenAIKeyCountChange?: (action: 'add' | 'remove', index?: number) => void;
 }
 
@@ -51,11 +48,13 @@ export function ProviderConfigurationTab({
   saving,
   actionsDisabled,
   v8AliasSupported,
+  supportsKeyHeaders = false,
+  scopeKey = 'drawer-config',
+  groupBindingSlot,
   onOpenAIKeyCountChange,
 }: ProviderConfigurationTabProps) {
   const { t } = useTranslation();
   const [singleKeyRevealed, setSingleKeyRevealed] = useState(false);
-  const [revealedOpenAIKeys, setRevealedOpenAIKeys] = useState<Set<number>>(() => new Set());
 
   const controlsDisabled = actionsDisabled || saving;
   const isOpenAI = activeKind === 'openai';
@@ -111,15 +110,6 @@ export function ProviderConfigurationTab({
         ...patch,
       },
     }));
-  };
-
-  const toggleOpenAIKeyReveal = (index: number) => {
-    setRevealedOpenAIKeys((prev) => {
-      const next = new Set(prev);
-      if (next.has(index)) next.delete(index);
-      else next.add(index);
-      return next;
-    });
   };
 
   return (
@@ -223,128 +213,22 @@ export function ProviderConfigurationTab({
         </div>
 
         {isOpenAI ? (
-          <div className={styles.keyList}>
-            {form.apiKeyEntries.map((entry, idx) => {
-              const weightErr = getCredentialWeightError(entry.weight);
-              return (
-                <div key={idx} className={styles.keyEntryEditorCard}>
-                  <div className={styles.keyEntryEditorHeader}>
-                    <span className={styles.keyIndexBadge}>#{idx + 1}</span>
-                    <div className={styles.sectionMetaActions}>
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        disabled={controlsDisabled || form.apiKeyEntries.length <= 1}
-                        onClick={() => {
-                          const prevCount = form.apiKeyEntries.length;
-                          setForm((prev) => ({
-                            ...prev,
-                            apiKeyEntries: prev.apiKeyEntries.filter((_, i) => i !== idx),
-                          }));
-                          onOpenAIKeyCountChange?.('remove', idx);
-                          void prevCount;
-                        }}
-                        aria-label={t('common.delete')}
-                      >
-                        <IconTrash2 size={13} />
-                      </Button>
-                    </div>
-                  </div>
-
-                  <div className={styles.keyEntryEditorGrid}>
-                    <Input
-                      label={t('common.api_key', { defaultValue: 'API Key' })}
-                      type={revealedOpenAIKeys.has(idx) ? 'text' : 'password'}
-                      autoComplete="off"
-                      className={styles.monoInput}
-                      placeholder={t('ai_providers.openai_key_placeholder')}
-                      value={entry.apiKey}
-                      onChange={(e) =>
-                        setForm((prev) => ({
-                          ...prev,
-                          apiKeyEntries: prev.apiKeyEntries.map((item, i) =>
-                            i === idx ? updateOpenAIApiKey(item, e.target.value) : item
-                          ),
-                        }))
-                      }
-                      disabled={controlsDisabled}
-                      rightElement={
-                        entry.apiKey ? (
-                          <button
-                            type="button"
-                            className={styles.inputEyeBtn}
-                            onClick={() => toggleOpenAIKeyReveal(idx)}
-                            disabled={controlsDisabled}
-                            aria-label={
-                              revealedOpenAIKeys.has(idx)
-                                ? t('common.hide', { defaultValue: '隐藏' })
-                                : t('common.reveal', { defaultValue: '显示明文' })
-                            }
-                          >
-                            {revealedOpenAIKeys.has(idx) ? (
-                              <IconEyeOff size={14} />
-                            ) : (
-                              <IconEye size={14} />
-                            )}
-                          </button>
-                        ) : undefined
-                      }
-                    />
-                    <Input
-                      label={t('ai_providers.weight_label')}
-                      type="text"
-                      inputMode="text"
-                      value={entry.weight ?? ''}
-                      onChange={(e) =>
-                        setForm((prev) => ({
-                          ...prev,
-                          apiKeyEntries: prev.apiKeyEntries.map((item, i) =>
-                            i === idx
-                              ? preservePersistedOpenAIKeyEntry(item, {
-                                  ...item,
-                                  weight: toCredentialWeightInputValue(e.target.value),
-                                })
-                              : item
-                          ),
-                        }))
-                      }
-                      disabled={controlsDisabled}
-                      error={
-                        weightErr
-                          ? t(
-                              weightErr === 'maximum'
-                                ? 'ai_providers.weight_error_maximum'
-                                : 'ai_providers.weight_error_integer',
-                              { max: MAX_CREDENTIAL_WEIGHT.toLocaleString() }
-                            )
-                          : undefined
-                      }
-                    />
-                    <Input
-                      label={t('ai_providers.proxy_url_label', { defaultValue: '代理' })}
-                      placeholder={t('ai_providers.openai_proxy_placeholder')}
-                      value={entry.proxyUrl ?? ''}
-                      onChange={(e) =>
-                        setForm((prev) => ({
-                          ...prev,
-                          apiKeyEntries: prev.apiKeyEntries.map((item, i) =>
-                            i === idx
-                              ? preservePersistedOpenAIKeyEntry(item, {
-                                  ...item,
-                                  proxyUrl: e.target.value,
-                                })
-                              : item
-                          ),
-                        }))
-                      }
-                      disabled={controlsDisabled}
-                    />
-                  </div>
-
-                </div>
-              );
-            })}
-          </div>
+          <ProviderKeyCardList
+            entries={form.apiKeyEntries}
+            onChange={(nextEntries, meta) => {
+              setForm((prev) => ({ ...prev, apiKeyEntries: nextEntries }));
+              if (meta.action === 'add') {
+                onOpenAIKeyCountChange?.('add', meta.index);
+              } else if (meta.action === 'remove') {
+                onOpenAIKeyCountChange?.('remove', meta.index);
+              }
+            }}
+            scopeKey={scopeKey}
+            disabled={controlsDisabled}
+            supportsKeyHeaders={supportsKeyHeaders}
+            showToolbar={false}
+            showStatus={false}
+          />
         ) : (
           <div className={styles.formGridTwo}>
             <div className={styles.formFullRow}>
@@ -697,6 +581,8 @@ export function ProviderConfigurationTab({
           })}
         />
       </section>
+
+      {groupBindingSlot}
     </div>
   );
 }

@@ -1,10 +1,56 @@
 @use '@/styles/variables.scss' as *;
+@use '@/styles/mixins.scss' as *;
+@use '@/components/providers/styles/provider-form-rhythm' as *;
 
 .modelItem {
+  @include provider-form-rhythm-tokens;
+
+  container-type: inline-size;
+  container-name: model-input-card;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: var(--provider-field-gap);
+  padding: var(--provider-card-padding);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--app-radius-md);
+  background: var(--surface-subtle);
   min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+
+  :global(.header-input-row) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto;
+    gap: var(--provider-inline-gap);
+    align-items: center;
+    min-width: 0;
+  }
+
+  :global(.header-input-row input) {
+    min-width: 0;
+    width: 100%;
+    box-sizing: border-box;
+  }
+}
+
+@container model-input-card (max-width: 479px) {
+  .modelItem :global(.header-input-row) {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: var(--provider-inline-gap);
+
+    > :nth-child(2) {
+      display: none;
+    }
+
+    > :nth-child(3) {
+      grid-column: 1 / -1;
+    }
+
+    > :nth-child(4) {
+      grid-column: 2 / 3;
+      grid-row: 1 / 2;
+    }
+  }
 }
 
 .columnHeaderRow {
@@ -38,21 +84,30 @@
 
 .advancedRow {
   display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px 12px;
+  flex-direction: column;
+  gap: var(--provider-inline-gap);
   margin: 0;
-  padding: 0 2px;
+  min-width: 0;
 }
 
 .advancedRowWithModalities {
-  display: grid;
-  grid-template-columns: auto minmax(160px, 1fr) minmax(160px, 1fr);
-  gap: 8px 10px;
-  align-items: center;
+  display: flex;
+  flex-direction: column;
+  gap: var(--provider-inline-gap);
+  min-width: 0;
+}
 
-  @include mobile {
-    grid-template-columns: minmax(0, 1fr);
+.modalitiesGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+  gap: var(--provider-inline-gap);
+  width: 100%;
+  min-width: 0;
+
+  input {
+    min-width: 0;
+    width: 100%;
+    box-sizing: border-box;
   }
 }
 
@@ -60,15 +115,16 @@
   display: flex;
   min-width: 0;
   flex-direction: column;
-  gap: $spacing-sm;
+  gap: var(--provider-inline-gap);
   margin-top: 0;
-  padding-left: $spacing-xs;
+  padding-top: var(--provider-inline-gap);
+  border-top: 1px solid color-mix(in srgb, var(--border-subtle) 72%, transparent);
 }
 
 .thinkingHeader {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   min-height: 22px;
 }
 
@@ -84,7 +140,7 @@
 .thinkingMode {
   display: flex;
   flex-wrap: wrap;
-  gap: $spacing-sm $spacing-md;
+  gap: 8px 14px;
 }
 
 .thinkingModeOption,
@@ -99,7 +155,7 @@
 }
 
 .thinkingModeOption {
-  gap: $spacing-xs;
+  gap: var(--provider-label-gap);
 }
 
 .thinkingModeOption input {
@@ -119,14 +175,14 @@
   display: flex;
   min-width: 0;
   flex-direction: column;
-  gap: $spacing-sm;
+  gap: var(--provider-inline-gap);
 }
 
 .thinkingOptionsHeader {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: $spacing-sm;
+  gap: var(--provider-inline-gap);
   flex-wrap: wrap;
 }
 
@@ -139,33 +195,34 @@
 .thinkingLevels {
   display: flex;
   flex-wrap: wrap;
-  gap: $spacing-sm $spacing-md;
+  gap: 8px 14px;
 }
 
 .thinkingUnknown {
   display: flex;
   flex-direction: column;
-  gap: $spacing-xs;
+  gap: var(--provider-hint-gap);
   padding-top: 2px;
 }
 
 .thinkingUnknownLevels {
   display: flex;
   flex-wrap: wrap;
-  gap: $spacing-xs;
+  gap: var(--provider-hint-gap);
 }
 
 .thinkingUnknownChip {
   display: inline-flex;
   max-width: 100%;
-  padding: $spacing-xs $spacing-sm;
+  padding: 4px 8px;
   overflow-wrap: anywhere;
   border: 1px solid var(--border-subtle);
   border-radius: var(--app-radius-pill);
-  background: var(--surface-subtle);
+  background: var(--bg-primary);
   color: var(--text-secondary);
   font-size: 12px;
   line-height: 1.4;
+  white-space: nowrap;
 }
 
 .thinkingUnknownHint {
@@ -175,7 +232,7 @@
 }
 
 .thinkingError {
-  color: var(--danger-color);
+  color: var(--error-color);
   font-size: 12px;
   line-height: 1.5;
 }

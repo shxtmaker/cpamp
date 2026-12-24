@@ -1,5 +1,6 @@
 @use '@/styles/variables.scss' as *;
 @use '@/styles/mixins.scss' as *;
+@use '../styles/provider-form-rhythm' as *;
 
 .headerMetaCode {
   color: var(--text-secondary);
@@ -89,20 +90,17 @@
 
 
 .drawerTabPanel {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  min-width: 0;
+  @include provider-form-rhythm;
 
   :global(.form-group) {
-    margin-bottom: 0;
+    margin: 0;
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: var(--provider-label-gap);
   }
 
   :global(.form-group > label) {
-    margin-bottom: 0;
+    margin: 0;
     display: inline-flex;
     align-items: center;
     gap: 5px;
@@ -130,7 +128,7 @@
   }
 
   :global(.hint) {
-    margin-top: 2px;
+    margin-top: var(--provider-hint-gap);
     color: var(--text-tertiary);
     font-size: 11.5px;
     line-height: 1.4;
@@ -140,8 +138,8 @@
 .sectionCard {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  padding: 14px 16px;
+  gap: var(--provider-field-gap);
+  padding: var(--provider-card-padding);
   border: 1px solid color-mix(in srgb, var(--border-color) 78%, transparent);
   border-radius: var(--app-radius-md);
   background: var(--bg-primary);
@@ -680,17 +678,11 @@
 .modelListStack {
   display: flex;
   flex-direction: column;
-  gap: 0;
+  gap: var(--provider-field-gap);
 }
 
 .modelEntryRow {
-  padding: 14px 0;
-  border-bottom: 1px solid color-mix(in srgb, var(--border-subtle) 78%, transparent);
-
-  &:last-child {
-    padding-bottom: 2px;
-    border-bottom: 0;
-  }
+  min-width: 0;
 }
 
 .modelInputRow {

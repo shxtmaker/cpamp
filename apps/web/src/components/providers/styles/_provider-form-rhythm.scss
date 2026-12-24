@@ -1,0 +1,51 @@
+// 提供商编辑器与抽屉统一垂直间距令牌（覆盖 OpenAI / Claude / Codex / Gemini / Vertex 编辑页、抽屉与 ModelInputList）
+// 所有令牌在此显式定义，满足 check:design-tokens R1（undefined-var）约束。
+
+@mixin provider-form-rhythm-tokens {
+  --provider-section-gap: 16px;
+  --provider-card-padding: 16px;
+  --provider-field-gap: 12px;
+  --provider-label-gap: 6px;
+  --provider-hint-gap: 4px;
+  --provider-inline-gap: 8px;
+}
+
+@mixin provider-form-rhythm {
+  @include provider-form-rhythm-tokens;
+
+  display: flex;
+  flex-direction: column;
+  gap: var(--provider-section-gap);
+  min-width: 0;
+
+  :global(.form-group) {
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--provider-label-gap);
+    min-width: 0;
+  }
+
+  :global(.form-group > label) {
+    margin: 0;
+  }
+
+  :global(.form-group .hint),
+  :global(.form-group .error-text) {
+    margin-top: var(--provider-hint-gap);
+  }
+}
+
+@mixin provider-form-section-card {
+  @include provider-form-rhythm-tokens;
+
+  display: flex;
+  flex-direction: column;
+  gap: var(--provider-field-gap);
+  padding: var(--provider-card-padding);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--app-radius-md);
+  background: var(--bg-primary);
+  box-shadow: var(--app-specular-highlight);
+  min-width: 0;
+}

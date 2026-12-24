@@ -1,8 +1,11 @@
-import type { Dispatch, SetStateAction } from 'react';
+import type { Dispatch, ReactNode, SetStateAction } from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Outlet, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
+import { useExtensionCapabilities } from '@/components/providers/hooks/useExtensionCapabilities';
+import { ProviderGroupBindingField } from './ProviderGroupBindingField';
+import { ensureProviderStaticId, useProviderGroupBinding } from './providerGroupBinding';
 import {
   providersApi,
   readBackClaudeConfigAfterSave,
@@ -72,6 +75,7 @@ export type ClaudeEditOutletContext = {
   handleBack: () => void;
   handleSave: () => Promise<void>;
   mergeDiscoveredModels: (selectedModels: ModelInfo[]) => void;
+  groupBindingSlot?: ReactNode;
 };
 
 const buildEmptyForm = (): ProviderFormState => ({
@@ -315,6 +319,18 @@ export function AiProvidersClaudeEditLayout() {
     return configs[editIndex];
   }, [configs, editIndex]);
 
+  const extensionCaps = useExtensionCapabilities();
+  const groupBindingEnabled =
+    extensionCaps.managerServiceAvailable &&
+    extensionCaps.hasGroupRoutingV1 &&
+    !extensionCaps.trialHold;
+  const groupBinding = useProviderGroupBinding({
+    enabled: groupBindingEnabled,
+    managerServiceBase: extensionCaps.managerServiceBase,
+    staticId: initialData?.id,
+    fallbackName: initialData?.name,
+  });
+
   const invalidIndex = editIndex !== null && !initialData;
 
   const availableModels = useMemo(
@@ -542,8 +558,12 @@ export function AiProvidersClaudeEditLayout() {
     try {
       const existingConfig = editIndex !== null ? configs[editIndex] : undefined;
       const v8Source = existingConfig?.v8Source ?? form.v8Source;
+      const staticId = groupBinding.isDirty
+        ? ensureProviderStaticId(existingConfig?.id, 'claude', form.name)
+        : existingConfig?.id;
       const payload: ProviderKeyConfig = {
         ...(v8Source ? { v8Source } : {}),
+        ...(staticId ? { id: staticId } : {}),
         name: form.name?.trim() || undefined,
         apiKey: form.apiKey.trim(),
         priority: form.priority !== undefined ? Math.trunc(form.priority) : undefined,
@@ -577,6 +597,14 @@ export function AiProvidersClaudeEditLayout() {
         await providersApi.updateClaudeConfig(configs[editIndex], payload);
       } else {
         await providersApi.createClaudeConfig(payload);
+      }
+
+      if (groupBindingEnabled && groupBinding.isDirty && extensionCaps.writable && staticId) {
+        await groupBinding.commitBindings({
+          staticId,
+          providerName: payload.name,
+          authIndex: payload.authIndex,
+        });
       }
 
       // The PUT succeeded: the config write is committed no matter what the
@@ -635,7 +663,10 @@ export function AiProvidersClaudeEditLayout() {
     draftKey,
     disableControls,
     editIndex,
+    extensionCaps.writable,
     form,
+    groupBinding,
+    groupBindingEnabled,
     handleBack,
     invalidIndex,
     invalidIndexParam,
@@ -646,6 +677,17 @@ export function AiProvidersClaudeEditLayout() {
     t,
     updateConfigValue,
   ]);
+
+  const groupBindingSlot = (
+    <ProviderGroupBindingField
+      visible={groupBindingEnabled}
+      availableGroups={groupBinding.availableGroups}
+      selectedGroupIds={groupBinding.selectedGroupIds}
+      onChange={groupBinding.setSelectedGroupIds}
+      loading={groupBinding.loading}
+      disabled={saving || disableControls || !extensionCaps.writable}
+    />
+  );
 
   return (
     <>
@@ -672,6 +714,7 @@ export function AiProvidersClaudeEditLayout() {
           handleBack,
           handleSave,
           mergeDiscoveredModels,
+          groupBindingSlot,
         } satisfies ClaudeEditOutletContext
       }
       />

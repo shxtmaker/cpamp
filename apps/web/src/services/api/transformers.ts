@@ -253,6 +253,8 @@ const normalizeApiKeyEntry = (entry: unknown, persistedIndex?: number): ApiKeyEn
     proxyUrl: proxyUrl ? String(proxyUrl) : undefined,
     headers,
   };
+  const id = record && typeof record.id === 'string' && record.id.trim() ? record.id.trim() : undefined;
+  if (id) result.id = id;
   if (weight !== undefined) result.weight = weight;
   if (authIndex) result.authIndex = authIndex;
   return markPersistedOpenAIKeyEntry(
@@ -276,6 +278,8 @@ const normalizeProviderKeyConfig = (
   if (!trimmed && !authIndex && !allowEndpointOnly) return null;
 
   const config: ProviderKeyConfig = { apiKey: trimmed };
+  const id = record && typeof record.id === 'string' && record.id.trim() ? record.id.trim() : undefined;
+  if (id) config.id = id;
   const name =
     record && typeof record.name === 'string' && record.name.trim()
       ? record.name.trim()
@@ -410,6 +414,8 @@ const normalizeGeminiKeyConfig = (
   if (!trimmed && !authIndex && !allowEndpointOnly) return null;
 
   const config: GeminiKeyConfig = { apiKey: trimmed };
+  const id = record && typeof record.id === 'string' && record.id.trim() ? record.id.trim() : undefined;
+  if (id) config.id = id;
   const name =
     record && typeof record.name === 'string' && record.name.trim()
       ? record.name.trim()
@@ -476,6 +482,9 @@ const normalizeOpenAIProvider = (provider: unknown): OpenAIProviderConfig | null
     baseUrl: String(baseUrl),
     apiKeyEntries,
   };
+  const id =
+    typeof provider.id === 'string' && provider.id.trim() ? provider.id.trim() : undefined;
+  if (id) result.id = id;
 
   const disabled = normalizeBoolean(provider.disabled ?? provider['disabled']);
   if (disabled !== undefined) result.disabled = disabled;

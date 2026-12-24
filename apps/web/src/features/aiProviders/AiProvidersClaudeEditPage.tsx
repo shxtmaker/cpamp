@@ -60,6 +60,7 @@ export function AiProvidersClaudeEditPage() {
     availableModels,
     handleBack,
     handleSave,
+    groupBindingSlot,
   } = useOutletContext<ClaudeEditOutletContext>();
 
   const title = hasIndexParam
@@ -687,6 +688,7 @@ export function AiProvidersClaudeEditPage() {
                 </>
               ) : null}
             </div>
+            {groupBindingSlot}
           </div>
         )}
       </Card>

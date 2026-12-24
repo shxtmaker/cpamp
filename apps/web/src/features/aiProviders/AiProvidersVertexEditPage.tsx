@@ -38,7 +38,11 @@ import {
   normalizeCredentialWeight,
 } from '@/utils/credentialWeight';
 import { parseProviderIndexParam } from '@/features/aiProviders/model/routeParams';
+import { useExtensionCapabilities } from '@/components/providers/hooks/useExtensionCapabilities';
+import { ProviderGroupBindingField } from './ProviderGroupBindingField';
+import { ensureProviderStaticId, useProviderGroupBinding } from './providerGroupBinding';
 import layoutStyles from './AiProvidersEditLayout.module.scss';
+import styles from './AiProvidersPage.module.scss';
 
 type LocationState = { fromAiProviders?: boolean } | null;
 
@@ -129,6 +133,18 @@ export function AiProvidersVertexEditPage() {
     if (editIndex === null) return undefined;
     return configs[editIndex];
   }, [configs, editIndex]);
+
+  const extensionCaps = useExtensionCapabilities();
+  const groupBindingEnabled =
+    extensionCaps.managerServiceAvailable &&
+    extensionCaps.hasGroupRoutingV1 &&
+    !extensionCaps.trialHold;
+  const groupBinding = useProviderGroupBinding({
+    enabled: groupBindingEnabled,
+    managerServiceBase: extensionCaps.managerServiceBase,
+    staticId: initialData?.id,
+    fallbackName: initialData?.name,
+  });
 
   const invalidIndex = editIndex !== null && !initialData;
 
@@ -267,7 +283,8 @@ export function AiProvidersVertexEditPage() {
     baseline.disableCooling !== form.disableCooling ||
     isHeadersDirty ||
     isModelsDirty ||
-    isExcludedModelsDirty;
+    isExcludedModelsDirty ||
+    groupBinding.isDirty;
   const canGuard = !loading && !saving && !invalidIndexParam && !invalidIndex;
 
   const { allowNextNavigation, blocker: unsavedChangesBlocker } = useUnsavedChangesGuard({
@@ -296,8 +313,12 @@ export function AiProvidersVertexEditPage() {
     try {
       const existingConfig = editIndex !== null ? configs[editIndex] : undefined;
       const v8Source = form.v8Source ?? existingConfig?.v8Source;
+      const staticId = groupBinding.isDirty
+        ? ensureProviderStaticId(existingConfig?.id, 'vertex', form.name)
+        : existingConfig?.id;
       const payload: ProviderKeyConfig = {
         ...(v8Source ? { v8Source } : {}),
+        ...(staticId ? { id: staticId } : {}),
         name: form.name?.trim() || undefined,
         apiKey: form.apiKey.trim(),
         priority:
@@ -319,6 +340,14 @@ export function AiProvidersVertexEditPage() {
         await providersApi.updateVertexConfig(configs[editIndex], payload);
       } else {
         await providersApi.createVertexConfig(payload);
+      }
+
+      if (groupBindingEnabled && groupBinding.isDirty && extensionCaps.writable && staticId) {
+        await groupBinding.commitBindings({
+          staticId,
+          providerName: payload.name,
+          authIndex: payload.authIndex,
+        });
       }
       const syncedList = await providersApi
         .getVertexConfigs()
@@ -351,7 +380,10 @@ export function AiProvidersVertexEditPage() {
     clearCache,
     configs,
     editIndex,
+    extensionCaps.writable,
     form,
+    groupBinding,
+    groupBindingEnabled,
     handleBack,
     showNotification,
     t,
@@ -399,7 +431,7 @@ export function AiProvidersVertexEditPage() {
         {invalidIndexParam || invalidIndex ? (
           <div className="hint">{t('common.invalid_provider_index')}</div>
         ) : (
-          <>
+          <div className={styles.providerEditForm}>
             <Input
               label={t('ai_providers.name_label', { defaultValue: '名称 / 别名' })}
               placeholder={t('ai_providers.name_placeholder_optional', {
@@ -486,7 +518,15 @@ export function AiProvidersVertexEditPage() {
               />
               <div className="hint">{t('ai_providers.excluded_models_hint')}</div>
             </div>
-          </>
+            <ProviderGroupBindingField
+              visible={groupBindingEnabled}
+              availableGroups={groupBinding.availableGroups}
+              selectedGroupIds={groupBinding.selectedGroupIds}
+              onChange={groupBinding.setSelectedGroupIds}
+              loading={groupBinding.loading}
+              disabled={disableControls || saving || !extensionCaps.writable}
+            />
+          </div>
         )}
       </Card>
       </SecondaryScreenShell>

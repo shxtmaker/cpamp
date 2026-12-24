@@ -918,7 +918,11 @@ describe('ProviderWorkspaceDrawer', () => {
     expect(mocks.updateClaudeConfig).not.toHaveBeenCalled();
     expect(mocks.saveClaudeConfigs).not.toHaveBeenCalled();
     const alertNode = claudeRenderer!.root.find((node) => node.props.role === 'alert');
-    expect(extractText(alertNode)).toContain('Provider configuration changed');
+    expect(extractText(alertNode)).toContain(
+      i18n.t('notification.provider_conflict_refresh', {
+        defaultValue: 'Provider configuration changed; refresh and try again.',
+      })
+    );
 
     // 2. Non-empty OpenAI latestList missing target -> conflict error, no overwrite
     mocks.getOpenAIProviders.mockResolvedValue([

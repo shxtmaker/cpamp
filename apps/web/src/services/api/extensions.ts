@@ -1,0 +1,509 @@
+import axios, { type AxiosRequestConfig } from 'axios';
+import type {
+  ExtensionCapabilitiesResponse,
+  ExtensionReadStatus,
+  GroupPolicyResponse,
+  GroupPolicySaveRequest,
+  ProviderQuotaConfig,
+  ProviderQuotaQueryRequest,
+  ProviderQuotaQueryResponse,
+  ProviderQuotaSnapshot,
+  RoutingPreviewRequest,
+  RoutingPreviewResponse,
+  RoutingTargetsResponse,
+  RuntimeOverrideSlot,
+} from '@/types';
+import { normalizeApiBase } from '@/utils/connection';
+import { isProxyRedirectFailure, withSameOriginEdgeAuthAxiosConfig } from '@/utils/edgeAuthCookies';
+import { isValidHeaderCredentialValue } from '@/utils/headerCredential';
+
+export const CLIENT_SESSION_HEADER = 'X-CPAMP-Client-Session';
+const CLIENT_SESSION_STORAGE_KEY = 'cpamp_client_session_id';
+const EXTENSIONS_TIMEOUT_MS = 20_000;
+
+let fallbackClientSessionId: string | null = null;
+
+function generateSessionId(): string {
+  const cryptoObj = globalThis.crypto;
+  if (cryptoObj && typeof cryptoObj.randomUUID === 'function') {
+    return cryptoObj.randomUUID();
+  }
+  if (cryptoObj && typeof cryptoObj.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    cryptoObj.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  return `sess-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+/**
+ * Returns a stable per-browser-tab session identifier for X-CPAMP-Client-Session.
+ * Stored in sessionStorage so each browser tab owns an isolated session.
+ */
+export function getClientSessionId(): string {
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      const existing = window.sessionStorage.getItem(CLIENT_SESSION_STORAGE_KEY)?.trim();
+      if (existing) {
+        return existing;
+      }
+      const created = generateSessionId();
+      window.sessionStorage.setItem(CLIENT_SESSION_STORAGE_KEY, created);
+      return created;
+    }
+  } catch {
+    // Fall back to in-memory per-tab session ID when storage is restricted.
+  }
+  if (!fallbackClientSessionId) {
+    fallbackClientSessionId = generateSessionId();
+  }
+  return fallbackClientSessionId;
+}
+
+/** Test-only helper to reset in-memory session cache between isolated specs. */
+export function resetClientSessionIdForTests(): void {
+  fallbackClientSessionId = null;
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.removeItem(CLIENT_SESSION_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors in restricted environments.
+  }
+}
+
+/**
+ * Resolves the Manager extensions base URL `<controlPrefix>/api/v2/extensions`
+ * from `managerServiceBase` (which in Full Web ends with `/api/v2/cpamp`).
+ */
+export function resolveExtensionsBaseUrl(managerServiceBase: string): string {
+  const normalized = normalizeApiBase(managerServiceBase).replace(/\/+$/, '');
+  if (!normalized) return '';
+  if (/\/api\/v2\/extensions$/i.test(normalized)) {
+    return normalized;
+  }
+  if (/\/api\/v2\/cpamp$/i.test(normalized)) {
+    return normalized.replace(/\/api\/v2\/cpamp$/i, '/api/v2/extensions');
+  }
+  if (/\/api\/v2$/i.test(normalized)) {
+    return `${normalized}/extensions`;
+  }
+  return `${normalized}/api/v2/extensions`;
+}
+
+export interface ExtensionsApiError extends Error {
+  status?: number;
+  code?: string;
+  details?: unknown;
+  data?: unknown;
+  proxyRedirect?: boolean;
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+
+const buildExtensionUrl = (managerServiceBase: string, subpath: string): string => {
+  const base = resolveExtensionsBaseUrl(managerServiceBase);
+  if (!base) {
+    const err = new Error('Manager service base URL is not configured') as ExtensionsApiError;
+    err.name = 'ExtensionsApiError';
+    err.code = 'manager_service_unavailable';
+    throw err;
+  }
+  const cleanPath = subpath.startsWith('/') ? subpath : `/${subpath}`;
+  return `${base}${cleanPath}`;
+};
+
+const buildExtensionHeaders = (
+  managementKey?: string,
+  extraHeaders?: Record<string, string>
+): Record<string, string> => {
+  const headers: Record<string, string> = {
+    [CLIENT_SESSION_HEADER]: getClientSessionId(),
+    ...(extraHeaders ?? {}),
+  };
+  if (managementKey) {
+    if (!isValidHeaderCredentialValue(managementKey)) {
+      const err = new Error('Invalid admin key') as ExtensionsApiError;
+      err.name = 'ExtensionsApiError';
+      err.status = 401;
+      err.code = 'invalid_admin_key';
+      throw err;
+    }
+    headers.Authorization = `Bearer ${managementKey}`;
+  }
+  return headers;
+};
+
+const toExtensionsApiError = (error: unknown): ExtensionsApiError => {
+  if (axios.isAxiosError(error)) {
+    const data = error.response?.data;
+    const record = isRecord(data) ? data : null;
+    const rawError = typeof record?.error === 'string' ? record.error.trim() : '';
+    const rawMessage = typeof record?.message === 'string' ? record.message.trim() : '';
+    const message = rawMessage || rawError || error.message || 'Extension API request failed';
+    const apiError = new Error(message) as ExtensionsApiError;
+    apiError.name = 'ExtensionsApiError';
+    apiError.status = error.response?.status;
+    apiError.code = rawError || error.code;
+    apiError.details = data;
+    apiError.data = data;
+    if (isProxyRedirectFailure(error)) {
+      apiError.proxyRedirect = true;
+    }
+    return apiError;
+  }
+  if (error instanceof Error) {
+    return error as ExtensionsApiError;
+  }
+  const fallback = new Error(
+    typeof error === 'string' ? error : 'Extension API request failed'
+  ) as ExtensionsApiError;
+  fallback.name = 'ExtensionsApiError';
+  return fallback;
+};
+
+const isPanelLiteBuild = (): boolean =>
+  typeof __PANEL_LITE__ !== 'undefined' && Boolean(__PANEL_LITE__);
+
+let v8OpenAIKeyHeadersSupported = false;
+
+/**
+ * 同步当前已连接 CPA 网关是否声明支持 `key_headers_v1` 扩展能力。
+ * 未确认支持前保持 false，避免向旧版严格 KnownFields(true) 的 V8 接口写入未知 `headers` 字段。
+ */
+export const setV8OpenAIKeyHeadersSupported = (supported: boolean): void => {
+  v8OpenAIKeyHeadersSupported = Boolean(supported);
+};
+
+export const isV8OpenAIKeyHeadersSupported = (): boolean => v8OpenAIKeyHeadersSupported;
+
+const runRequest = async <T>(operation: () => Promise<T>): Promise<T> => {
+  if (isPanelLiteBuild()) {
+    throw toExtensionsApiError(new Error('Manager extension API is unavailable in Panel Lite'));
+  }
+  try {
+    return await operation();
+  } catch (error) {
+    throw toExtensionsApiError(error);
+  }
+};
+
+const makeAxiosConfig = (
+  url: string,
+  managementKey?: string,
+  options?: { signal?: AbortSignal; extraHeaders?: Record<string, string>; timeout?: number }
+): AxiosRequestConfig =>
+  withSameOriginEdgeAuthAxiosConfig(url, {
+    timeout: options?.timeout ?? EXTENSIONS_TIMEOUT_MS,
+    signal: options?.signal,
+    headers: buildExtensionHeaders(managementKey, options?.extraHeaders),
+  }) ?? {
+    timeout: options?.timeout ?? EXTENSIONS_TIMEOUT_MS,
+    signal: options?.signal,
+    headers: buildExtensionHeaders(managementKey, options?.extraHeaders),
+  };
+
+export interface QuotaConfigSavePayload extends ProviderQuotaConfig {
+  secret_value?: string;
+}
+
+export interface QuotaSecretSavePayload {
+  target_kind: 'provider' | 'key' | 'oauth_pool' | 'auth';
+  target_id: string;
+  secret_key?: string;
+  secret_value: string;
+}
+
+export interface QuotaRefreshRequest {
+  target_kind: 'provider' | 'key' | 'oauth_pool' | 'auth';
+  target_id: string;
+}
+
+export interface RuntimeLeasesResponse {
+  status?: ExtensionReadStatus;
+  items: RuntimeOverrideSlot[];
+}
+
+export const UNSUPPORTED_CAPABILITIES_RESPONSE: ExtensionCapabilitiesResponse = {
+  status: 'unsupported',
+  mode: 'unknown',
+  supported: false,
+  writable: false,
+  capabilities: [],
+};
+
+export const extensionsApi = {
+  getCapabilities: async (
+    managerServiceBase: string,
+    managementKey?: string,
+    signal?: AbortSignal
+  ): Promise<ExtensionCapabilitiesResponse> => {
+    if (isPanelLiteBuild()) {
+      return { ...UNSUPPORTED_CAPABILITIES_RESPONSE };
+    }
+    const url = buildExtensionUrl(managerServiceBase, '/capabilities');
+    try {
+      const response = await axios.get<ExtensionCapabilitiesResponse>(
+        url,
+        makeAxiosConfig(url, managementKey, { signal })
+      );
+      const data = response.data;
+      if (!isRecord(data)) {
+        return { ...UNSUPPORTED_CAPABILITIES_RESPONSE };
+      }
+      return {
+        ...data,
+        supported: Boolean(data.supported),
+        writable: Boolean(data.writable),
+        capabilities: Array.isArray(data.capabilities) ? data.capabilities : [],
+      };
+    } catch (error) {
+      const normalized = toExtensionsApiError(error);
+      if (normalized.status === 404 || normalized.status === 501) {
+        return { ...UNSUPPORTED_CAPABILITIES_RESPONSE };
+      }
+      throw normalized;
+    }
+  },
+
+  queryQuotas: async (
+    managerServiceBase: string,
+    managementKey: string | undefined,
+    payload: ProviderQuotaQueryRequest,
+    signal?: AbortSignal
+  ): Promise<ProviderQuotaQueryResponse> => {
+    if (!payload.targets.length) {
+      return { status: 'ok', items: [] };
+    }
+    const url = buildExtensionUrl(managerServiceBase, '/quotas/query');
+    return runRequest(async () => {
+      const response = await axios.post<ProviderQuotaQueryResponse>(
+        url,
+        payload,
+        makeAxiosConfig(url, managementKey, { signal })
+      );
+      const data = response.data;
+      return {
+        status: data?.status ?? 'ok',
+        server_id: data?.server_id,
+        items: Array.isArray(data?.items) ? data.items : [],
+      };
+    });
+  },
+
+  getQuotaConfig: async (
+    managerServiceBase: string,
+    managementKey: string | undefined,
+    target: { target_kind: 'provider' | 'key' | 'oauth_pool' | 'auth'; target_id: string },
+    signal?: AbortSignal
+  ): Promise<ProviderQuotaConfig | null> => {
+    const params = new URLSearchParams({
+      target_kind: target.target_kind,
+      target_id: target.target_id,
+    });
+    const url = buildExtensionUrl(managerServiceBase, `/quotas/config?${params.toString()}`);
+    try {
+      const response = await axios.get<ProviderQuotaConfig | { config?: ProviderQuotaConfig | null }>(
+        url,
+        makeAxiosConfig(url, managementKey, { signal })
+      );
+      const data = response.data;
+      if (!data) return null;
+      if (isRecord(data) && 'config' in data) {
+        return (data.config as ProviderQuotaConfig | null) ?? null;
+      }
+      return data as ProviderQuotaConfig;
+    } catch (error) {
+      const normalized = toExtensionsApiError(error);
+      if (normalized.status === 404) {
+        return null;
+      }
+      throw normalized;
+    }
+  },
+
+  saveQuotaConfig: async (
+    managerServiceBase: string,
+    managementKey: string | undefined,
+    payload: QuotaConfigSavePayload
+  ): Promise<ProviderQuotaConfig> => {
+    const url = buildExtensionUrl(managerServiceBase, '/quotas/config');
+    return runRequest(async () => {
+      const response = await axios.put<ProviderQuotaConfig>(
+        url,
+        payload,
+        makeAxiosConfig(url, managementKey)
+      );
+      return response.data;
+    });
+  },
+
+  saveQuotaSecret: async (
+    managerServiceBase: string,
+    managementKey: string | undefined,
+    payload: QuotaSecretSavePayload
+  ): Promise<{ has_secret: boolean; secret_updated_at_ms?: number }> => {
+    const url = buildExtensionUrl(managerServiceBase, '/quotas/secrets');
+    return runRequest(async () => {
+      const response = await axios.put<{ has_secret: boolean; secret_updated_at_ms?: number }>(
+        url,
+        payload,
+        makeAxiosConfig(url, managementKey)
+      );
+      return response.data;
+    });
+  },
+
+  refreshQuota: async (
+    managerServiceBase: string,
+    managementKey: string | undefined,
+    payload: QuotaRefreshRequest,
+    signal?: AbortSignal
+  ): Promise<ProviderQuotaSnapshot> => {
+    const url = buildExtensionUrl(managerServiceBase, '/quotas/refresh');
+    return runRequest(async () => {
+      const response = await axios.post<ProviderQuotaSnapshot | { snapshot?: ProviderQuotaSnapshot }>(
+        url,
+        payload,
+        makeAxiosConfig(url, managementKey, { signal })
+      );
+      const data = response.data;
+      if (isRecord(data) && 'snapshot' in data && isRecord(data.snapshot)) {
+        return data.snapshot as unknown as ProviderQuotaSnapshot;
+      }
+      return data as ProviderQuotaSnapshot;
+    });
+  },
+
+  listLeases: async (
+    managerServiceBase: string,
+    managementKey?: string,
+    signal?: AbortSignal
+  ): Promise<RuntimeLeasesResponse> => {
+    const url = buildExtensionUrl(managerServiceBase, '/leases');
+    return runRequest(async () => {
+      const response = await axios.get<RuntimeLeasesResponse>(
+        url,
+        makeAxiosConfig(url, managementKey, { signal })
+      );
+      return {
+        status: response.data?.status ?? 'ok',
+        items: Array.isArray(response.data?.items) ? response.data.items : [],
+      };
+    });
+  },
+
+  fenceLeases: async (
+    managerServiceBase: string,
+    managementKey: string | undefined,
+    payload?: { reason?: string; scope?: string }
+  ): Promise<Record<string, unknown>> => {
+    const url = buildExtensionUrl(managerServiceBase, '/leases/fence');
+    return runRequest(async () => {
+      const response = await axios.post<Record<string, unknown>>(
+        url,
+        payload ?? {},
+        makeAxiosConfig(url, managementKey)
+      );
+      return response.data ?? {};
+    });
+  },
+
+  getRoutingTargets: async (
+    managerServiceBase: string,
+    managementKey?: string,
+    signal?: AbortSignal
+  ): Promise<RoutingTargetsResponse> => {
+    const url = buildExtensionUrl(managerServiceBase, '/routing/targets');
+    return runRequest(async () => {
+      const response = await axios.get<RoutingTargetsResponse>(
+        url,
+        makeAxiosConfig(url, managementKey, { signal })
+      );
+      const data = response.data;
+      return {
+        status: data?.status ?? 'ok',
+        server_id: data?.server_id ?? '',
+        boot_id: data?.boot_id,
+        applied_rev: data?.applied_rev ?? 0,
+        targets: Array.isArray(data?.targets) ? data.targets : [],
+      };
+    });
+  },
+
+  getGroupPolicy: async (
+    managerServiceBase: string,
+    managementKey?: string,
+    signal?: AbortSignal
+  ): Promise<GroupPolicyResponse> => {
+    const url = buildExtensionUrl(managerServiceBase, '/routing/group-policy');
+    return runRequest(async () => {
+      const response = await axios.get<GroupPolicyResponse>(
+        url,
+        makeAxiosConfig(url, managementKey, { signal })
+      );
+      const data = response.data;
+      return {
+        status: data?.status ?? 'ok',
+        server_id: data?.server_id ?? '',
+        boot_id: data?.boot_id,
+        applied_rev: data?.applied_rev ?? 0,
+        etag: data?.etag ?? '',
+        'provider-groups': Array.isArray(data?.['provider-groups']) ? data['provider-groups'] : [],
+        'group-routing': data?.['group-routing'] ?? {
+          enabled: false,
+          'max-attempts': 3,
+          'reserve-backup-attempt': true,
+          'allow-group-prefix': true,
+          'unbound-policy': 'default',
+        },
+      };
+    });
+  },
+
+  previewGroupPolicy: async (
+    managerServiceBase: string,
+    managementKey: string | undefined,
+    payload: RoutingPreviewRequest,
+    signal?: AbortSignal
+  ): Promise<RoutingPreviewResponse> => {
+    const url = buildExtensionUrl(managerServiceBase, '/routing/preview');
+    return runRequest(async () => {
+      const response = await axios.post<RoutingPreviewResponse>(
+        url,
+        payload,
+        makeAxiosConfig(url, managementKey, { signal })
+      );
+      const data = response.data;
+      return {
+        preview_id: data?.preview_id ?? '',
+        valid: Boolean(data?.valid),
+        warnings: Array.isArray(data?.warnings) ? data.warnings : [],
+        errors: Array.isArray(data?.errors) ? data.errors : [],
+        affected_clients: Array.isArray(data?.affected_clients) ? data.affected_clients : [],
+        resolved_chain: Array.isArray(data?.resolved_chain) ? data.resolved_chain : [],
+      };
+    });
+  },
+
+  saveGroupPolicy: async (
+    managerServiceBase: string,
+    managementKey: string | undefined,
+    payload: GroupPolicySaveRequest
+  ): Promise<GroupPolicyResponse> => {
+    const url = buildExtensionUrl(managerServiceBase, '/routing/group-policy');
+    const extraHeaders: Record<string, string> = {};
+    if (payload.etag?.trim()) {
+      extraHeaders['If-Match'] = payload.etag.trim();
+    }
+    return runRequest(async () => {
+      const response = await axios.put<GroupPolicyResponse>(
+        url,
+        payload,
+        makeAxiosConfig(url, managementKey, { extraHeaders })
+      );
+      return response.data;
+    });
+  },
+};
