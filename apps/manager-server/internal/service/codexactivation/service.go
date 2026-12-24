@@ -738,7 +738,6 @@ func (s *Service) schedulerLoop(ctx context.Context) {
 	ticker := time.NewTicker(s.tickInterval)
 	defer ticker.Stop()
 
-	s.RunSchedulerTick(ctx)
 	for {
 		select {
 		case <-ctx.Done():
