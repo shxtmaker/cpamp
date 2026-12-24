@@ -204,7 +204,16 @@ func TestControllerCapabilitiesFlatContractSecretsMaskingAndFullFlow(t *testing.
 		t.Fatalf("GET /quotas/secrets failed or leaked plaintext: code=%d body=%s", recSecList.Code, recSecList.Body.String())
 	}
 
-	// 3. PUT /quotas/config + POST /quotas/refresh + 5s 节流返回 429 + POST /quotas/query。
+	// 3. PUT /quotas/config + 校验拒绝 extra_config["test_origin"] 注入 + POST /quotas/refresh + 5s 节流返回 429 + POST /quotas/query。
+	reqBadCfg := httptest.NewRequest(http.MethodPut, "/api/v2/extensions/quotas/config", bytes.NewBufferString(
+		`{"target_kind":"provider","target_id":"p-or","source":"openrouter-account","enabled":true,"poll_interval_sec":300,"auto_action":"none","extra_config":{"test_origin":"http://169.254.169.254"}}`,
+	))
+	recBadCfg := httptest.NewRecorder()
+	rt.ServeSubpath(recBadCfg, reqBadCfg, "quotas/config", true)
+	if recBadCfg.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("PUT /quotas/config with test_origin must be rejected with 422, got %d body=%s", recBadCfg.Code, recBadCfg.Body.String())
+	}
+
 	reqCfg := httptest.NewRequest(http.MethodPut, "/api/v2/extensions/quotas/config", bytes.NewBufferString(
 		`{"target_kind":"provider","target_id":"p-ds","source":"deepseek","enabled":true,"poll_interval_sec":300,"auto_action":"none"}`,
 	))

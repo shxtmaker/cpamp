@@ -406,6 +406,11 @@ func TestDirectAdaptersAndSubscriptionProviderExtension(t *testing.T) {
 	defer srv.Close()
 
 	fetcher := NewAdapterFetcher(nil, vault, srv.Client())
+	fetcher.testOriginOverrides = map[string]string{
+		SourceOpenRouterAccount: srv.URL,
+		SourceOpenDesign:        srv.URL,
+		SourceNewAPIUser:        srv.URL,
+	}
 
 	metaOR, _ := vault.SaveSecret(ctx, "srv-1", "p-or", SourceOpenRouterAccount, "", "or-mgmt-key")
 	resOR, err := fetcher.Fetch(ctx, "srv-1", "rev-1", ProviderQuotaConfig{
@@ -413,7 +418,6 @@ func TestDirectAdaptersAndSubscriptionProviderExtension(t *testing.T) {
 		TargetID:    "p-or",
 		Source:      SourceOpenRouterAccount,
 		SecretRefID: metaOR.SecretRefID,
-		ExtraConfig: map[string]any{"test_origin": srv.URL},
 	})
 	if err != nil || !resOR.Complete || *resOR.Metrics[0].Remaining != "37.75" {
 		t.Fatalf("OpenRouter Account fetch = (%+v, %v)", resOR, err)
@@ -426,7 +430,6 @@ func TestDirectAdaptersAndSubscriptionProviderExtension(t *testing.T) {
 		Source:      SourceOpenDesign,
 		WorkspaceID: "ws-1",
 		SecretRefID: metaOD.SecretRefID,
-		ExtraConfig: map[string]any{"test_origin": srv.URL},
 	})
 	if err != nil || !resOD.Complete || len(resOD.Metrics) != 1 || *resOD.Metrics[0].Remaining != "600" {
 		t.Fatalf("OpenDesign fetch = (%+v, %v)", resOD, err)
@@ -439,10 +442,23 @@ func TestDirectAdaptersAndSubscriptionProviderExtension(t *testing.T) {
 		Source:      SourceNewAPIUser,
 		AccountID:   "42",
 		SecretRefID: metaNA.SecretRefID,
-		ExtraConfig: map[string]any{"test_origin": srv.URL},
 	})
 	if err != nil || !resNA.Complete || resNA.Metrics[0].Unit != "quota" || *resNA.Metrics[0].Remaining != "250000" {
 		t.Fatalf("NewAPI User fetch = (%+v, %v)", resNA, err)
+	}
+
+	// 验证即使攻击者在 ExtraConfig 注入 test_origin 也绝不会绕过官方域名 / SSRF 校验。
+	strictFetcher := NewAdapterFetcher(nil, vault, srv.Client())
+	if _, err := strictFetcher.Fetch(ctx, "srv-1", "rev-1", ProviderQuotaConfig{
+		TargetKind:     "provider",
+		TargetID:       "p-na",
+		Source:         SourceNewAPIUser,
+		AccountID:      "42",
+		SecretRefID:    metaNA.SecretRefID,
+		CustomEndpoint: "http://169.254.169.254",
+		ExtraConfig:    map[string]any{"test_origin": srv.URL},
+	}); err == nil {
+		t.Fatal("ExtraConfig[\"test_origin\"] must NEVER bypass CustomEndpoint SSRF validation")
 	}
 
 	// 2. 注册 SubscriptionQuotaProvider 联动扩展接口。
