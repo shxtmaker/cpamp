@@ -28,10 +28,15 @@ import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedT
 import { useConfigStore, useNotificationStore } from '@/stores';
 import { copyToClipboard } from '@/utils/clipboard';
 import { getProviderKindIcon, PROVIDER_KIND_LABELS } from '../ProviderTable/kindMeta';
-import type { ProviderV8GroupSource } from '@/types';
+import type { ProviderQuotaSnapshot, ProviderV8GroupSource } from '@/types';
 import type { ProviderKind, ProviderRow } from '../ProviderTable/rowData';
 import type { ProviderDrawerTab } from '../types';
 import type { ProviderRecentUsageMap } from '../utils';
+import { ProviderGroupBindingField } from '@/features/aiProviders/ProviderGroupBindingField';
+import {
+  ensureProviderStaticId,
+  useProviderGroupBinding,
+} from '@/features/aiProviders/providerGroupBinding';
 import { ProviderConfigurationTab } from './ProviderConfigurationTab';
 import { ProviderConnectivityTab } from './ProviderConnectivityTab';
 import { ProviderModelsTab } from './ProviderModelsTab';
@@ -45,6 +50,7 @@ import {
 import styles from './ProviderWorkspaceDrawer.module.scss';
 
 export interface ProviderSavedIdentityHint {
+  id?: string;
   name?: string;
   apiKey?: string;
   baseUrl?: string;
@@ -76,6 +82,14 @@ export interface ProviderWorkspaceDrawerProps {
   routingStrategy?: string;
   globalDisableCooling?: boolean;
   sessionId?: string | number;
+  managerServiceAvailable?: boolean;
+  managerServiceBase?: string;
+  quotaSnapshot?: ProviderQuotaSnapshot | null;
+  extensionWritable?: boolean;
+  extensionTrialHold?: boolean;
+  supportsKeyHeaders?: boolean;
+  supportsGroupRouting?: boolean;
+  onQuotaSnapshotUpdated?: (rowKey: string, snapshot: ProviderQuotaSnapshot) => void;
   onClose: () => void;
   onSaved: (
     kind: ProviderKind,
@@ -125,6 +139,14 @@ export function ProviderWorkspaceDrawer({
   routingStrategy,
   globalDisableCooling,
   sessionId,
+  managerServiceAvailable = false,
+  managerServiceBase = '',
+  quotaSnapshot = null,
+  extensionWritable = false,
+  extensionTrialHold = false,
+  supportsKeyHeaders = false,
+  supportsGroupRouting = false,
+  onQuotaSnapshotUpdated,
   onClose,
   onSaved,
   onToggleEnabled,
@@ -267,8 +289,38 @@ export function ProviderWorkspaceDrawer({
     setTabState({ sessionKey, tab: activeTab });
   }
 
+  const groupBindingEnabled =
+    open && managerServiceAvailable && supportsGroupRouting && !extensionTrialHold;
+  const groupBinding = useProviderGroupBinding({
+    enabled: groupBindingEnabled,
+    managerServiceBase,
+    staticId: mode === 'view-edit' ? row?.raw.id : undefined,
+    fallbackName: mode === 'view-edit' ? row?.raw.name : undefined,
+  });
+
   const handleEditorSaved = useCallback(
     async (savedKind: ProviderKind, savedIdentity?: ProviderSavedIdentityHint) => {
+      if (groupBindingEnabled && groupBinding.isDirty && extensionWritable) {
+        const staticId = ensureProviderStaticId(
+          savedIdentity?.id ?? (mode === 'view-edit' ? row?.raw.id : undefined),
+          savedKind,
+          savedIdentity?.name ?? row?.raw.name
+        );
+        try {
+          await groupBinding.commitBindings({
+            staticId,
+            providerName: savedIdentity?.name ?? row?.raw.name,
+            authIndex: savedIdentity?.authIndex ?? row?.raw.authIndex,
+          });
+        } catch (groupErr: unknown) {
+          showNotification(
+            `${t('notification.update_failed')}: ${
+              groupErr instanceof Error ? groupErr.message : String(groupErr ?? '')
+            }`,
+            'warning'
+          );
+        }
+      }
       setTabState({
         sessionKey,
         tab: activeTab,
@@ -289,7 +341,24 @@ export function ProviderWorkspaceDrawer({
         throw err;
       }
     },
-    [activeTab, currentRowSessionToken, initialTab, onSaved, openEpoch, row?.key, sessionKey]
+    [
+      activeTab,
+      currentRowSessionToken,
+      extensionWritable,
+      groupBinding,
+      groupBindingEnabled,
+      initialTab,
+      mode,
+      onSaved,
+      openEpoch,
+      row?.key,
+      row?.raw.authIndex,
+      row?.raw.id,
+      row?.raw.name,
+      sessionKey,
+      showNotification,
+      t,
+    ]
   );
 
   const tabsIdPrefix = useId();
@@ -346,6 +415,9 @@ export function ProviderWorkspaceDrawer({
     [sessionKey, setModelDiscoveryOpen]
   );
 
+  const effectiveIsDirty = editor.isDirty || groupBinding.isDirty;
+  const drawerConfigDirty = editor.isConfigDirty || groupBinding.isDirty;
+
   // Keyboard tab roving is provided by DrawerTabBar
   const requestCloseOrSwitch = useCallback(async () => {
     const allowed = await editor.confirmDiscardChanges();
@@ -360,9 +432,9 @@ export function ProviderWorkspaceDrawer({
     ref,
     () => ({
       requestCloseOrSwitch,
-      isDirty: () => editor.isDirty,
+      isDirty: () => effectiveIsDirty,
     }),
-    [editor.isDirty, requestCloseOrSwitch]
+    [effectiveIsDirty, requestCloseOrSwitch]
   );
 
   const handleRequestClose = useCallback(async () => {
@@ -473,7 +545,7 @@ export function ProviderWorkspaceDrawer({
             {hostDisplay}
           </DrawerCopyableMeta>
         ) : null,
-        editor.isDirty ? (
+        effectiveIsDirty ? (
           <DrawerStatusPill key="dirty" tone="warning">
             {t('ai_providers.drawer_unsaved_changes', { defaultValue: '未保存更改' })}
           </DrawerStatusPill>
@@ -602,13 +674,16 @@ export function ProviderWorkspaceDrawer({
         </>
       }
       right={
-        editor.isDirty || activeTab === 'config' || activeTab === 'models' ? (
+        effectiveIsDirty || activeTab === 'config' || activeTab === 'models' ? (
           <>
             <Button
               variant="secondary"
               size="sm"
-              onClick={handleResetForm}
-              disabled={!editor.isDirty || editor.saving || actionsDisabled}
+              onClick={() => {
+                handleResetForm();
+                groupBinding.setSelectedGroupIds(groupBinding.initialGroupIds);
+              }}
+              disabled={!effectiveIsDirty || editor.saving || actionsDisabled}
             >
               {t('common.reset', { defaultValue: '重置' })}
             </Button>
@@ -618,7 +693,7 @@ export function ProviderWorkspaceDrawer({
               onClick={() => void editor.handleSave()}
               loading={editor.saving}
               disabled={
-                !editor.isDirty || !editor.canSave || actionsDisabled || rowDeletedExternally
+                !effectiveIsDirty || !editor.canSave || actionsDisabled || rowDeletedExternally
               }
             >
               {t('ai_providers.drawer_save_config', { defaultValue: '保存配置' })}
@@ -667,7 +742,7 @@ export function ProviderWorkspaceDrawer({
           {
             id: 'config',
             label: t('ai_providers.drawer_tab_config', { defaultValue: '配置' }),
-            dirty: editor.isConfigDirty,
+            dirty: drawerConfigDirty,
           },
           {
             id: 'models',
@@ -684,7 +759,7 @@ export function ProviderWorkspaceDrawer({
           {
             id: 'config',
             label: t('ai_providers.drawer_tab_create_config', { defaultValue: '基础配置' }),
-            dirty: editor.isConfigDirty,
+            dirty: drawerConfigDirty,
           },
           {
             id: 'models',
@@ -766,10 +841,16 @@ export function ProviderWorkspaceDrawer({
                 usageByProvider={usageByProvider}
                 actionsDisabled={actionsDisabled}
                 toggleDisabled={toggleDisabled || rowDeletedExternally}
-                isDirty={editor.isDirty}
+                isDirty={effectiveIsDirty}
                 saving={editor.saving}
                 routingStrategy={effectiveRoutingStrategy}
                 globalDisableCooling={effectiveGlobalDisableCooling}
+                managerServiceAvailable={managerServiceAvailable}
+                managerServiceBase={managerServiceBase}
+                quotaSnapshot={quotaSnapshot}
+                extensionWritable={extensionWritable}
+                extensionTrialHold={extensionTrialHold}
+                onQuotaSnapshotUpdated={onQuotaSnapshotUpdated}
                 onSwitchTab={switchTab}
                 onToggleEnabled={onToggleEnabled}
               />
@@ -784,6 +865,18 @@ export function ProviderWorkspaceDrawer({
                 actionsDisabled={actionsDisabled}
                 saving={editor.saving}
                 v8AliasSupported={v8AliasSupported}
+                supportsKeyHeaders={supportsKeyHeaders}
+                scopeKey={`${openEpoch}:${currentRowSessionToken}:${mode}:${row?.key ?? activeKind}`}
+                groupBindingSlot={
+                  <ProviderGroupBindingField
+                    visible={groupBindingEnabled}
+                    availableGroups={groupBinding.availableGroups}
+                    selectedGroupIds={groupBinding.selectedGroupIds}
+                    onChange={groupBinding.setSelectedGroupIds}
+                    loading={groupBinding.loading}
+                    disabled={actionsDisabled || editor.saving || !extensionWritable}
+                  />
+                }
                 onOpenAIKeyCountChange={handleOpenAIKeyCountChange}
               />
             )}

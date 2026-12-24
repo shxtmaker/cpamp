@@ -23,7 +23,10 @@ import {
   type ProviderStatusFilter,
 } from '@/components/providers';
 import { useProviderAccountHistory } from '@/components/providers/hooks/useProviderAccountHistory';
+import { useExtensionCapabilities } from '@/components/providers/hooks/useExtensionCapabilities';
+import { useProviderQuotas } from '@/components/providers/hooks/useProviderQuotas';
 import type { ProviderWorkspaceDrawerHandle } from '@/components/providers/ProviderWorkspaceDrawer';
+import { ProviderGroupsDrawer } from './ProviderGroupsDrawer';
 import { rowMatchesSavedAnchor } from '@/components/providers/ProviderWorkspaceDrawer/useProviderDrawerEditor';
 import {
   withDisableAllModelsRule,
@@ -684,6 +687,7 @@ export function AiProvidersPage() {
   const [drawerCreateKind, setDrawerCreateKind] = useState<ProviderKind>('openai');
   const [healthCheckOpen, setHealthCheckOpen] = useState(false);
   const [healthCheckScope, setHealthCheckScope] = useState<'filtered' | 'selected'>('filtered');
+  const [groupsDrawerOpen, setGroupsDrawerOpen] = useState(false);
   const drawerControllerRef = useRef<ProviderWorkspaceDrawerHandle | null>(null);
   const [drawerSessionId, setDrawerSessionId] = useState(0);
   const [drawerRowSnapshot, setDrawerRowSnapshot] = useState<ProviderRow | null>(null);
@@ -739,6 +743,7 @@ export function AiProvidersPage() {
     vertex: vertexConfigs,
     openai: openaiProviders,
   });
+  const extensionCaps = useExtensionCapabilities({ enabled: isCurrentLayer });
 
   const v8AliasSupportedRef = useRef(v8AliasSupported);
   v8AliasSupportedRef.current = v8AliasSupported;
@@ -2204,6 +2209,15 @@ export function AiProvidersPage() {
     [healthCheckScope, selectedRows, visibleRows]
   );
 
+  const {
+    quotasByRowKey,
+    refreshQuotas,
+    updateRowQuota,
+  } = useProviderQuotas({
+    rows: pagedRows,
+    enabled: isCurrentLayer && extensionCaps.managerServiceAvailable && !extensionCaps.trialHold,
+  });
+
   const sharedListProps = {
     rows: pagedRows,
     loading,
@@ -2226,6 +2240,7 @@ export function AiProvidersPage() {
     onChangePriority: handleRowPriorityChange,
     routingStrategy: config ? config.routingStrategy || 'round-robin' : undefined,
     globalDisableCooling: config?.disableCooling,
+    quotasByRowKey,
   };
   return (
     <div className={styles.container}>
@@ -2251,7 +2266,12 @@ export function AiProvidersPage() {
         filteredCount={visibleRows.length}
         disabled={actionsDisabled}
         resolvedTheme={resolvedTheme}
-        onRefresh={() => void handleWorkspaceRefresh()}
+        onRefresh={() => {
+          void handleWorkspaceRefresh();
+          if (extensionCaps.managerServiceAvailable) {
+            void refreshQuotas();
+          }
+        }}
         refreshing={refreshing || loading}
         onAdd={(kind) => void openCreateDrawer(kind)}
         onHealthCheck={() => {
@@ -2259,6 +2279,12 @@ export function AiProvidersPage() {
           setHealthCheckOpen(true);
         }}
         healthCheckDisabled={visibleRows.length === 0}
+        showGroupsButton={
+          extensionCaps.managerServiceAvailable &&
+          (extensionCaps.hasGroupRoutingV1 || extensionCaps.trialHold)
+        }
+        onOpenGroups={() => setGroupsDrawerOpen(true)}
+        groupsDisabled={actionsDisabled}
       />
 
       {error && <div className="error-box">{error}</div>}
@@ -2517,6 +2543,14 @@ export function AiProvidersPage() {
         routingStrategy={config ? config.routingStrategy || 'round-robin' : undefined}
         globalDisableCooling={config?.disableCooling}
         sessionId={drawerSessionId}
+        managerServiceAvailable={extensionCaps.managerServiceAvailable}
+        managerServiceBase={extensionCaps.managerServiceBase}
+        quotaSnapshot={resolvedDrawerRow ? (quotasByRowKey.get(resolvedDrawerRow.key) ?? null) : null}
+        extensionWritable={extensionCaps.writable}
+        extensionTrialHold={extensionCaps.trialHold}
+        supportsKeyHeaders={extensionCaps.hasKeyHeadersV1}
+        supportsGroupRouting={extensionCaps.hasGroupRoutingV1}
+        onQuotaSnapshotUpdated={updateRowQuota}
         onClose={closeDrawer}
         onSaved={handleDrawerSaved}
         onToggleEnabled={handleRowToggle}
@@ -2524,6 +2558,15 @@ export function AiProvidersPage() {
         toggleDisabled={actionsDisabled}
         deleteDisabled={actionsDisabled}
         runWithMutationLock={runWithMutationLock}
+      />
+
+      <ProviderGroupsDrawer
+        open={groupsDrawerOpen}
+        onClose={() => setGroupsDrawerOpen(false)}
+        managerServiceAvailable={extensionCaps.managerServiceAvailable}
+        managerServiceBase={extensionCaps.managerServiceBase}
+        writable={extensionCaps.writable}
+        trialHold={extensionCaps.trialHold}
       />
 
       <ProviderHealthCheckDrawer

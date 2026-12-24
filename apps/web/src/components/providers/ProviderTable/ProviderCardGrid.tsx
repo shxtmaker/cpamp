@@ -25,6 +25,10 @@ import {
   IconTrash2,
 } from '@/components/ui/icons';
 import { copyToClipboard } from '@/utils/clipboard';
+import {
+  resolveCompactQuotaSummary,
+  resolveLeaseBadgeInfo,
+} from '../ProviderQuotaOverviewCard/quotaFormatters';
 import { ProviderStatusBar } from '../ProviderStatusBar';
 import {
   formatCompactHistoryUsd,
@@ -235,6 +239,7 @@ export function ProviderCardGrid({
   onChangePriority,
   routingStrategy,
   globalDisableCooling,
+  quotasByRowKey,
 }: ProviderCardGridProps) {
   const { t, i18n } = useTranslation();
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -291,6 +296,9 @@ export function ProviderCardGrid({
         const isBulkSelected = Boolean(selectedKeys?.has(row.key));
         const isDrawerSelected = selectedDrawerKey === row.key;
         const statusInfo = resolveCardStatus(row, t, i18n?.language);
+        const quotaSnapshot = quotasByRowKey?.get(row.key) ?? null;
+        const compactQuota = resolveCompactQuotaSummary(quotaSnapshot, t);
+        const leaseBadge = resolveLeaseBadgeInfo(quotaSnapshot, t);
         const statusBadgeToneClass =
           statusInfo.tone === 'good'
             ? styles.badgeGood
@@ -590,6 +598,40 @@ export function ProviderCardGrid({
                     })}
                   >
                     WS
+                  </span>
+                ) : null}
+
+                {compactQuota ? (
+                  <span
+                    className={`${styles.metaPill} ${
+                      compactQuota.tone === 'bad'
+                        ? styles.metaPillDanger
+                        : compactQuota.tone === 'warn'
+                          ? styles.metaPillWarn
+                          : compactQuota.tone === 'good'
+                            ? styles.metaPillSuccess
+                            : styles.metaPillNeutral
+                    }`}
+                    title={compactQuota.title}
+                    data-testid="card-quota-pill"
+                  >
+                    {compactQuota.text}
+                  </span>
+                ) : null}
+
+                {leaseBadge ? (
+                  <span
+                    className={`${styles.metaPill} ${
+                      leaseBadge.tone === 'danger'
+                        ? styles.metaPillDanger
+                        : leaseBadge.tone === 'warning'
+                          ? styles.metaPillWarn
+                          : styles.metaPillInfo
+                    }`}
+                    title={leaseBadge.title}
+                    data-testid="card-lease-pill"
+                  >
+                    {leaseBadge.label}
                   </span>
                 ) : null}
               </div>

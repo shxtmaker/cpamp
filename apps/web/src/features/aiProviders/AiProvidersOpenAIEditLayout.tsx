@@ -1,8 +1,11 @@
-import type { Dispatch, SetStateAction } from 'react';
+import type { Dispatch, ReactNode, SetStateAction } from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Outlet, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
+import { useExtensionCapabilities } from '@/components/providers/hooks/useExtensionCapabilities';
+import { ProviderGroupBindingField } from './ProviderGroupBindingField';
+import { ensureProviderStaticId, useProviderGroupBinding } from './providerGroupBinding';
 import { providersApi } from '@/services/api';
 import {
   useAuthStore,
@@ -75,6 +78,8 @@ export type OpenAIEditOutletContext = {
   handleBack: () => void;
   handleSave: () => Promise<void>;
   mergeDiscoveredModels: (selectedModels: ModelInfo[]) => void;
+  supportsKeyHeaders?: boolean;
+  groupBindingSlot?: ReactNode;
 };
 
 const buildEmptyForm = (): OpenAIFormState => ({
@@ -286,6 +291,18 @@ export function AiProvidersOpenAIEditLayout() {
     return providers[editIndex];
   }, [editIndex, providers]);
 
+  const extensionCaps = useExtensionCapabilities();
+  const groupBindingEnabled =
+    extensionCaps.managerServiceAvailable &&
+    extensionCaps.hasGroupRoutingV1 &&
+    !extensionCaps.trialHold;
+  const groupBinding = useProviderGroupBinding({
+    enabled: groupBindingEnabled,
+    managerServiceBase: extensionCaps.managerServiceBase,
+    staticId: initialData?.id,
+    fallbackName: initialData?.name,
+  });
+
   const invalidIndex = editIndex !== null && !initialData;
 
   const availableModels = useMemo(
@@ -491,7 +508,8 @@ export function AiProvidersOpenAIEditLayout() {
       baseline.testModel !== normalizedTestModel ||
       isHeadersDirty ||
       isApiKeyEntriesDirty ||
-      isModelsDirty);
+      isModelsDirty ||
+      groupBinding.isDirty);
   const editorRootPath = useMemo(() => {
     if (hasIndexParam) {
       return `/ai-providers/openai/${params.index ?? ''}`;
@@ -534,8 +552,12 @@ export function AiProvidersOpenAIEditLayout() {
 
     setSaving(true);
     try {
+      const staticId = groupBinding.isDirty
+        ? ensureProviderStaticId(initialData?.id, 'openai', name)
+        : initialData?.id;
       const payload: OpenAIProviderConfig = {
         ...(initialData?.v8Source ? { v8Source: initialData.v8Source } : {}),
+        ...(staticId ? { id: staticId } : {}),
         name,
         prefix: form.prefix?.trim() || undefined,
         baseUrl,
@@ -544,6 +566,7 @@ export function AiProvidersOpenAIEditLayout() {
           .filter((entry) => hasOpenAIKeyEntryConfiguration(entry))
           .map((entry) =>
             preservePersistedOpenAIKeyEntry(entry, {
+              ...(entry.id ? { id: entry.id } : {}),
               apiKey: entry.apiKey.trim(),
               weight: normalizeCredentialWeight(entry.weight),
               proxyUrl: entry.proxyUrl?.trim() || undefined,
@@ -574,6 +597,14 @@ export function AiProvidersOpenAIEditLayout() {
         await providersApi.updateOpenAIProvider(providers[editIndex].name, editIndex, payload);
       } else {
         await providersApi.createOpenAIProvider(payload);
+      }
+
+      if (groupBindingEnabled && groupBinding.isDirty && extensionCaps.writable && staticId) {
+        await groupBinding.commitBindings({
+          staticId,
+          providerName: name,
+          authIndex: initialData?.authIndex,
+        });
       }
 
       let syncedProviders = nextList;
@@ -610,9 +641,14 @@ export function AiProvidersOpenAIEditLayout() {
     allowNextNavigation,
     draftKey,
     editIndex,
+    extensionCaps.writable,
     form,
+    groupBinding,
+    groupBindingEnabled,
     handleBack,
+    initialData?.authIndex,
     initialData?.disabled,
+    initialData?.id,
     initialData?.v8Source,
     providers,
     setDraftBaseline,
@@ -622,6 +658,17 @@ export function AiProvidersOpenAIEditLayout() {
     testModel,
     updateConfigValue,
   ]);
+
+  const groupBindingSlot = (
+    <ProviderGroupBindingField
+      visible={groupBindingEnabled}
+      availableGroups={groupBinding.availableGroups}
+      selectedGroupIds={groupBinding.selectedGroupIds}
+      onChange={groupBinding.setSelectedGroupIds}
+      loading={groupBinding.loading}
+      disabled={saving || disableControls || !extensionCaps.writable}
+    />
+  );
 
   return (
     <>
@@ -652,6 +699,8 @@ export function AiProvidersOpenAIEditLayout() {
           handleBack,
           handleSave,
           mergeDiscoveredModels,
+          supportsKeyHeaders: extensionCaps.hasKeyHeadersV1,
+          groupBindingSlot,
         } satisfies OpenAIEditOutletContext
       }
       />

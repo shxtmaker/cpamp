@@ -898,4 +898,68 @@ describe('AiProvidersOpenAIEditPage keyless connectivity', () => {
     });
     act(() => customRenderer.unmount());
   });
+
+  it('discards stale in-flight single-key test result when row 0 is deleted before response settles', async () => {
+    const context = buildContext([
+      { apiKey: 'sk-first', proxyUrl: 'http://p1:8080' },
+      { apiKey: 'sk-second', proxyUrl: 'http://p2:8080' },
+    ]);
+    context.form.modelEntries = [{ name: 'gpt-4o', alias: '' }];
+    context.availableModels = ['gpt-4o'];
+    context.testModel = 'gpt-4o';
+    mocks.context = context;
+
+    let resolveRequest!: (value: unknown) => void;
+    mocks.apiCallRequest.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveRequest = resolve;
+        })
+    );
+
+    const renderer = renderPage();
+    const deleteButtons = renderer.root
+      .findAllByType('button')
+      .filter((btn) => String(btn.props['aria-label'] ?? '').includes('common.delete'));
+    const singleTestButtons = renderer.root
+      .findAllByType('button')
+      .filter((btn) => btn.children.join('').includes('ai_providers.openai_test_single_action'));
+    expect(singleTestButtons).toHaveLength(2);
+    expect(deleteButtons).toHaveLength(2);
+
+    // 发起第 1 行在途测活
+    let inflightPromise!: Promise<void>;
+    act(() => {
+      inflightPromise = Promise.resolve(singleTestButtons[0].props.onClick());
+    });
+
+    // 在响应返回前删除第 1 行，使原第 2 行前移至下标 0
+    act(() => {
+      deleteButtons[0].props.onClick();
+    });
+    const setFormCalls = mocks.setForm.mock.calls;
+    const lastSetFormUpdater = setFormCalls[setFormCalls.length - 1]?.[0];
+    expect(typeof lastSetFormUpdater).toBe('function');
+    context.form = lastSetFormUpdater(context.form);
+    act(() => {
+      renderer.update(<AiProvidersOpenAIEditPage />);
+    });
+
+    mocks.setDraftKeyTestStatus.mockClear();
+
+    // 在途测活响应此时才返回：必须被作废，不得污染前移后的新第 1 行
+    await act(async () => {
+      resolveRequest({
+        statusCode: 200,
+        hasStatusCode: true,
+        header: {},
+        body: {},
+        bodyText: '{}',
+      });
+      await inflightPromise;
+    });
+
+    expect(mocks.setDraftKeyTestStatus).not.toHaveBeenCalled();
+    act(() => renderer.unmount());
+  });
 });

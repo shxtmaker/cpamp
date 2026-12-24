@@ -62,6 +62,9 @@ import {
   hasInvalidThinkingLevels,
   modelsToEntries,
 } from '@/components/ui/modelInputListUtils';
+import {
+  mergePerKeyHeaders,
+} from '../ProviderKeyCardList/keyRowIdentity';
 import type { ModelEntry, OpenAIFormApiKeyEntry } from '../types';
 import {
   canDetectMissingModels,
@@ -2210,11 +2213,7 @@ export function useProviderDrawerEditor({
 
       const keyAuthIndex = normalizeAuthIndex(keyEntry.authIndex) ?? undefined;
       const customHeaders = buildHeaderObject(form.headers);
-      const entryHeaders = keyEntry.headers ?? {};
-      const mergedHeaders: Record<string, string> = {
-        ...customHeaders,
-        ...entryHeaders,
-      };
+      const mergedHeaders = mergePerKeyHeaders(customHeaders, keyEntry.headers);
 
       if (effectiveProbeMode === 'models') {
         if (isCurrent()) {
@@ -2996,6 +2995,7 @@ export function useProviderDrawerEditor({
 
           const payload: OpenAIProviderConfig = {
             ...(v8Source ? { v8Source } : {}),
+            ...(existing?.id ? { id: existing.id } : {}),
             name,
             prefix: form.prefix.trim() || undefined,
             baseUrl,
@@ -3004,10 +3004,14 @@ export function useProviderDrawerEditor({
               .filter((entry) => hasOpenAIKeyEntryConfiguration(entry))
               .map((entry) =>
                 preservePersistedOpenAIKeyEntry(entry, {
+                  ...(entry.id ? { id: entry.id } : {}),
                   apiKey: entry.apiKey.trim(),
                   weight: normalizeCredentialWeight(entry.weight),
                   proxyUrl: entry.proxyUrl?.trim() || undefined,
                   authIndex: normalizeAuthIndex(entry.authIndex) ?? undefined,
+                  ...(entry.headers && Object.keys(entry.headers).length > 0
+                    ? { headers: entry.headers }
+                    : {}),
                 })
               ),
             disableCooling: coolingPolicyToOverride(form.disableCooling),
@@ -3159,6 +3163,7 @@ export function useProviderDrawerEditor({
             setBaseline(committedBaseline);
           }
           const savedResult = await onSaved('openai', {
+            id: matchedRefreshed?.id ?? committedPayload.id,
             name: resolvedSavedName,
             baseUrl: matchedRefreshed?.baseUrl ?? committedPayload.baseUrl,
             prefix: matchedRefreshed?.prefix ?? committedPayload.prefix,
@@ -3368,6 +3373,7 @@ export function useProviderDrawerEditor({
 
         const commonPayload: GeminiKeyConfig & ProviderKeyConfig = {
           ...(resolvedV8Source ? { v8Source: resolvedV8Source } : {}),
+          ...(baseExisting?.id ? { id: baseExisting.id } : {}),
           name: form.name.trim() || undefined,
           apiKey,
           priority:
@@ -3647,6 +3653,7 @@ export function useProviderDrawerEditor({
           setBaseline(committedBaseline);
         }
         const savedResult = await onSaved(activeKind, {
+          id: matchedRefreshed?.id ?? payload.id,
           name: resolvedSavedName || undefined,
           apiKey: matchedRefreshed?.apiKey ?? payload.apiKey,
           baseUrl: matchedRefreshed?.baseUrl ?? payload.baseUrl,

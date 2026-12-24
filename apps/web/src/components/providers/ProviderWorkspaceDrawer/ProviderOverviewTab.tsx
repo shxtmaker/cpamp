@@ -24,10 +24,11 @@ import {
   IconSlidersHorizontal,
 } from '@/components/ui/icons';
 import { useNotificationStore } from '@/stores';
-import { coolingPolicyFromOverride } from '@/types';
+import { coolingPolicyFromOverride, type ProviderQuotaSnapshot } from '@/types';
 import { copyToClipboard } from '@/utils/clipboard';
 import { normalizeCredentialWeight } from '@/utils/credentialWeight';
 import { maskApiKey } from '@/utils/format';
+import { ProviderQuotaOverviewCard } from '../ProviderQuotaOverviewCard';
 import {
   formatCompactHistoryUsd,
   formatCompactTimestamp,
@@ -53,6 +54,12 @@ export interface ProviderOverviewTabProps {
   saving?: boolean;
   routingStrategy?: string;
   globalDisableCooling?: boolean;
+  managerServiceAvailable?: boolean;
+  managerServiceBase?: string;
+  quotaSnapshot?: ProviderQuotaSnapshot | null;
+  extensionWritable?: boolean;
+  extensionTrialHold?: boolean;
+  onQuotaSnapshotUpdated?: (rowKey: string, snapshot: ProviderQuotaSnapshot) => void;
   onSwitchTab: (tab: ProviderDrawerTab) => void;
   onToggleEnabled?: (row: ProviderRow, enabled: boolean) => void;
 }
@@ -69,6 +76,12 @@ export function ProviderOverviewTab({
   saving = false,
   routingStrategy,
   globalDisableCooling,
+  managerServiceAvailable = false,
+  managerServiceBase = '',
+  quotaSnapshot = null,
+  extensionWritable = false,
+  extensionTrialHold = false,
+  onQuotaSnapshotUpdated,
   onSwitchTab,
   onToggleEnabled,
 }: ProviderOverviewTabProps) {
@@ -385,6 +398,18 @@ export function ProviderOverviewTab({
             : undefined
         }
       />
+
+      {managerServiceAvailable && (
+        <ProviderQuotaOverviewCard
+          row={row}
+          managerServiceAvailable={managerServiceAvailable}
+          managerServiceBase={managerServiceBase}
+          initialSnapshot={quotaSnapshot}
+          writable={extensionWritable}
+          trialHold={extensionTrialHold}
+          onSnapshotUpdated={onQuotaSnapshotUpdated}
+        />
+      )}
 
       <DrawerSectionCard
         variant="default"

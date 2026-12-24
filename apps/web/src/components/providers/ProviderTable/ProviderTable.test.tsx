@@ -948,4 +948,102 @@ describe('ProviderTable cooling & SQLite history cells', () => {
     });
     expect(onInspect).toHaveBeenCalledWith(rows[0]);
   });
+
+  it('renders batch compact quota summaries and lease badges in both table rows and card grid', () => {
+    const rows = buildProviderRows({
+      ...emptyInput,
+      openai: [
+        {
+          id: 'p_deepseek',
+          name: 'DeepSeek Main',
+          baseUrl: 'https://api.deepseek.com/v1',
+          apiKeyEntries: [{ apiKey: 'sk-ds-1234' }],
+        },
+        {
+          id: 'p_qoder',
+          name: 'Qoder Sub',
+          baseUrl: 'https://qoder.example/v1',
+          apiKeyEntries: [{ apiKey: 'sk-qoder-5678' }],
+        },
+      ],
+    });
+
+    const quotasByRowKey = new Map([
+      [
+        rows[0].key,
+        {
+          target_kind: 'provider' as const,
+          target_id: 'p_deepseek',
+          source: 'deepseek',
+          status: 'ok' as const,
+          stale: false,
+          compact_summary: '¥ 88.40',
+          metrics: [],
+          lease_badge: {
+            action: 'cooldown' as const,
+            source: 'quota:deepseek',
+            reason: 'balance exhausted',
+          },
+        },
+      ],
+      [
+        rows[1].key,
+        {
+          target_kind: 'provider' as const,
+          target_id: 'p_qoder',
+          source: 'subscription',
+          status: 'stale' as const,
+          stale: true,
+          compact_summary: '1,200 积分',
+          metrics: [],
+          lease_badge: {
+            action: 'deprioritize' as const,
+            source: 'degradation_probe',
+            reason: 'quality drop detected',
+          },
+        },
+      ],
+    ]);
+
+    let tableRenderer!: ReactTestRenderer;
+    act(() => {
+      tableRenderer = create(
+        <ProviderTable
+          rows={rows}
+          quotasByRowKey={quotasByRowKey}
+          resolvedTheme="light"
+          onEdit={vi.fn()}
+          onDelete={vi.fn()}
+        />
+      );
+    });
+    const renderedRows = getRows(tableRenderer);
+    expect(getText(renderedRows[0])).toContain('¥ 88.40');
+    expect(getText(renderedRows[0])).toContain('额度冷却');
+    expect(getText(renderedRows[1])).toContain('1,200 积分');
+    expect(getText(renderedRows[1])).toContain('疑似降智');
+
+    let cardRenderer!: ReactTestRenderer;
+    act(() => {
+      cardRenderer = create(
+        <ProviderCardGrid
+          rows={rows}
+          quotasByRowKey={quotasByRowKey}
+          resolvedTheme="light"
+          onEdit={vi.fn()}
+          onDelete={vi.fn()}
+        />
+      );
+    });
+    const cardsText = getText(cardRenderer.root);
+    expect(cardsText).toContain('¥ 88.40');
+    expect(cardsText).toContain('额度冷却');
+    expect(cardsText).toContain('1,200 积分');
+    expect(cardsText).toContain('疑似降智');
+
+    act(() => {
+      tableRenderer.unmount();
+      cardRenderer.unmount();
+    });
+  });
 });

@@ -50,6 +50,9 @@ import {
 } from '@/utils/credentialWeight';
 import type { ModelInfo } from '@/utils/models';
 import { parseProviderIndexParam } from '@/features/aiProviders/model/routeParams';
+import { useExtensionCapabilities } from '@/components/providers/hooks/useExtensionCapabilities';
+import { ProviderGroupBindingField } from './ProviderGroupBindingField';
+import { ensureProviderStaticId, useProviderGroupBinding } from './providerGroupBinding';
 import layoutStyles from './AiProvidersEditLayout.module.scss';
 import styles from './AiProvidersPage.module.scss';
 
@@ -181,6 +184,18 @@ export function AiProvidersCodexEditPage() {
     if (editIndex === null) return undefined;
     return configs[editIndex];
   }, [configs, editIndex]);
+
+  const extensionCaps = useExtensionCapabilities();
+  const groupBindingEnabled =
+    extensionCaps.managerServiceAvailable &&
+    extensionCaps.hasGroupRoutingV1 &&
+    !extensionCaps.trialHold;
+  const groupBinding = useProviderGroupBinding({
+    enabled: groupBindingEnabled,
+    managerServiceBase: extensionCaps.managerServiceBase,
+    staticId: initialData?.id,
+    fallbackName: initialData?.name,
+  });
 
   const invalidIndex = editIndex !== null && !initialData;
 
@@ -324,7 +339,8 @@ export function AiProvidersCodexEditPage() {
     baseline.proxyUrl !== String(form.proxyUrl ?? '').trim() ||
     isHeadersDirty ||
     isModelsDirty ||
-    isExcludedModelsDirty;
+    isExcludedModelsDirty ||
+    groupBinding.isDirty;
   const canGuard = !loading && !saving && !invalidIndexParam && !invalidIndex;
 
   const { allowNextNavigation, blocker: unsavedChangesBlocker } = useUnsavedChangesGuard({
@@ -708,8 +724,12 @@ export function AiProvidersCodexEditPage() {
     try {
       const existingConfig = editIndex !== null ? configs[editIndex] : undefined;
       const v8Source = existingConfig?.v8Source ?? form.v8Source;
+      const staticId = groupBinding.isDirty
+        ? ensureProviderStaticId(existingConfig?.id, 'codex', form.name)
+        : existingConfig?.id;
       const payload: ProviderKeyConfig = {
         ...(v8Source ? { v8Source } : {}),
+        ...(staticId ? { id: staticId } : {}),
         name: form.name?.trim() || undefined,
         apiKey: form.apiKey.trim(),
         priority: form.priority !== undefined ? Math.trunc(form.priority) : undefined,
@@ -729,6 +749,14 @@ export function AiProvidersCodexEditPage() {
         await providersApi.updateCodexConfig(configs[editIndex], payload);
       } else {
         await providersApi.createCodexConfig(payload);
+      }
+
+      if (groupBindingEnabled && groupBinding.isDirty && extensionCaps.writable && staticId) {
+        await groupBinding.commitBindings({
+          staticId,
+          providerName: payload.name,
+          authIndex: payload.authIndex,
+        });
       }
       const syncedList = await providersApi.getCodexConfigs().catch(() =>
         editIndex !== null
@@ -759,7 +787,10 @@ export function AiProvidersCodexEditPage() {
     clearCache,
     configs,
     editIndex,
+    extensionCaps.writable,
     form,
+    groupBinding,
+    groupBindingEnabled,
     handleBack,
     showNotification,
     t,
@@ -818,6 +849,7 @@ export function AiProvidersCodexEditPage() {
           <div className="hint">{t('common.invalid_provider_index')}</div>
         ) : (
           <>
+          <div className={styles.providerEditForm}>
             <Input
               label={t('ai_providers.name_label', { defaultValue: '名称 / 别名' })}
               placeholder={t('ai_providers.name_placeholder_optional', {
@@ -1001,6 +1033,15 @@ export function AiProvidersCodexEditPage() {
               />
               <div className="hint">{t('ai_providers.excluded_models_hint')}</div>
             </div>
+            <ProviderGroupBindingField
+              visible={groupBindingEnabled}
+              availableGroups={groupBinding.availableGroups}
+              selectedGroupIds={groupBinding.selectedGroupIds}
+              onChange={groupBinding.setSelectedGroupIds}
+              loading={groupBinding.loading}
+              disabled={disableControls || saving || !extensionCaps.writable}
+            />
+          </div>
 
             <Modal
               open={modelDiscoveryOpen}

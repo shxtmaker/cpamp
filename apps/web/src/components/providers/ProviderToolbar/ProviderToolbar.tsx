@@ -12,6 +12,7 @@ import { SortControl, type SortControlOption } from '@/components/ui/SortControl
 import {
   IconChevronDown,
   IconFilterAll,
+  IconModelCluster,
   IconPlus,
   IconRefreshCw,
   IconRotateCcw,
@@ -58,6 +59,9 @@ export interface ProviderToolbarProps {
   onAdd: (kind: ProviderKind) => void;
   onHealthCheck: () => void;
   healthCheckDisabled?: boolean;
+  showGroupsButton?: boolean;
+  onOpenGroups?: () => void;
+  groupsDisabled?: boolean;
 }
 
 export function ProviderToolbar({
@@ -88,6 +92,9 @@ export function ProviderToolbar({
   onAdd,
   onHealthCheck,
   healthCheckDisabled = false,
+  showGroupsButton = false,
+  onOpenGroups,
+  groupsDisabled = false,
 }: ProviderToolbarProps) {
   const { t } = useTranslation();
   const [isModelDropdownOpen, setIsModelDropdownOpen] = useState(false);
@@ -343,6 +350,20 @@ export function ProviderToolbar({
               >
                 {!refreshing ? <IconRefreshCw size={15} /> : null}
                 {t('common.refresh')}
+              </Button>
+            ) : null}
+            {showGroupsButton && onOpenGroups ? (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={onOpenGroups}
+                disabled={disabled || groupsDisabled}
+                className={styles.actionButton}
+                data-testid="provider-toolbar-groups-btn"
+              >
+                <IconModelCluster size={14} />
+                {t('ai_providers.groups_manage_button', { defaultValue: '分组管理' })}
               </Button>
             ) : null}
             <Button

@@ -13,7 +13,15 @@ import { hasOpenDrawer, hasOpenModal } from '@/components/ui/overlayEscapeStack'
 import { CoolingPolicySelect } from '@/components/providers/CoolingPolicySelect';
 import { SecondaryScreenShell } from '@/components/common/SecondaryScreenShell';
 import { usePageTransitionLayer } from '@/components/common/PageTransitionLayer';
-import { OpenAIKeyTestStatusIndicator, type OpenAIFormApiKeyEntry } from '@/components/providers';
+import {
+  ProviderKeyCardList,
+  buildKeyBindingToken,
+  ensureOpenAIKeyRowId,
+  mergePerKeyHeaders,
+  type ProviderKeyCardChangeMeta,
+  type ProviderKeyCardTestStatus,
+} from '@/components/providers/ProviderKeyCardList';
+import type { OpenAIFormApiKeyEntry } from '@/components/providers/types';
 import { useEdgeSwipeBack } from '@/hooks/useEdgeSwipeBack';
 import type { AxiosRequestConfig } from 'axios';
 import { useAuthStore, useNotificationStore } from '@/stores';
@@ -21,25 +29,15 @@ import { apiCallApi, getApiCallErrorDetails } from '@/services/api';
 import { apiClient, createScopedApiRequestConfig } from '@/services/api/client';
 import { normalizeAuthIndex } from '@/utils/authIndex';
 import { requestOpenAIConnectivityTest } from '@/utils/openAIConnectivityTest';
-import {
-  getOpenAIKeyCount,
-  getOpenAITestableKeyIndexes,
-  preservePersistedOpenAIKeyEntry,
-  updateOpenAIApiKey,
-} from '@/utils/openAIKeyEntries';
+import { getOpenAITestableKeyIndexes } from '@/utils/openAIKeyEntries';
 import { buildHeaderObject, hasHeader } from '@/utils/headers';
-import { buildApiKeyEntry, buildOpenAIChatCompletionsEndpoint } from '@/components/providers/utils';
+import { buildOpenAIChatCompletionsEndpoint } from '@/components/providers/utils';
 import {
   appendIdleKeyTestStatus,
   removeKeyTestStatusAtIndex,
 } from '@/features/aiProviders/model/keyTestStatuses';
 import type { OpenAIEditOutletContext } from './AiProvidersOpenAIEditLayout';
-import type { KeyTestStatus } from '@/stores/useOpenAIEditDraftStore';
-import {
-  MAX_CREDENTIAL_WEIGHT,
-  getCredentialWeightError,
-  toCredentialWeightInputValue,
-} from '@/utils/credentialWeight';
+import { getCredentialWeightError } from '@/utils/credentialWeight';
 import styles from './AiProvidersPage.module.scss';
 import layoutStyles from './AiProvidersEditLayout.module.scss';
 
@@ -92,6 +90,8 @@ export function AiProvidersOpenAIEditPage() {
     availableModels,
     handleBack,
     handleSave,
+    supportsKeyHeaders = false,
+    groupBindingSlot,
   } = useOutletContext<OpenAIEditOutletContext>();
 
   const title = hasIndexParam
@@ -102,6 +102,9 @@ export function AiProvidersOpenAIEditPage() {
   const isCurrentLayer = pageTransitionLayer ? pageTransitionLayer.isCurrentLayer : true;
   const swipeRef = useEdgeSwipeBack({ onBack: handleBack });
   const [isTestingKeys, setIsTestingKeys] = useState(false);
+  const [keyStatusesByToken, setKeyStatusesByToken] = useState<
+    Map<string, ProviderKeyCardTestStatus>
+  >(() => new Map());
   const authApiBase = useAuthStore((state) => state?.apiBase ?? '');
   const authManagementKey = useAuthStore((state) => state?.managementKey ?? '');
   const authConnectionStatus = useAuthStore((state) => state?.connectionStatus ?? 'disconnected');
@@ -163,17 +166,20 @@ export function AiProvidersOpenAIEditPage() {
   const apiKeyEntriesSignature = useMemo(
     () =>
       form.apiKeyEntries
-        .map((entry) =>
-          [
-            entry.apiKey.trim(),
+        .map((entry) => {
+          const rowId = ensureOpenAIKeyRowId(entry);
+          return [
+            rowId,
+            buildKeyBindingToken(rowId, entry),
             normalizeAuthIndex(entry.authIndex) ?? '',
-            entry.proxyUrl?.trim() ?? '',
             JSON.stringify(entry.headers ?? null),
-          ].join(':')
-        )
+          ].join(':');
+        })
         .join('|'),
     [form.apiKeyEntries]
   );
+  const latestEntriesRef = useRef(form.apiKeyEntries);
+  latestEntriesRef.current = form.apiKeyEntries;
   const connectivityTargetScope = useMemo(
     () =>
       JSON.stringify([
@@ -269,6 +275,7 @@ export function AiProvidersOpenAIEditPage() {
       return;
     }
     previousConnectivityResetRef.current = connectivityResetScope;
+    setKeyStatusesByToken(new Map());
     resetDraftKeyTestStatuses(form.apiKeyEntries.length);
     setTestStatus('idle');
     setTestMessage('');
@@ -280,7 +287,16 @@ export function AiProvidersOpenAIEditPage() {
     setTestMessage,
   ]);
 
-  // Test a single key by index
+  const findLiveEntryIndexByToken = useCallback(
+    (rowId: string, bindingToken: string): number =>
+      latestEntriesRef.current.findIndex((entry) => {
+        const entryRowId = ensureOpenAIKeyRowId(entry);
+        return entryRowId === rowId && buildKeyBindingToken(entryRowId, entry) === bindingToken;
+      }),
+    []
+  );
+
+  // Test a single key bound strictly to stable rowId + keyDigest + proxyUrl
   const runSingleKeyTest = useCallback(
     async (keyIndex: number, sessionOverride?: ConnectivityTestSession): Promise<boolean> => {
       const session = sessionOverride ?? createConnectivitySession();
@@ -298,6 +314,8 @@ export function AiProvidersOpenAIEditPage() {
 
       const keyEntry = form.apiKeyEntries[keyIndex];
       if (!keyEntry) return false;
+      const rowId = ensureOpenAIKeyRowId(keyEntry);
+      const bindingToken = buildKeyBindingToken(rowId, keyEntry);
       const keyAuthIndex = normalizeAuthIndex(keyEntry.authIndex) ?? undefined;
 
       const modelName = testModel.trim() || availableModels[0] || '';
@@ -307,9 +325,10 @@ export function AiProvidersOpenAIEditPage() {
       }
 
       const customHeaders = buildHeaderObject(form.headers);
+      const mergedBusinessHeaders = mergePerKeyHeaders(customHeaders, keyEntry.headers);
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
-        ...customHeaders,
+        ...mergedBusinessHeaders,
       };
       if (!hasHeader(headers, 'authorization')) {
         if (keyEntry.apiKey.trim()) {
@@ -319,10 +338,28 @@ export function AiProvidersOpenAIEditPage() {
         }
       }
 
-      if (!isConnectivitySessionCurrent(session)) return false;
+      const isRowStillCurrent = () =>
+        isConnectivitySessionCurrent(session) &&
+        findLiveEntryIndexByToken(rowId, bindingToken) !== -1;
+
+      if (!isRowStillCurrent()) return false;
+
+      const publishRowStatus = (nextStatus: ProviderKeyCardTestStatus) => {
+        const liveIdx = findLiveEntryIndexByToken(rowId, bindingToken);
+        if (liveIdx < 0) return;
+        setKeyStatusesByToken((prev) => {
+          const next = new Map(prev);
+          next.set(bindingToken, nextStatus);
+          return next;
+        });
+        setDraftKeyTestStatus(liveIdx, {
+          status: nextStatus.status,
+          message: nextStatus.message ?? '',
+        });
+      };
 
       // Set loading state for this key
-      setDraftKeyTestStatus(keyIndex, { status: 'loading', message: '' });
+      publishRowStatus({ status: 'loading', message: '' });
 
       const hasScopedBase = Boolean(authApiBase.trim());
       const scopedConfig =
@@ -343,7 +380,7 @@ export function AiProvidersOpenAIEditPage() {
       try {
         const result = await requestOpenAIConnectivityTest(
           async (payload, config) => {
-            if (!isConnectivitySessionCurrent(session)) {
+            if (!isRowStillCurrent()) {
               throw new StaleConnectivityTestError();
             }
             return apiCallApi.request(payload, config);
@@ -359,7 +396,7 @@ export function AiProvidersOpenAIEditPage() {
           requestConfig
         );
 
-        if (!isConnectivitySessionCurrent(session)) {
+        if (!isRowStillCurrent()) {
           return false;
         }
 
@@ -367,10 +404,10 @@ export function AiProvidersOpenAIEditPage() {
           throw new Error(getApiCallErrorDetails(result));
         }
 
-        setDraftKeyTestStatus(keyIndex, { status: 'success', message: '' });
+        publishRowStatus({ status: 'success', message: '' });
         return true;
       } catch (err: unknown) {
-        if (err instanceof StaleConnectivityTestError || !isConnectivitySessionCurrent(session)) {
+        if (err instanceof StaleConnectivityTestError || !isRowStillCurrent()) {
           return false;
         }
         const message = getErrorMessage(err);
@@ -386,7 +423,7 @@ export function AiProvidersOpenAIEditPage() {
         const errorMessage = isTimeout
           ? t('ai_providers.openai_test_timeout', { seconds: OPENAI_TEST_TIMEOUT_MS / 1000 })
           : message;
-        setDraftKeyTestStatus(keyIndex, { status: 'error', message: errorMessage });
+        publishRowStatus({ status: 'error', message: errorMessage });
         return false;
       }
     },
@@ -395,6 +432,7 @@ export function AiProvidersOpenAIEditPage() {
       authManagementKey,
       availableModels,
       createConnectivitySession,
+      findLiveEntryIndexByToken,
       form.apiKeyEntries,
       form.baseUrl,
       form.headers,
@@ -459,6 +497,7 @@ export function AiProvidersOpenAIEditPage() {
     setIsTestingKeys(true);
     setTestStatus('loading');
     setTestMessage(t('ai_providers.openai_test_running'));
+    setKeyStatusesByToken(new Map());
     resetDraftKeyTestStatuses(form.apiKeyEntries.length);
 
     try {
@@ -520,173 +559,60 @@ export function AiProvidersOpenAIEditPage() {
     navigate('models');
   };
 
-  const renderKeyEntries = (entries: OpenAIFormApiKeyEntry[]) => {
-    const list = entries.length ? entries : [buildApiKeyEntry()];
+  const handleKeyEntriesChange = useCallback(
+    (nextEntries: OpenAIFormApiKeyEntry[], meta: ProviderKeyCardChangeMeta) => {
+      const previousCount = Math.max(1, form.apiKeyEntries.length);
+      setForm((prev) => ({ ...prev, apiKeyEntries: nextEntries }));
+      if (meta.action === 'add') {
+        setDraftKeyTestStatuses(appendIdleKeyTestStatus(keyTestStatuses, previousCount));
+        setTestStatus('idle');
+        setTestMessage('');
+      } else if (meta.action === 'remove' && typeof meta.index === 'number') {
+        setDraftKeyTestStatuses(
+          removeKeyTestStatusAtIndex(keyTestStatuses, meta.index, previousCount)
+        );
+        setTestStatus('idle');
+        setTestMessage('');
+      } else if (meta.action === 'edit' && meta.field !== 'weight') {
+        if (typeof meta.index === 'number') {
+          setDraftKeyTestStatus(meta.index, { status: 'idle', message: '' });
+        }
+        setTestStatus('idle');
+        setTestMessage('');
+      }
+    },
+    [
+      form.apiKeyEntries.length,
+      keyTestStatuses,
+      setDraftKeyTestStatus,
+      setDraftKeyTestStatuses,
+      setForm,
+      setTestMessage,
+      setTestStatus,
+    ]
+  );
 
-    const updateEntry = (idx: number, field: keyof OpenAIFormApiKeyEntry, value: string) => {
-      const next = list.map((entry, i) =>
-        i === idx
-          ? field === 'apiKey'
-            ? updateOpenAIApiKey(entry, value)
-            : preservePersistedOpenAIKeyEntry(entry, { ...entry, [field]: value })
-          : entry
-      );
-      setForm((prev) => ({ ...prev, apiKeyEntries: next }));
-      setDraftKeyTestStatus(idx, { status: 'idle', message: '' });
-      setTestStatus('idle');
-      setTestMessage('');
-    };
+  const testableKeyIndexes = useMemo(
+    () => new Set(getOpenAITestableKeyIndexes(form.apiKeyEntries)),
+    [form.apiKeyEntries]
+  );
 
-    const updateEntryWeight = (idx: number, raw: string) => {
-      const weight = toCredentialWeightInputValue(raw);
-      const next = list.map((entry, i) =>
-        i === idx ? preservePersistedOpenAIKeyEntry(entry, { ...entry, weight }) : entry
-      );
-      setForm((prev) => ({ ...prev, apiKeyEntries: next }));
-    };
-
-    const removeEntry = (idx: number) => {
-      const next = list.filter((_, i) => i !== idx);
-      setForm((prev) => ({
-        ...prev,
-        apiKeyEntries: next.length ? next : [buildApiKeyEntry()],
-      }));
-      setDraftKeyTestStatuses(removeKeyTestStatusAtIndex(keyTestStatuses, idx, list.length));
-      setTestStatus('idle');
-      setTestMessage('');
-    };
-
-    const addEntry = () => {
-      setForm((prev) => ({ ...prev, apiKeyEntries: [...list, buildApiKeyEntry()] }));
-      setDraftKeyTestStatuses(appendIdleKeyTestStatus(keyTestStatuses, list.length));
-      setTestStatus('idle');
-      setTestMessage('');
-    };
-
-    return (
-      <div className={styles.keyEntriesList}>
-        <div className={styles.keyEntriesToolbar}>
-          <span className={styles.keyEntriesCount}>
-            {t('ai_providers.openai_keys_count')}: {getOpenAIKeyCount(list)}
-          </span>
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={addEntry}
-            disabled={saving || disableControls || isTestingKeys}
-            className={styles.addKeyButton}
-          >
-            {t('ai_providers.openai_keys_add_btn')}
-          </Button>
-        </div>
-        <div className={styles.keyTableShell}>
-          {/* 表头 */}
-          <div className={styles.keyTableHeader}>
-            <div className={styles.keyTableColIndex}>#</div>
-            <div className={styles.keyTableColStatus}>{t('common.status')}</div>
-            <div className={styles.keyTableColKey}>{t('common.api_key')}</div>
-            <div className={styles.keyTableColWeight}>{t('ai_providers.weight_label')}</div>
-            <div className={styles.keyTableColProxy}>{t('common.proxy_url')}</div>
-            <div className={styles.keyTableColAction}>{t('common.action')}</div>
-          </div>
-          {/* 数据行 */}
-          {list.map((entry, index) => {
-            const keyStatus = keyTestStatuses[index]?.status ?? 'idle';
-            const weightError = getCredentialWeightError(entry.weight);
-            const canTestKey =
-              hasConfiguredModels &&
-              getOpenAITestableKeyIndexes(form.apiKeyEntries).includes(index);
-
-            return (
-              <div key={index} className={styles.keyTableRow}>
-                {/* 序号 */}
-                <div className={styles.keyTableColIndex}>{index + 1}</div>
-
-                {/* 状态指示灯 */}
-                <div className={styles.keyTableColStatus}>
-                  <OpenAIKeyTestStatusIndicator
-                    status={keyStatus as KeyTestStatus['status']}
-                    message={keyTestStatuses[index]?.message || ''}
-                  />
-                </div>
-
-                {/* Key 输入框 */}
-                <div className={styles.keyTableColKey}>
-                  <input
-                    type="text"
-                    value={entry.apiKey}
-                    onChange={(e) => updateEntry(index, 'apiKey', e.target.value)}
-                    disabled={saving || disableControls || isTestingKeys}
-                    className={`input ${styles.keyTableInput}`}
-                    placeholder={t('ai_providers.openai_key_placeholder')}
-                  />
-                </div>
-
-                <div className={styles.keyTableColWeight}>
-                  <div className={styles.keyTableWeightField}>
-                    <input
-                      type="text"
-                      inputMode="text"
-                      value={entry.weight ?? ''}
-                      onChange={(e) => updateEntryWeight(index, e.target.value)}
-                      disabled={saving || disableControls || isTestingKeys}
-                      className={`input ${styles.keyTableInput}`}
-                      placeholder="1"
-                      aria-invalid={Boolean(weightError)}
-                      aria-label={`${t('ai_providers.weight_label')} ${index + 1}`}
-                    />
-                    {weightError && (
-                      <span className={styles.keyTableWeightError}>
-                        {t(
-                          weightError === 'maximum'
-                            ? 'ai_providers.weight_error_maximum'
-                            : 'ai_providers.weight_error_integer',
-                          { max: MAX_CREDENTIAL_WEIGHT.toLocaleString() }
-                        )}
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                {/* Proxy 输入框 */}
-                <div className={styles.keyTableColProxy}>
-                  <input
-                    type="text"
-                    value={entry.proxyUrl ?? ''}
-                    onChange={(e) => updateEntry(index, 'proxyUrl', e.target.value)}
-                    disabled={saving || disableControls || isTestingKeys}
-                    className={`input ${styles.keyTableInput}`}
-                    placeholder={t('ai_providers.openai_proxy_placeholder')}
-                  />
-                </div>
-
-                {/* 操作按钮 */}
-                <div className={styles.keyTableColAction}>
-                  <Button
-                    variant="secondary"
-                    size="xs"
-                    onClick={() => void testSingleKey(index)}
-                    disabled={saving || disableControls || isTestingKeys || !canTestKey}
-                    loading={keyStatus === 'loading'}
-                  >
-                    {t('ai_providers.openai_test_single_action')}
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    onClick={() => removeEntry(index)}
-                    disabled={saving || disableControls || isTestingKeys || list.length <= 1}
-                  >
-                    {t('common.delete')}
-                  </Button>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </div>
-    );
-  };
+  const renderKeyEntries = (entries: OpenAIFormApiKeyEntry[]) => (
+    <ProviderKeyCardList
+      entries={entries}
+      onChange={handleKeyEntriesChange}
+      scopeKey={connectivityTargetScope}
+      disabled={saving || disableControls}
+      testing={isTestingKeys}
+      keyStatusesByToken={keyStatusesByToken}
+      keyStatusesByIndex={keyTestStatuses}
+      onTestKey={(index) => testSingleKey(index)}
+      canTestKey={(index) => hasConfiguredModels && testableKeyIndexes.has(index)}
+      supportsKeyHeaders={supportsKeyHeaders}
+      showToolbar
+      showStatus
+    />
+  );
 
   return (
     <SecondaryScreenShell
@@ -933,6 +859,7 @@ export function AiProvidersOpenAIEditPage() {
               </div>
               {renderKeyEntries(form.apiKeyEntries)}
             </div>
+            {groupBindingSlot}
           </div>
         )}
       </Card>

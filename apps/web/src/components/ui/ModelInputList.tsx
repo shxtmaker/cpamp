@@ -115,7 +115,7 @@ export function ModelInputList({
   const inputClassNames = ['input', inputClassName].filter(Boolean).join(' ');
   const rowClassNames = ['header-input-row', rowClassName].filter(Boolean).join(' ');
   const itemClassNames = [styles.modelItem, itemClassName].filter(Boolean).join(' ');
-  const shouldWrapModelItem = showThinkingLevels || Boolean(itemClassName);
+  const shouldWrapModelItem = true;
 
   const updateEntry = (index: number, field: 'name' | 'alias', value: string) => {
     const next = currentEntries.map((entry, idx) =>
@@ -293,7 +293,7 @@ export function ModelInputList({
                   />
                 )}
                 {showModalities && (
-                  <>
+                  <div className={styles.modalitiesGrid}>
                     <input
                       className={inputClassNames}
                       placeholder={inputModalitiesPlaceholder}
@@ -324,7 +324,7 @@ export function ModelInputList({
                       }}
                       disabled={disabled}
                     />
-                  </>
+                  </div>
                 )}
               </div>
             )}

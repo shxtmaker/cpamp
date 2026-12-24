@@ -29,6 +29,12 @@ import {
   IconX,
 } from '@/components/ui/icons';
 import { copyToClipboard } from '@/utils/clipboard';
+import type { ProviderQuotaSnapshot } from '@/types';
+import {
+  resolveCompactQuotaSummary,
+  resolveLeaseBadgeInfo,
+} from '../ProviderQuotaOverviewCard/quotaFormatters';
+import type { ProviderQuotaMap } from '../hooks/useProviderQuotas';
 import { ProviderStatusBar } from '../ProviderStatusBar';
 import {
   formatCompactHistoryUsd,
@@ -61,6 +67,7 @@ export interface ProviderTableProps {
   onChangePriority?: (row: ProviderRow, nextPriority?: number) => Promise<void> | void;
   routingStrategy?: string;
   globalDisableCooling?: boolean;
+  quotasByRowKey?: ProviderQuotaMap;
 }
 
 const TOOLTIP_MARGIN = 12;
@@ -829,8 +836,16 @@ export function ProviderSchedulingBlock({
   );
 }
 
-export function ProviderRecentRequestsBlock({ row }: { row: ProviderRow }) {
+export function ProviderRecentRequestsBlock({
+  row,
+  quotaSnapshot,
+}: {
+  row: ProviderRow;
+  quotaSnapshot?: ProviderQuotaSnapshot | null;
+}) {
   const { t, i18n } = useTranslation();
+  const compactQuota = resolveCompactQuotaSummary(quotaSnapshot, t);
+  const leaseBadge = resolveLeaseBadgeInfo(quotaSnapshot, t);
   const history = row.history;
   const hasHistoryMetrics = Boolean(history?.matched && history.totalRequests > 0);
   const totalCalls = row.stats.success + row.stats.failure;
@@ -938,6 +953,41 @@ export function ProviderRecentRequestsBlock({ row }: { row: ProviderRow }) {
           <span className={styles.noRecent}>{t('ai_providers.usage_stats_partial')}</span>
         </div>
       ) : null}
+
+      {(compactQuota || leaseBadge) && (
+        <div className={styles.quotaCompactRow} data-testid="table-quota-compact-row">
+          {compactQuota && (
+            <span
+              className={`${styles.quotaCompactPill} ${
+                compactQuota.tone === 'bad'
+                  ? styles.quotaCompactBad
+                  : compactQuota.tone === 'warn'
+                    ? styles.quotaCompactWarn
+                    : compactQuota.tone === 'good'
+                      ? styles.quotaCompactGood
+                      : ''
+              }`}
+              title={compactQuota.title}
+            >
+              {compactQuota.text}
+            </span>
+          )}
+          {leaseBadge && (
+            <span
+              className={`${styles.quotaCompactPill} ${
+                leaseBadge.tone === 'danger'
+                  ? styles.quotaCompactBad
+                  : leaseBadge.tone === 'warning'
+                    ? styles.quotaCompactWarn
+                    : styles.quotaCompactInfo
+              }`}
+              title={leaseBadge.title}
+            >
+              {leaseBadge.label}
+            </span>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -1143,6 +1193,7 @@ export function ProviderTable({
   onChangePriority,
   routingStrategy,
   globalDisableCooling,
+  quotasByRowKey,
 }: ProviderTableProps) {
   const { t } = useTranslation();
   const { copiedKey, handleCopyText } = useRowCopyFeedback();
@@ -1287,7 +1338,10 @@ export function ProviderTable({
               </div>
 
               <div className={styles.cellRecent} role="cell">
-                <ProviderRecentRequestsBlock row={row} />
+                <ProviderRecentRequestsBlock
+                  row={row}
+                  quotaSnapshot={quotasByRowKey?.get(row.key) ?? null}
+                />
               </div>
 
               <div className={styles.cellActions} role="cell">
