@@ -24,6 +24,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/httpqueue"
 	deadletterrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/deadletter"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/resp"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/codexcontract"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
 	quotasnapshotsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/quotasnapshot"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/sqliteutil"
@@ -120,6 +121,9 @@ type Manager struct {
 	snapshotResolver           *authSnapshotResolver
 	quotaSnapshots             *quotasnapshotsvc.Service
 	usageEventHandler          UsageEventHandler
+	observationSink            codexcontract.ObservationSink
+	onPassiveObservation       func(context.Context, codexcontract.ResponseObservationRecord)
+	observationServerIDFn      func() string
 	mu                         sync.Mutex
 	cancel                     context.CancelFunc
 	status                     Status
@@ -138,26 +142,26 @@ type Manager struct {
 	// starts counts how many runs this Manager has opened. It is the identity of
 	// the running Collector: every Start supersedes the previous run, so a caller
 	// that must not restart one can prove it did not by seeing this unchanged.
-	starts                 uint64
-	inFlight               map[uint64]chan struct{}
-	runRetention           map[uint64]runRetentionState
-	activePollMu           sync.Mutex
-	activePollCond         *sync.Cond
-	activePolls            int
-	nowFn                  func() int64
-	httpClient             *http.Client
-	preObserveSeqFn        func(ctx context.Context) (int64, bool)
-	onObserved             func(ctx context.Context, ev ObservationEvent) error
-	onUnreplayedDisconnect func(ctx context.Context, runID uint64, transport string)
-	runtimeIncarnationFn     func(context.Context) (string, bool)
-	subscribeRetryDelays     []time.Duration
-	promoteSchedule          []time.Duration
-	stableSubscribeReset     time.Duration
-	promoteProbeTimeout      time.Duration
-	subscribeDrainMaxBatches int
+	starts                    uint64
+	inFlight                  map[uint64]chan struct{}
+	runRetention              map[uint64]runRetentionState
+	activePollMu              sync.Mutex
+	activePollCond            *sync.Cond
+	activePolls               int
+	nowFn                     func() int64
+	httpClient                *http.Client
+	preObserveSeqFn           func(ctx context.Context) (int64, bool)
+	onObserved                func(ctx context.Context, ev ObservationEvent) error
+	onUnreplayedDisconnect    func(ctx context.Context, runID uint64, transport string)
+	runtimeIncarnationFn      func(context.Context) (string, bool)
+	subscribeRetryDelays      []time.Duration
+	promoteSchedule           []time.Duration
+	stableSubscribeReset      time.Duration
+	promoteProbeTimeout       time.Duration
+	subscribeDrainMaxBatches  int
 	subscribeDrainMaxDuration time.Duration
-	lastSubscribeRun         lastSubscribeRunState
-	onFirstPollError         func(ctx context.Context, runID uint64, transport string, err error)
+	lastSubscribeRun          lastSubscribeRunState
+	onFirstPollError          func(ctx context.Context, runID uint64, transport string, err error)
 }
 
 type lastSubscribeRunState struct {
@@ -261,6 +265,7 @@ func subscribePingCadence(budgetMS int64, verified bool) (pingInterval, readWind
 	}
 	return pingInterval, readWindow
 }
+
 var errPreObserveSeqUnavailable = errors.New("usage monitoring disable sequence unavailable")
 
 // VerifiedRetentionBudgetMS computes the conservative retained-queue outage
@@ -377,6 +382,7 @@ type pollRunObservationState struct {
 	incarnation           string
 	hasIncarnation        bool
 }
+
 func (s *pollRunObservationState) resetDrain() {
 	s.drainingInitial = false
 	s.drainPreSeq = 0
@@ -988,6 +994,7 @@ func (m *Manager) priorSubscribeRunState() lastSubscribeRunState {
 	m.mu.Unlock()
 	return prev
 }
+
 // SetRunRetentionBudget binds the verified retained-queue outage budget for
 // runID after CPA management config inspection finishes.
 func (m *Manager) SetRunRetentionBudget(runID uint64, budgetMS int64) {
@@ -3459,7 +3466,11 @@ func (m *Manager) processItemsForRunWithOutcome(ctx context.Context, cfg Runtime
 			}
 			continue
 		}
-		event, err := usage.NormalizeRaw([]byte(payload))
+		cleanedPayload, activeTask := m.processWave2Payload(ctx, cfg, payload)
+		if activeTask {
+			continue
+		}
+		event, err := usage.NormalizeRaw([]byte(cleanedPayload))
 		if err != nil {
 			batch.deadLetters = append(batch.deadLetters, pendingDeadLetter{payload: item, err: err})
 			continue
