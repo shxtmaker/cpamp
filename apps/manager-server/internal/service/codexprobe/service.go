@@ -57,10 +57,11 @@ type Service struct {
 	lastScheduledAt map[string]int64
 	runCtx          context.Context
 	runCancel       context.CancelFunc
+	started         bool
+	stopped         bool
 
-	wg       sync.WaitGroup
-	stopCh   chan struct{}
-	stopOnce sync.Once
+	wg     sync.WaitGroup
+	stopCh chan struct{}
 }
 
 // New 创建 GPT 降智主动双探针服务实例。
@@ -124,14 +125,19 @@ func (s *Service) Start(ctx context.Context) {
 		ctx = context.Background()
 	}
 	s.mu.Lock()
+	if s.stopped || s.started {
+		s.mu.Unlock()
+		return
+	}
+	s.started = true
 	if s.runCtx == nil {
 		s.runCtx, s.runCancel = context.WithCancel(ctx)
 	}
 	bgCtx := s.runCtx
+	s.wg.Add(2)
 	s.mu.Unlock()
 
 	// 覆盖率窗口同步循环。
-	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		ticker := time.NewTicker(s.coverageInterval)
@@ -157,7 +163,6 @@ func (s *Service) Start(ctx context.Context) {
 	}()
 
 	// 定时主动探测循环（仅在管理员显式启用 ScheduledEnabled 时生效）。
-	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		ticker := time.NewTicker(s.scheduleTick)
@@ -188,15 +193,17 @@ func (s *Service) Stop() {
 	if s == nil {
 		return
 	}
-	s.stopOnce.Do(func() {
+	s.mu.Lock()
+	var cancel context.CancelFunc
+	if !s.stopped {
+		s.stopped = true
 		close(s.stopCh)
-		s.mu.Lock()
-		cancel := s.runCancel
-		s.mu.Unlock()
-		if cancel != nil {
-			cancel()
-		}
-	})
+		cancel = s.runCancel
+	}
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	s.wg.Wait()
 }
 
@@ -1025,18 +1032,13 @@ func (s *Service) OnPassiveObservation(ctx context.Context, obs codexcontract.Re
 
 	dedupeKey := targetKind + ":" + targetID
 	s.mu.Lock()
-	if s.recheckInFlight[dedupeKey] {
+	if s.stopped || s.recheckInFlight[dedupeKey] {
 		s.mu.Unlock()
 		return
-	}
-	select {
-	case <-s.stopCh:
-		s.mu.Unlock()
-		return
-	default:
 	}
 	s.recheckInFlight[dedupeKey] = true
 	baseCtx := s.runCtx
+	s.wg.Add(1)
 	s.mu.Unlock()
 
 	if baseCtx == nil {
@@ -1044,7 +1046,6 @@ func (s *Service) OnPassiveObservation(ctx context.Context, obs codexcontract.Re
 	}
 	model := firstNonEmpty(obs.Model, obs.ResponseModel, policy.DefaultModel, DefaultProbeModel)
 
-	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		defer func() {

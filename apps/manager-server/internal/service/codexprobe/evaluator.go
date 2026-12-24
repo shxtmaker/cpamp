@@ -88,11 +88,15 @@ func ResolveAudioCapability(
 		}
 	}
 
-	// 检查策略配置的 AudioCapableModels。
-	for _, configured := range policy.AudioCapableModels {
-		if modelMatchesCatalogEntry(normModel, configured) {
-			return true
+	// 检查策略配置的 AudioCapableModels：若显式传入非 nil 列表（含空切片 []string{}），
+	// 严格以管理员配置为准；仅在 policy.AudioCapableModels == nil 时回退默认内置目录（gpt-6.3-astra）。
+	if policy.AudioCapableModels != nil {
+		for _, configured := range policy.AudioCapableModels {
+			if modelMatchesCatalogEntry(normModel, configured) {
+				return true
+			}
 		}
+		return false
 	}
 
 	// 默认内置音频能力目录包含 gpt-6.3-astra。
@@ -205,8 +209,8 @@ func ClassifyAudioStep(audioCapable bool, resp cpaext.DiagnosticRunResponseDTO, 
 	inner := resp.InnerHTTPStatus
 	reply := strings.TrimSpace(resp.ResponseText)
 
-	// 超时、鉴权失败、429 限流、5xx 归为传输/鉴权错误，永不混同降智。
-	if isTransportOrAuthHTTPStatus(inner) || isTransportOrAuthError(resp.ErrorCode, resp.ErrorMessage) {
+	// 1. 优先按 HTTP 状态码识别鉴权/限流/超时/服务端错误，永不混同降智。
+	if isTransportOrAuthHTTPStatus(inner) {
 		return AudioStepEvaluation{
 			StepStatus: codexcontract.AudioStatusTransportOrAuthErr,
 			Reply:      reply,
@@ -216,7 +220,7 @@ func ClassifyAudioStep(audioCapable bool, resp cpaext.DiagnosticRunResponseDTO, 
 		}
 	}
 
-	// 400 / 415 / 422 或显式音频模态拒收错误，按 audioCapable 分级判定。
+	// 2. 400 / 415 / 422 或显式音频模态拒收错误，按 audioCapable 分级判定（优先于宽松关键词匹配）。
 	if inner == 400 || inner == 415 || inner == 422 || isAudioModalityRejectionError(resp.ErrorCode, resp.ErrorMessage) {
 		status := codexcontract.AudioStatusUnsupported
 		if audioCapable {
@@ -227,6 +231,17 @@ func ClassifyAudioStep(audioCapable bool, resp cpaext.DiagnosticRunResponseDTO, 
 			Reply:      reply,
 			HTTPStatus: inner,
 			ErrorCode:  firstNonEmpty(resp.ErrorCode, "audio_modality_rejected"),
+			ErrorMsg:   resp.ErrorMessage,
+		}
+	}
+
+	// 3. 无 400/415/422 状态码时的底层传输/鉴权错误关键词兜底。
+	if isTransportOrAuthError(resp.ErrorCode, resp.ErrorMessage) {
+		return AudioStepEvaluation{
+			StepStatus: codexcontract.AudioStatusTransportOrAuthErr,
+			Reply:      reply,
+			HTTPStatus: inner,
+			ErrorCode:  firstNonEmpty(resp.ErrorCode, "transport_or_auth_error"),
 			ErrorMsg:   resp.ErrorMessage,
 		}
 	}
@@ -645,10 +660,15 @@ func isTransportOrAuthHTTPStatus(code int) bool {
 }
 
 func isTransportOrAuthError(errCode, errMsg string) bool {
-	combined := strings.ToLower(errCode + " " + errMsg)
+	codeTrimmed := strings.ToLower(strings.TrimSpace(errCode))
+	msgTrimmed := strings.ToLower(strings.TrimSpace(errMsg))
+	if codeTrimmed == "eof" || msgTrimmed == "eof" {
+		return true
+	}
+	combined := codeTrimmed + " " + msgTrimmed
 	for _, kw := range []string{
 		"timeout", "deadline exceeded", "connection refused", "connection reset",
-		"eof", "unauthorized", "forbidden", "rate_limit", "rate limit",
+		"unexpected eof", "unauthorized", "forbidden", "rate_limit", "rate limit",
 		"usage_limit_reached", "too many requests", "service unavailable",
 		"bad gateway", "gateway timeout", "overloaded",
 	} {
@@ -707,7 +727,7 @@ func normalizeModelName(raw string) string {
 	if s == "" {
 		return ""
 	}
-	// 去除可选的分组前缀（@group/<id>/model 或 group:<id>/model）及思考等级后缀。
+	// 去除可选的分组前缀（@group/<id>/model 或 group:<id>/model）。
 	if strings.HasPrefix(s, "@group/") {
 		rest := strings.TrimPrefix(s, "@group/")
 		if idx := strings.Index(rest, "/"); idx >= 0 {
@@ -722,7 +742,14 @@ func normalizeModelName(raw string) string {
 	if idx := strings.LastIndex(s, "/"); idx >= 0 {
 		s = s[idx+1:]
 	}
-	return strings.TrimSpace(s)
+	// 去除末尾思考等级括号后缀（例如 gpt-6.3-astra(low) -> gpt-6.3-astra）。
+	s = strings.TrimSpace(s)
+	if strings.HasSuffix(s, ")") {
+		if openIdx := strings.LastIndex(s, "("); openIdx > 0 {
+			s = strings.TrimSpace(s[:openIdx])
+		}
+	}
+	return s
 }
 
 func sameTarget(kindA, idA, kindB, idB string) bool {

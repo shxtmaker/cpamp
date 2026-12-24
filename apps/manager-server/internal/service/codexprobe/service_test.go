@@ -349,6 +349,18 @@ func TestCapabilityAwareAudioGradingMatrix(t *testing.T) {
 			wantStatus:   codexcontract.AudioStatusDegraded,
 		},
 		{
+			name:         "gpt-6.3-astra HTTP 400 with oneof substring still degraded",
+			audioCapable: true,
+			resp:         cpaext.DiagnosticRunResponseDTO{Status: cpaext.DiagnosticStatusFailed, InnerHTTPStatus: 400, ErrorMessage: "invalid input_audio: value must be oneof [input_text]"},
+			wantStatus:   codexcontract.AudioStatusDegraded,
+		},
+		{
+			name:         "non-audio model HTTP 400 with oneof substring unsupported never transport",
+			audioCapable: false,
+			resp:         cpaext.DiagnosticRunResponseDTO{Status: cpaext.DiagnosticStatusFailed, InnerHTTPStatus: 400, ErrorMessage: "invalid input_audio: value must be oneof [input_text]"},
+			wantStatus:   codexcontract.AudioStatusUnsupported,
+		},
+		{
 			name:         "gpt-6.3-astra HTTP 415 degraded",
 			audioCapable: true,
 			resp:         cpaext.DiagnosticRunResponseDTO{Status: cpaext.DiagnosticStatusFailed, InnerHTTPStatus: 415},
@@ -408,6 +420,12 @@ func TestCapabilityAwareAudioGradingMatrix(t *testing.T) {
 			callErr:      context.DeadlineExceeded,
 			wantStatus:   codexcontract.AudioStatusTransportOrAuthErr,
 		},
+		{
+			name:         "unexpected EOF transport_or_auth_error",
+			audioCapable: true,
+			resp:         cpaext.DiagnosticRunResponseDTO{Status: cpaext.DiagnosticStatusFailed, InnerHTTPStatus: 0, ErrorMessage: "read upstream: unexpected EOF"},
+			wantStatus:   codexcontract.AudioStatusTransportOrAuthErr,
+		},
 	}
 
 	for _, tc := range cases {
@@ -421,8 +439,14 @@ func TestCapabilityAwareAudioGradingMatrix(t *testing.T) {
 }
 
 func TestResolveAudioCapabilityPrecedence(t *testing.T) {
-	policy := DefaultProbePolicy("srv-1")
-	policy.AudioCapableModels = []string{"custom-audio-v2"}
+	defaultPolicy := DefaultProbePolicy("srv-1")
+	nilCatalogPolicy := DefaultProbePolicy("srv-1")
+	nilCatalogPolicy.AudioCapableModels = nil
+	customPolicy := DefaultProbePolicy("srv-1")
+	customPolicy.AudioCapableModels = []string{"custom-audio-v2"}
+	emptyPolicy := DefaultProbePolicy("srv-1")
+	emptyPolicy.AudioCapableModels = []string{}
+
 	routingTargets := []cpaext.RoutingTargetDTO{
 		{
 			TargetKind: "provider",
@@ -434,30 +458,44 @@ func TestResolveAudioCapabilityPrecedence(t *testing.T) {
 		},
 	}
 
-	// 1. 默认目录包含 gpt-6.3-astra
-	if !ResolveAudioCapability(codexcontract.ProbeTargetSpec{TargetKind: "auth", TargetID: "acc-1"}, "gpt-6.3-astra", policy, routingTargets) {
+	// 1. 默认目录与 nil 目录包含 gpt-6.3-astra（含思考等级后缀 gpt-6.3-astra(low) 与分组前缀）
+	if !ResolveAudioCapability(codexcontract.ProbeTargetSpec{TargetKind: "auth", TargetID: "acc-1"}, "gpt-6.3-astra", defaultPolicy, routingTargets) {
 		t.Fatalf("gpt-6.3-astra should default to audio_capable=true")
 	}
+	if !ResolveAudioCapability(codexcontract.ProbeTargetSpec{TargetKind: "auth", TargetID: "acc-1"}, "gpt-6.3-astra(low)", defaultPolicy, routingTargets) {
+		t.Fatalf("gpt-6.3-astra(low) thinking suffix should match gpt-6.3-astra")
+	}
+	if !ResolveAudioCapability(codexcontract.ProbeTargetSpec{TargetKind: "auth", TargetID: "acc-1"}, "@group/primary/gpt-6.3-astra(high)", nilCatalogPolicy, routingTargets) {
+		t.Fatalf("nil AudioCapableModels should fall back to DefaultProbeModel with group+thinking suffix stripped")
+	}
 	// 2. 未声明音频的普通模型应为 false
-	if ResolveAudioCapability(codexcontract.ProbeTargetSpec{TargetKind: "auth", TargetID: "acc-1"}, "gpt-5.4-mini", policy, routingTargets) {
+	if ResolveAudioCapability(codexcontract.ProbeTargetSpec{TargetKind: "auth", TargetID: "acc-1"}, "gpt-5.4-mini", defaultPolicy, routingTargets) {
 		t.Fatalf("gpt-5.4-mini should default to audio_capable=false")
 	}
-	// 3. 策略 AudioCapableModels 命中
-	if !ResolveAudioCapability(codexcontract.ProbeTargetSpec{TargetKind: "provider", TargetID: "p-other"}, "custom-audio-v2", policy, routingTargets) {
-		t.Fatalf("configured AudioCapableModels should resolve true")
+	// 3. 显式配置 AudioCapableModels（非 nil）时严格以管理员列表为准：
+	//    - customPolicy 仅含 custom-audio-v2 -> custom-audio-v2(medium) 为 true，gpt-6.3-astra 为 false；
+	//    - emptyPolicy 为 []string{} -> gpt-6.3-astra 为 false，不再强制回退 DefaultProbeModel。
+	if !ResolveAudioCapability(codexcontract.ProbeTargetSpec{TargetKind: "provider", TargetID: "p-other"}, "custom-audio-v2(medium)", customPolicy, routingTargets) {
+		t.Fatalf("configured AudioCapableModels should resolve true even with thinking suffix")
 	}
-	// 4. CPA routing/targets input_modalities 含 audio -> true；仅含 text -> false
-	if !ResolveAudioCapability(codexcontract.ProbeTargetSpec{TargetKind: "provider", TargetID: "p-relay"}, "relay-audio", policy, routingTargets) {
-		t.Fatalf("CPA input_modalities with audio should resolve true")
+	if ResolveAudioCapability(codexcontract.ProbeTargetSpec{TargetKind: "auth", TargetID: "acc-1"}, "gpt-6.3-astra", customPolicy, routingTargets) {
+		t.Fatalf("explicit custom AudioCapableModels excluding gpt-6.3-astra must resolve false")
 	}
-	if ResolveAudioCapability(codexcontract.ProbeTargetSpec{TargetKind: "provider", TargetID: "p-relay"}, "gpt-6.3-astra", policy, routingTargets) {
+	if ResolveAudioCapability(codexcontract.ProbeTargetSpec{TargetKind: "auth", TargetID: "acc-1"}, "gpt-6.3-astra", emptyPolicy, routingTargets) {
+		t.Fatalf("explicit empty AudioCapableModels []string{} must disable default audio fallback")
+	}
+	// 4. CPA routing/targets input_modalities 含 audio -> true；仅含 text -> false（含思考后缀匹配）
+	if !ResolveAudioCapability(codexcontract.ProbeTargetSpec{TargetKind: "provider", TargetID: "p-relay"}, "relay-audio(low)", emptyPolicy, routingTargets) {
+		t.Fatalf("CPA input_modalities with audio should resolve true even with thinking suffix")
+	}
+	if ResolveAudioCapability(codexcontract.ProbeTargetSpec{TargetKind: "provider", TargetID: "p-relay"}, "gpt-6.3-astra(low)", defaultPolicy, routingTargets) {
 		t.Fatalf("CPA explicit text-only input_modalities should override default catalog")
 	}
 	// 5. target.AudioCapable 显式覆盖优先级最高
-	if !ResolveAudioCapability(codexcontract.ProbeTargetSpec{TargetKind: "provider", TargetID: "p-relay", AudioCapable: boolPtr(true)}, "gpt-6.3-astra", policy, routingTargets) {
+	if !ResolveAudioCapability(codexcontract.ProbeTargetSpec{TargetKind: "provider", TargetID: "p-relay", AudioCapable: boolPtr(true)}, "gpt-6.3-astra", emptyPolicy, routingTargets) {
 		t.Fatalf("explicit target.AudioCapable=true must override everything")
 	}
-	if ResolveAudioCapability(codexcontract.ProbeTargetSpec{TargetKind: "auth", TargetID: "acc-1", AudioCapable: boolPtr(false)}, "gpt-6.3-astra", policy, routingTargets) {
+	if ResolveAudioCapability(codexcontract.ProbeTargetSpec{TargetKind: "auth", TargetID: "acc-1", AudioCapable: boolPtr(false)}, "gpt-6.3-astra", defaultPolicy, routingTargets) {
 		t.Fatalf("explicit target.AudioCapable=false must override default catalog")
 	}
 }
@@ -1480,4 +1518,113 @@ func TestAudioOnlyDegradation422TransportErrorIsolationPolicyFenceAndConcurrency
 		t.Fatalf("expected FenceAndDisable to be called when switching action back to alert_only")
 	}
 	cpaMu.Unlock()
+}
+
+func TestConcurrentOnPassiveObservationAndStopNoWaitGroupRace(t *testing.T) {
+	cpaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(cpaext.HeaderServerID, "srv-stop")
+		switch r.URL.Path {
+		case cpaext.CapabilitiesPath:
+			_ = json.NewEncoder(w).Encode(cpaext.CapabilitiesDTO{
+				ServerID:          "srv-stop",
+				IdentityPersisted: true,
+				BootID:            "boot-stop",
+				Capabilities:      []string{cpaext.CapDiagnosticRunV1},
+			})
+		case cpaRoutingTargetsPath:
+			_ = json.NewEncoder(w).Encode(cpaext.RoutingTargetsDTO{ServerID: "srv-stop", BootID: "boot-stop"})
+		case cpaDiagnosticRunsPath:
+			var req cpaext.DiagnosticRunRequestDTO
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_ = json.NewEncoder(w).Encode(cpaext.DiagnosticRunResponseDTO{
+				ID:              "d-stop",
+				RunID:           req.RunID,
+				StepID:          req.StepID,
+				Kind:            req.Kind,
+				Status:          cpaext.DiagnosticStatusSucceeded,
+				InnerHTTPStatus: 200,
+				ResponseText:    "BEEP",
+				Observation: &cpaext.ResponseObservationDTO{
+					SchemaVersion:     1,
+					RequestTopPSource: cpaext.TopPSourceDefault,
+					ResponseTopP:      f64Ptr(1.0),
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cpaSrv.Close()
+
+	auth := cpaext.NewStaticManagedAuthority("inst-stop", "conn-stop", cpaSrv.URL, "secret", 1, cpaSrv.Client())
+	now := time.Date(2026, 12, 24, 19, 0, 0, 0, time.UTC)
+
+	// 多轮并发撞击 Start + OnPassiveObservation + Stop，验证在 -race 下无 WaitGroup Add/Wait 竞态或 panic。
+	for round := 0; round < 12; round++ {
+		store := newMemoryCodexStore()
+		_ = store.SaveProbePolicy(context.Background(), codexcontract.ProbePolicyConfig{
+			ServerID:              "srv-stop",
+			Action:                codexcontract.ProbeActionAlertOnly,
+			AutoRecheckOnPassive:  true,
+			HourlyBudgetPerTarget: 10,
+			DefaultModel:          DefaultProbeModel,
+			LeaseDurationSec:      600,
+		})
+		svc := New(auth, store, nil, Options{
+			NowFunc:              func() time.Time { return now },
+			CoverageSyncInterval: 5 * time.Millisecond,
+			ScheduleTick:         5 * time.Millisecond,
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			svc.Start(ctx)
+		}()
+
+		for i := 0; i < 8; i++ {
+			id := "acc-race-" + strconv.Itoa(i)
+			wg.Add(1)
+			go func(targetID string) {
+				defer wg.Done()
+				svc.OnPassiveObservation(ctx, codexcontract.ResponseObservationRecord{
+					ServerID:          "srv-stop",
+					BootID:            "boot-stop",
+					AttemptID:         newID("att"),
+					TrafficKind:       cpaext.TrafficKindBusiness,
+					TargetKind:        "auth",
+					TargetID:          targetID,
+					RequestTopPSource: cpaext.TopPSourceDefault,
+					ResponseTopP:      f64Ptr(0.92),
+					TopPComparable:    true,
+					TopPAnomalous:     true,
+					ObservedAtMS:      now.UnixMilli(),
+				})
+			}(id)
+		}
+
+		// 与并发 Start/OnPassiveObservation 同时执行 Stop，并验证重复 Stop 安全。
+		svc.Stop()
+		svc.Stop()
+		cancel()
+		wg.Wait()
+
+		// Stop 之后再次触发 Start 与 OnPassiveObservation 必须是安全空操作。
+		svc.Start(context.Background())
+		svc.OnPassiveObservation(context.Background(), codexcontract.ResponseObservationRecord{
+			ServerID:          "srv-stop",
+			BootID:            "boot-stop",
+			AttemptID:         "att-after-stop",
+			TrafficKind:       cpaext.TrafficKindBusiness,
+			TargetKind:        "auth",
+			TargetID:          "acc-after-stop",
+			RequestTopPSource: cpaext.TopPSourceDefault,
+			ResponseTopP:      f64Ptr(0.90),
+			TopPComparable:    true,
+			TopPAnomalous:     true,
+			ObservedAtMS:      now.UnixMilli(),
+		})
+	}
 }
