@@ -27,7 +27,20 @@ export type AuthFileModelItem = {
 };
 export type AuthFileIconAsset = string | { light: string; dark: string };
 
-export type QuotaProviderType = 'antigravity' | 'claude' | 'codex' | 'kimi' | 'xai';
+export type QuotaProviderType =
+  | 'antigravity'
+  | 'claude'
+  | 'codex'
+  | 'kimi'
+  | 'xai'
+  | 'qoder-cn'
+  | 'qoder-global'
+  | 'qwencode'
+  | 'glm-coding'
+  | 'workbuddy-cn'
+  | 'workbuddy-global'
+  | 'codebuddy-cn'
+  | 'trae-cn';
 export type OAuthConfigLoadState = 'loading' | 'ready' | 'unsupported' | 'error';
 
 export const QUOTA_PROVIDER_TYPES = new Set<QuotaProviderType>([
@@ -36,7 +49,63 @@ export const QUOTA_PROVIDER_TYPES = new Set<QuotaProviderType>([
   'codex',
   'kimi',
   'xai',
+  'qoder-cn',
+  'qoder-global',
+  'qwencode',
+  'glm-coding',
+  'workbuddy-cn',
+  'workbuddy-global',
+  'codebuddy-cn',
+  'trae-cn',
 ]);
+
+export const REGIONAL_SUBSCRIPTION_PROVIDER_LABELS: Record<string, string> = {
+  'qoder-cn': 'Qoder (CN)',
+  'qoder-global': 'Qoder (Global)',
+  qwencode: 'Qwen Code',
+  'glm-coding': 'GLM Coding',
+  'workbuddy-cn': 'WorkBuddy (CN)',
+  'workbuddy-global': 'WorkBuddy (Global)',
+  'codebuddy-cn': 'CodeBuddy (CN)',
+  'trae-cn': 'Trae (CN)',
+};
+
+export const REGIONAL_SUBSCRIPTION_REGIONS: Record<string, 'cn' | 'global'> = {
+  'qoder-cn': 'cn',
+  'qoder-global': 'global',
+  qwencode: 'cn',
+  'glm-coding': 'cn',
+  'workbuddy-cn': 'cn',
+  'workbuddy-global': 'global',
+  'codebuddy-cn': 'cn',
+  'trae-cn': 'cn',
+};
+
+export const getSubscriptionChannelRegion = (provider: string): 'cn' | 'global' | null => {
+  const key = normalizeProviderKey(provider);
+  return REGIONAL_SUBSCRIPTION_REGIONS[key] ?? null;
+};
+
+export const isNonRefreshableAuthFile = (file: AuthFileItem | null | undefined): boolean => {
+  if (!file) return false;
+  const rawRecord = file as Record<string, unknown>;
+  const attrs = isPlainRecord(rawRecord.attributes) ? rawRecord.attributes : undefined;
+  const meta = isPlainRecord(rawRecord.metadata) ? rawRecord.metadata : undefined;
+  if (
+    parseDisableCoolingValue(
+      rawRecord.non_refreshable ??
+        rawRecord.static_pat ??
+        attrs?.non_refreshable ??
+        attrs?.static_pat ??
+        meta?.non_refreshable ??
+        meta?.static_pat
+    ) === true
+  ) {
+    return true;
+  }
+  const sourceMode = readNestedAuthProperty(rawRecord, 'auth_source_mode').toLowerCase();
+  return sourceMode === 'static_pat' || sourceMode === 'pat' || sourceMode === 'api_key';
+};
 
 export const AUTH_FILE_REFRESH_WARNING_MS = 24 * 60 * 60 * 1000;
 
@@ -69,6 +138,7 @@ export const AUTH_FILE_ICONS: Record<string, AuthFileIconAsset> = {
   iflow: iconIflow,
   kimi: { light: iconKimiLight, dark: iconKimiDark },
   qwen: iconQwen,
+  qwencode: iconQwen,
   vertex: iconVertex,
 };
 
@@ -120,6 +190,8 @@ export const isHealthyAuthFile = (file: AuthFileItem): boolean =>
 
 export const getTypeLabel = (t: TFunction, type: string): string => {
   const providerKey = normalizeProviderKey(type);
+  const regionalLabel = REGIONAL_SUBSCRIPTION_PROVIDER_LABELS[providerKey];
+  if (regionalLabel) return regionalLabel;
   const key = `auth_files.filter_${providerKey}`;
   const translated = t(key);
   if (translated !== key) return translated;

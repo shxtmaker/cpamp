@@ -12,11 +12,21 @@ import iconCodex from '@/assets/icons/codex.svg';
 import { OAuthFlowDialog } from './components/OAuthFlowDialog';
 import { ProviderTile, type ProviderTileStatus } from './components/ProviderTile';
 import { SiwcBindDialog } from './components/SiwcBindDialog';
+import { SubscriptionOAuthDialog } from './components/SubscriptionOAuthDialog';
 import { VertexImportDialog } from './components/VertexImportDialog';
 import { resolveFlowView } from './flowView';
 import { useOAuthFlows } from './hooks/useOAuthFlows';
+import { useSubscriptionOAuthChannels } from './hooks/useSubscriptionOAuthChannels';
 import { useVertexImport } from './hooks/useVertexImport';
 import { normalizeProviderSlug, resolveThemedIcon, type OAuthProviderCard } from './providers';
+import {
+  SUBSCRIPTION_CHANNEL_CATALOG,
+  SUBSCRIPTION_CHANNEL_MAP,
+  countVerifiedDimensions,
+  resolveSubscriptionChannelCapability,
+} from './subscriptionChannels';
+import type { SubscriptionChannelId } from '@/types';
+import subStyles from './components/SubscriptionOAuthDialog.module.scss';
 import styles from './OAuthPage.module.scss';
 
 const OAUTH_PROVIDER_HASH_PREFIX = '#oauth-provider-';
@@ -52,6 +62,10 @@ export function OAuthPage() {
   const [siwcModalFingerprint, setSiwcModalFingerprint] = useState<string | null | undefined>(
     undefined
   );
+  const [focusedSubscriptionId, setFocusedSubscriptionId] = useState<SubscriptionChannelId | null>(
+    null
+  );
+  const subscriptionChannels = useSubscriptionOAuthChannels();
 
   const focusedProviderRef = useRef<string | null>(null);
   const focusedModalTokenRef = useRef(0);
@@ -535,6 +549,66 @@ export function OAuthPage() {
         </div>
       </section>
 
+      {/* Regional Coding Subscription Channels (8 strictly isolated regions, 8-dim capability matrix) */}
+      <section className={styles.sectionPanel} aria-labelledby="oauth-subscriptions-heading">
+        <header className={styles.panelHeader}>
+          <div className={styles.panelHeaderTitleGroup}>
+            <h2 id="oauth-subscriptions-heading" className={styles.panelTitle}>
+              国内外编码订阅渠道（区域隔离 · 受控双模 OAuth）
+            </h2>
+            <span className={styles.panelCount}>{SUBSCRIPTION_CHANNEL_CATALOG.length}</span>
+          </div>
+          <span className={styles.panelMeta}>
+            {subscriptionChannels.supported
+              ? '按八维能力矩阵动态启停入口，支持远程回调 URL 粘贴与离线 PAT / CLI JSON 导入'
+              : '仅在 CPAMP Full + 支持受控扩展的 CLIProxyAPI v8 中开放写入（禁走 /v0 回退）'}
+          </span>
+        </header>
+
+        <div className={styles.panelBody}>
+          <div className={styles.tileGrid}>
+            {SUBSCRIPTION_CHANNEL_CATALOG.map((meta) => {
+              const cap = resolveSubscriptionChannelCapability(meta, subscriptionChannels.channels);
+              const verifiedCount = countVerifiedDimensions(cap);
+              const loginOk = cap.login === 'verified';
+              const importOk = cap.import === 'verified';
+              return (
+                <button
+                  key={meta.id}
+                  id={`oauth-provider-${meta.id}`}
+                  type="button"
+                  className={subStyles.subscriptionTileCard}
+                  disabled={!connected}
+                  onClick={() => setFocusedSubscriptionId(meta.id)}
+                  data-testid={`subscription-card-${meta.id}`}
+                >
+                  <div className={subStyles.subscriptionTileHead}>
+                    <span className={subStyles.subscriptionTileTitle}>{meta.displayName}</span>
+                    <span className={subStyles.regionBadge}>{meta.region.toUpperCase()}</span>
+                  </div>
+                  <span className={subStyles.subscriptionTileMeta}>{meta.domainHint}</span>
+                  <div className={subStyles.cardMatrixPills}>
+                    <span
+                      className={`${subStyles.miniCapPill} ${loginOk ? subStyles.capVerified : subStyles.capUnverified}`}
+                    >
+                      登录:{loginOk ? '✓' : '未验证'}
+                    </span>
+                    <span
+                      className={`${subStyles.miniCapPill} ${importOk ? subStyles.capVerified : subStyles.capUnverified}`}
+                    >
+                      导入:{importOk ? '✓' : '未验证'}
+                    </span>
+                    <span className={`${subStyles.miniCapPill} ${subStyles.capUnverified}`}>
+                      已验证 {verifiedCount}/8 维
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </section>
+
       {/* Other Credential Methods (Vertex AI Import & SIWC Binding) */}
       <section className={styles.sectionPanel} aria-labelledby="oauth-other-methods-heading">
         <header className={styles.panelHeader}>
@@ -643,6 +717,30 @@ export function OAuthPage() {
           closeSiwcDialog();
           navigate('/accounts');
         }}
+      />
+
+      <SubscriptionOAuthDialog
+        open={focusedSubscriptionId !== null}
+        meta={focusedSubscriptionId ? SUBSCRIPTION_CHANNEL_MAP[focusedSubscriptionId] : null}
+        capability={
+          focusedSubscriptionId
+            ? resolveSubscriptionChannelCapability(
+                SUBSCRIPTION_CHANNEL_MAP[focusedSubscriptionId],
+                subscriptionChannels.channels
+              )
+            : null
+        }
+        managerServiceBase={subscriptionChannels.managerServiceBase}
+        managementKey={flows.requestScope.managementKey}
+        supported={subscriptionChannels.supported}
+        writable={subscriptionChannels.writable}
+        readOnlyReason={subscriptionChannels.readOnlyReason}
+        onCredentialAdded={flows.recordCredentialAdded}
+        onNavigateAccounts={(provider) => {
+          setFocusedSubscriptionId(null);
+          navigate(`/accounts?provider=${encodeURIComponent(provider)}`);
+        }}
+        onClose={() => setFocusedSubscriptionId(null)}
       />
     </div>
   );
