@@ -30,6 +30,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 	cpaupdateservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaupdate"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshrouting"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/providerquota"
 	proxysvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/proxy"
 	runtimeservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/runtime"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/updatecheck"
@@ -55,20 +56,21 @@ type upgradeCanonicalServer struct {
 	gatewayAuthority func(context.Context) bool
 	publicOrigin     string
 
-	hostCtx            context.Context
-	protector          *security.Protector
-	workspace          *upgradeKeyWorkspace
-	runtime            runtimeservice.RuntimeClient
-	artifact           *runtimeservice.ArtifactClient
-	runtimeExternal    *runtimeservice.ExternalClient
-	runtimeJournal     *freshRuntimeJournal
-	updates            *updatecheck.Service
-	configService      *upgradeConfigService
-	extRouter          *extmount.Router
-	runtimeLifecycleMu runtimeLifecycleMutex
-	pluginCapability   *pluginCapabilityProbe
-	managedLifecycleEpoch atomic.Uint64
-	reconcileMu                sync.Mutex
+	hostCtx                       context.Context
+	protector                     *security.Protector
+	workspace                     *upgradeKeyWorkspace
+	runtime                       runtimeservice.RuntimeClient
+	artifact                      *runtimeservice.ArtifactClient
+	runtimeExternal               *runtimeservice.ExternalClient
+	runtimeJournal                *freshRuntimeJournal
+	updates                       *updatecheck.Service
+	configService                 *upgradeConfigService
+	extRouter                     *extmount.Router
+	extQuotaSvc                   *providerquota.Service
+	runtimeLifecycleMu            runtimeLifecycleMutex
+	pluginCapability              *pluginCapabilityProbe
+	managedLifecycleEpoch         atomic.Uint64
+	reconcileMu                   sync.Mutex
 	managedCollectorWaitMu        sync.Mutex
 	managedCollectorWaitID        uint64
 	managedCollectorWaitCancel    context.CancelFunc
@@ -215,6 +217,7 @@ func attachCompletedUpgradeRouting(
 	if err := u.initCanonicalResources(ctx, cfg, dep); err != nil {
 		return failClosed("upgrade_authority_unavailable", err)
 	}
+	u.initExtensions(cfg)
 	u.bindCollectorLifecycleLocker(dep.CollectorWorker)
 	if dep.DesiredStateOut != nil {
 		*dep.DesiredStateOut = upgradeDesiredStateStore{owner: u}

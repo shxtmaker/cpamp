@@ -42,6 +42,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshrouting"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshstrategy"
 	modelpricesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/modelprice"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/providerquota"
 	proxysvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/proxy"
 	runtimeservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/runtime"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/updatecheck"
@@ -210,6 +211,7 @@ type freshApplication struct {
 	updates            *updatecheck.Service
 	gatewayConfig      *freshconfig.Service
 	extRouter          *extmount.Router
+	extQuotaSvc        *providerquota.Service
 	// pluginCapability is the short-lived proof behind X-CPA-SUPPORT-PLUGIN.
 	// It is nil until the application knows which connection it serves.
 	pluginCapability *pluginCapabilityProbe
@@ -753,6 +755,7 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 	// two reads and the one verify action share that handler, so the page and
 	// the command line cannot disagree about whether the upgrade finished.
 	a.upgradeWizard = a.newUpgradeWizard()
+	a.initExtensions(opened.DB, cfg)
 	a.fixed = freshbootstrap.Handler{Authority: a.authority, Routing: a.routing, Current: a.current,
 		Shell: httpapi.BootstrapWebHandlerWithEdgeAuth(cfg.EdgeAuthSameOriginCookies), Strategy: http.HandlerFunc(a.fixedStrategy), Runtime: http.HandlerFunc(a.fixedRuntime),
 		Adoption: http.HandlerFunc(a.fixedAdoption), Artifact: http.HandlerFunc(a.fixedArtifact),
@@ -1009,6 +1012,9 @@ func (a *freshApplication) Close() {
 		// update checks, routing restore, runtime usage waiter, identity worker).
 		a.bgWG.Wait()
 		// 4. Drain legacy async jobs reachable through the Fresh router bridge.
+		if a.extQuotaSvc != nil {
+			a.extQuotaSvc.Stop()
+		}
 		if a.legacyApp != nil {
 			if a.legacyApp.UpdateCheckService != nil {
 				stopCtx, cancelStop := context.WithTimeout(context.Background(), 10*time.Second)
