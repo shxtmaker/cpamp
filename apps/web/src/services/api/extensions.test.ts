@@ -154,4 +154,159 @@ describe('extensionsApi', () => {
       })
     );
   });
+
+  it('aligns wire contracts with extquota controller (items/config/secret/item/slots)', async () => {
+    vi.spyOn(axios, 'get').mockResolvedValueOnce({
+      data: {
+        status: 'ok',
+        items: [
+          {
+            target_kind: 'provider',
+            target_id: 'p_other',
+            source: 'deepseek',
+            enabled: false,
+            poll_interval_sec: 300,
+            auto_action: 'none',
+          },
+          {
+            target_kind: 'provider',
+            target_id: 'p_or',
+            source: 'openrouter-account',
+            enabled: true,
+            poll_interval_sec: 120,
+            auto_action: 'cooldown',
+            has_secret: true,
+          },
+        ],
+      },
+    });
+    const loaded = await extensionsApi.getQuotaConfig(
+      'https://panel.example/secret/api/v2/cpamp',
+      'admin-secret',
+      { target_kind: 'provider', target_id: 'p_or' }
+    );
+    expect(loaded?.source).toBe('openrouter-account');
+    expect(loaded?.has_secret).toBe(true);
+
+    const putSpy = vi
+      .spyOn(axios, 'put')
+      .mockResolvedValueOnce({
+        data: {
+          status: 'ok',
+          secret_ref_id: 'sec_1',
+          target_id: 'p_or',
+          source: 'openrouter-account',
+          has_secret: true,
+          secret_updated_at_ms: 1700000000000,
+        },
+      })
+      .mockResolvedValueOnce({
+        data: {
+          status: 'ok',
+          config: {
+            target_kind: 'provider',
+            target_id: 'p_or',
+            source: 'openrouter-account',
+            enabled: true,
+            poll_interval_sec: 120,
+            auto_action: 'cooldown',
+            has_secret: true,
+            secret_updated_at_ms: 1700000000000,
+          },
+        },
+      });
+
+    const secRes = await extensionsApi.saveQuotaSecret(
+      'https://panel.example/secret/api/v2/cpamp',
+      'admin-secret',
+      {
+        target_id: 'p_or',
+        source: 'openrouter-account',
+        secret: 'sk-mgmt-secret',
+      }
+    );
+    expect(secRes.secret_ref_id).toBe('sec_1');
+    expect(putSpy).toHaveBeenNthCalledWith(
+      1,
+      'https://panel.example/secret/api/v2/extensions/quotas/secrets',
+      {
+        target_id: 'p_or',
+        source: 'openrouter-account',
+        secret: 'sk-mgmt-secret',
+      },
+      expect.any(Object)
+    );
+
+    const cfgRes = await extensionsApi.saveQuotaConfig(
+      'https://panel.example/secret/api/v2/cpamp',
+      'admin-secret',
+      {
+        target_kind: 'provider',
+        target_id: 'p_or',
+        source: 'openrouter-account',
+        enabled: true,
+        poll_interval_sec: 120,
+        auto_action: 'cooldown',
+        secret_ref_id: 'sec_1',
+      }
+    );
+    expect(cfgRes.has_secret).toBe(true);
+    expect(cfgRes.poll_interval_sec).toBe(120);
+
+    vi.spyOn(axios, 'post').mockResolvedValueOnce({
+      data: {
+        status: 'ok',
+        item: {
+          target_kind: 'provider',
+          target_id: 'p_or',
+          source: 'openrouter-account',
+          status: 'ok',
+          stale: false,
+          metrics: [],
+        },
+      },
+    });
+    const refreshed = await extensionsApi.refreshQuota(
+      'https://panel.example/secret/api/v2/cpamp',
+      'admin-secret',
+      { target_kind: 'provider', target_id: 'p_or', source: 'openrouter-account' }
+    );
+    expect(refreshed.target_id).toBe('p_or');
+    expect(refreshed.status).toBe('ok');
+
+    vi.spyOn(axios, 'get').mockResolvedValueOnce({
+      data: {
+        status: 'ok',
+        server_id: 'srv-1',
+        slots: [
+          {
+            slot_id: 'slot-1',
+            server_id: 'srv-1',
+            boot_id: 'boot-1',
+            target_kind: 'provider',
+            target_id: 'p_or',
+            binding_rev: 'rev-1',
+            model_scope: '*',
+            source: 'openrouter-account',
+            reason: 'quota_exhausted',
+            constraint_id: 'credits',
+            action: 'cooldown',
+            writer_epoch: 1,
+            revision: 2,
+            ttl_seconds: 300,
+            remaining_seconds: 280,
+            active: true,
+            updated_at_ms: 1700000000000,
+          },
+        ],
+      },
+    });
+    const leases = await extensionsApi.listLeases(
+      'https://panel.example/secret/api/v2/cpamp',
+      'admin-secret'
+    );
+    expect(leases.slots).toHaveLength(1);
+    expect(leases.items).toHaveLength(1);
+    expect(leases.slots[0]?.slot_id).toBe('slot-1');
+  });
 });

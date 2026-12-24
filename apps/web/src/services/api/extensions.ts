@@ -205,23 +205,36 @@ const makeAxiosConfig = (
   };
 
 export interface QuotaConfigSavePayload extends ProviderQuotaConfig {
-  secret_value?: string;
+  secret_ref_id?: string;
 }
 
 export interface QuotaSecretSavePayload {
-  target_kind: 'provider' | 'key' | 'oauth_pool' | 'auth';
   target_id: string;
-  secret_key?: string;
-  secret_value: string;
+  source: string;
+  secret: string;
+  secret_ref_id?: string;
+}
+
+export interface QuotaSecretSaveResponse {
+  status?: string;
+  secret_ref_id?: string;
+  target_id?: string;
+  source?: string;
+  has_secret: boolean;
+  secret_updated_at_ms?: number;
 }
 
 export interface QuotaRefreshRequest {
   target_kind: 'provider' | 'key' | 'oauth_pool' | 'auth';
   target_id: string;
+  source?: string;
 }
 
 export interface RuntimeLeasesResponse {
   status?: ExtensionReadStatus;
+  server_id?: string;
+  reconcile_status?: string;
+  slots: RuntimeOverrideSlot[];
   items: RuntimeOverrideSlot[];
 }
 
@@ -304,14 +317,30 @@ export const extensionsApi = {
     });
     const url = buildExtensionUrl(managerServiceBase, `/quotas/config?${params.toString()}`);
     try {
-      const response = await axios.get<ProviderQuotaConfig | { config?: ProviderQuotaConfig | null }>(
-        url,
-        makeAxiosConfig(url, managementKey, { signal })
-      );
+      const response = await axios.get<
+        | ProviderQuotaConfig
+        | { status?: ExtensionReadStatus; items?: ProviderQuotaConfig[] }
+        | { config?: ProviderQuotaConfig | null }
+      >(url, makeAxiosConfig(url, managementKey, { signal }));
       const data = response.data;
       if (!data) return null;
-      if (isRecord(data) && 'config' in data) {
-        return (data.config as ProviderQuotaConfig | null) ?? null;
+      if (isRecord(data)) {
+        if ('status' in data && data.status === 'trial_hold_uninitialized') {
+          return null;
+        }
+        if ('items' in data && Array.isArray(data.items)) {
+          const items = data.items as ProviderQuotaConfig[];
+          const exactMatch = items.find(
+            (item) =>
+              item.target_kind === target.target_kind && item.target_id === target.target_id
+          );
+          if (exactMatch) return exactMatch;
+          const idFallback = items.find((item) => item.target_id === target.target_id);
+          return idFallback ?? null;
+        }
+        if ('config' in data) {
+          return (data.config as ProviderQuotaConfig | null) ?? null;
+        }
       }
       return data as ProviderQuotaConfig;
     } catch (error) {
@@ -330,12 +359,14 @@ export const extensionsApi = {
   ): Promise<ProviderQuotaConfig> => {
     const url = buildExtensionUrl(managerServiceBase, '/quotas/config');
     return runRequest(async () => {
-      const response = await axios.put<ProviderQuotaConfig>(
-        url,
-        payload,
-        makeAxiosConfig(url, managementKey)
-      );
-      return response.data;
+      const response = await axios.put<
+        ProviderQuotaConfig | { status?: string; config?: ProviderQuotaConfig }
+      >(url, payload, makeAxiosConfig(url, managementKey));
+      const data = response.data;
+      if (isRecord(data) && 'config' in data && isRecord(data.config)) {
+        return data.config as unknown as ProviderQuotaConfig;
+      }
+      return data as ProviderQuotaConfig;
     });
   },
 
@@ -343,12 +374,17 @@ export const extensionsApi = {
     managerServiceBase: string,
     managementKey: string | undefined,
     payload: QuotaSecretSavePayload
-  ): Promise<{ has_secret: boolean; secret_updated_at_ms?: number }> => {
+  ): Promise<QuotaSecretSaveResponse> => {
     const url = buildExtensionUrl(managerServiceBase, '/quotas/secrets');
     return runRequest(async () => {
-      const response = await axios.put<{ has_secret: boolean; secret_updated_at_ms?: number }>(
+      const response = await axios.put<QuotaSecretSaveResponse>(
         url,
-        payload,
+        {
+          target_id: payload.target_id,
+          source: payload.source,
+          secret: payload.secret,
+          ...(payload.secret_ref_id ? { secret_ref_id: payload.secret_ref_id } : {}),
+        },
         makeAxiosConfig(url, managementKey)
       );
       return response.data;
@@ -363,14 +399,22 @@ export const extensionsApi = {
   ): Promise<ProviderQuotaSnapshot> => {
     const url = buildExtensionUrl(managerServiceBase, '/quotas/refresh');
     return runRequest(async () => {
-      const response = await axios.post<ProviderQuotaSnapshot | { snapshot?: ProviderQuotaSnapshot }>(
-        url,
-        payload,
-        makeAxiosConfig(url, managementKey, { signal })
-      );
+      const response = await axios.post<
+        | ProviderQuotaSnapshot
+        | { status?: string; item?: ProviderQuotaSnapshot; items?: ProviderQuotaSnapshot[] }
+        | { snapshot?: ProviderQuotaSnapshot }
+      >(url, payload, makeAxiosConfig(url, managementKey, { signal }));
       const data = response.data;
-      if (isRecord(data) && 'snapshot' in data && isRecord(data.snapshot)) {
-        return data.snapshot as unknown as ProviderQuotaSnapshot;
+      if (isRecord(data)) {
+        if ('item' in data && isRecord(data.item)) {
+          return data.item as unknown as ProviderQuotaSnapshot;
+        }
+        if ('items' in data && Array.isArray(data.items) && isRecord(data.items[0])) {
+          return data.items[0] as unknown as ProviderQuotaSnapshot;
+        }
+        if ('snapshot' in data && isRecord(data.snapshot)) {
+          return data.snapshot as unknown as ProviderQuotaSnapshot;
+        }
       }
       return data as ProviderQuotaSnapshot;
     });
@@ -383,13 +427,25 @@ export const extensionsApi = {
   ): Promise<RuntimeLeasesResponse> => {
     const url = buildExtensionUrl(managerServiceBase, '/leases');
     return runRequest(async () => {
-      const response = await axios.get<RuntimeLeasesResponse>(
-        url,
-        makeAxiosConfig(url, managementKey, { signal })
-      );
+      const response = await axios.get<{
+        status?: ExtensionReadStatus;
+        server_id?: string;
+        reconcile_status?: string;
+        slots?: RuntimeOverrideSlot[];
+        items?: RuntimeOverrideSlot[];
+      }>(url, makeAxiosConfig(url, managementKey, { signal }));
+      const data = response.data;
+      const slots = Array.isArray(data?.slots)
+        ? data.slots
+        : Array.isArray(data?.items)
+          ? data.items
+          : [];
       return {
-        status: response.data?.status ?? 'ok',
-        items: Array.isArray(response.data?.items) ? response.data.items : [],
+        status: data?.status ?? 'ok',
+        server_id: data?.server_id,
+        reconcile_status: data?.reconcile_status,
+        slots,
+        items: slots,
       };
     });
   },

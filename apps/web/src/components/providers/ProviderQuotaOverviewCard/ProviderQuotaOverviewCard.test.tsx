@@ -261,4 +261,67 @@ describe('ProviderQuotaOverviewCard', () => {
 
     act(() => renderer.unmount());
   });
+
+  it('sends { target_id, source, secret } to saveQuotaSecret and surfaces secret errors instead of swallowing them', async () => {
+    const row = buildSampleRow();
+    const initial = buildSnapshot();
+    mocks.getQuotaConfig.mockResolvedValue({
+      target_kind: 'provider',
+      target_id: 'p_openrouter_main',
+      source: 'openrouter-account',
+      enabled: true,
+      poll_interval_sec: 300,
+      auto_action: 'none',
+    });
+    mocks.saveQuotaSecret.mockRejectedValueOnce(
+      new Error('source and non-empty secret are required')
+    );
+
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <ProviderQuotaOverviewCard
+          row={row}
+          managerServiceAvailable
+          managerServiceBase="https://panel.example/api/v2/cpamp"
+          initialSnapshot={initial}
+          writable
+        />
+      );
+    });
+
+    const openConfigBtn = renderer.root.findByProps({ 'data-testid': 'quota-config-btn' });
+    await act(async () => {
+      openConfigBtn.props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const secretInput = renderer.root.findByProps({ 'data-testid': 'quota-config-secret-input' });
+    act(() => {
+      secretInput.props.onChange({ target: { value: 'sk-mgmt-secret-1' } });
+    });
+
+    const saveBtn = renderer.root.findByProps({ 'data-testid': 'quota-config-save-btn' });
+    await act(async () => {
+      await saveBtn.props.onClick();
+    });
+
+    expect(mocks.saveQuotaSecret).toHaveBeenCalledWith(
+      'https://panel.example/api/v2/cpamp',
+      'admin-key',
+      {
+        target_id: 'p_openrouter_main',
+        source: 'openrouter-account',
+        secret: 'sk-mgmt-secret-1',
+      }
+    );
+    expect(mocks.saveQuotaConfig).not.toHaveBeenCalled();
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      expect.stringContaining('source and non-empty secret are required'),
+      'error'
+    );
+
+    act(() => renderer.unmount());
+  });
 });

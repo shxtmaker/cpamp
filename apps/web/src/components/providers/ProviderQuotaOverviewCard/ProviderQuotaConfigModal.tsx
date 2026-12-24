@@ -124,31 +124,57 @@ export function ProviderQuotaConfigModal({
   const handleSave = async () => {
     if (!writable || saving) return;
     const clampedInterval = Math.min(3600, Math.max(30, Math.trunc(config.poll_interval_sec || 300)));
+    const trimmedSecret = secretInput.trim();
+    const resolvedSource = String(config.source || 'auto').trim() || 'auto';
     setSaving(true);
     setError('');
     try {
+      let secretRefId =
+        'secret_ref_id' in config &&
+        typeof (config as { secret_ref_id?: string }).secret_ref_id === 'string'
+          ? (config as { secret_ref_id?: string }).secret_ref_id
+          : undefined;
+      let secretMeta: { has_secret: boolean; secret_updated_at_ms?: number } | null = null;
+
+      if (trimmedSecret) {
+        // 先单独写入 AES-256-GCM 独立凭据库；保存失败时显式报错，绝不静默吞错。
+        const savedSecret = await extensionsApi.saveQuotaSecret(managerServiceBase, managementKey, {
+          target_id: targetId,
+          source: resolvedSource,
+          secret: trimmedSecret,
+          ...(secretRefId ? { secret_ref_id: secretRefId } : {}),
+        });
+        if (savedSecret?.secret_ref_id) {
+          secretRefId = savedSecret.secret_ref_id;
+        }
+        secretMeta = {
+          has_secret: Boolean(savedSecret?.has_secret ?? true),
+          secret_updated_at_ms: savedSecret?.secret_updated_at_ms,
+        };
+      }
+
       const payload = {
         ...config,
         target_kind: targetKind,
         target_id: targetId,
+        source: resolvedSource,
         poll_interval_sec: clampedInterval,
-        ...(secretInput.trim() ? { secret_value: secretInput.trim() } : {}),
+        ...(secretRefId ? { secret_ref_id: secretRefId } : {}),
       };
       const saved = await extensionsApi.saveQuotaConfig(managerServiceBase, managementKey, payload);
-      if (secretInput.trim() && !saved.has_secret) {
-        await extensionsApi
-          .saveQuotaSecret(managerServiceBase, managementKey, {
-            target_kind: targetKind,
-            target_id: targetId,
-            secret_value: secretInput.trim(),
-          })
-          .catch(() => undefined);
-      }
+      const mergedSaved: ProviderQuotaConfig = secretMeta
+        ? {
+            ...saved,
+            has_secret: saved.has_secret || secretMeta.has_secret,
+            secret_updated_at_ms: saved.secret_updated_at_ms ?? secretMeta.secret_updated_at_ms,
+          }
+        : saved;
+
       showNotification(
         t('ai_providers.quota_config_saved', { defaultValue: '额度配置已保存' }),
         'success'
       );
-      onSaved?.(saved);
+      onSaved?.(mergedSaved);
       onClose();
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err ?? '');
@@ -182,6 +208,7 @@ export function ProviderQuotaConfigModal({
           <Button
             variant="primary"
             size="sm"
+            data-testid="quota-config-save-btn"
             onClick={() => void handleSave()}
             loading={saving}
             disabled={controlsDisabled}
@@ -338,6 +365,7 @@ export function ProviderQuotaConfigModal({
         {showSecretSection && (
           <div className="form-group">
             <Input
+              data-testid="quota-config-secret-input"
               label={t('ai_providers.quota_config_secret_label', {
                 defaultValue: '独立查账凭据（AES-256-GCM 加密存储，只写不回显）',
               })}
