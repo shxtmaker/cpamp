@@ -38,6 +38,7 @@ import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedT
 import { SortControl } from '@/components/ui/SortControl';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import {
+  IconActivity,
   IconCheck,
   IconBinary,
   IconDollarSign,
@@ -366,6 +367,16 @@ import {
   type CodexResetUnknownOutcomeStatus,
 } from '@/features/accounts/components';
 import { AccountPluginTab } from '@/features/accounts/components/accountDetail';
+import {
+  CodexBudgetPreviewModal,
+  CodexDegradationBadge,
+  CodexProbeReportModal,
+  isPanelLiteRuntime,
+  resolveCodexAuthProbeTarget,
+  useCodexDegradations,
+  useCodexSingleProbe,
+} from '@/components/codex';
+import type { CodexProbeTargetSpec, CodexTargetDegradationSummary } from '@/types';
 import {
   accountQuotaSnapshotApi,
   authFilesApi,
@@ -1680,6 +1691,60 @@ export function AccountsPage() {
   const setGenericQuota = useQuotaStore((state) => state.setGenericQuota);
   const [activeView, setActiveView] = useState<AccountsView>(
     () => initialWorkspaceUrlState.view
+  );
+  const canUseCodexDegradationControls =
+    !featureAvailability.checking &&
+    featureAvailability.managerServiceAvailable === true &&
+    Boolean(featureAvailability.managerServiceBase) &&
+    Boolean(managementKey) &&
+    !isPanelLiteRuntime();
+  const hasCodexFiles = useMemo(
+    () => files.some((file) => normalizeAccountProvider(file) === CODEX_CONFIG.type),
+    [files]
+  );
+  const codexDegradations = useCodexDegradations({
+    enabled: activeView === 'accounts' && canUseCodexDegradationControls && hasCodexFiles,
+    managerServiceBase: featureAvailability.managerServiceBase ?? '',
+    managementKey,
+  });
+  const codexSingleProbe = useCodexSingleProbe({
+    managerServiceBase: featureAvailability.managerServiceBase ?? '',
+    managementKey,
+    onProbeCompleted: async () => {
+      await codexDegradations.refresh();
+    },
+  });
+  const resolveCodexAccountDegradation = useCallback(
+    (row: AccountRow): CodexTargetDegradationSummary | null => {
+      if (!canUseCodexDegradationControls || row.provider !== CODEX_CONFIG.type) {
+        return null;
+      }
+      return codexDegradations.findSummary(
+        [
+          typeof row.raw.id === 'string' ? row.raw.id : '',
+          row.fileName,
+          row.authIndex,
+          typeof row.raw.account_id === 'string' ? row.raw.account_id : '',
+          row.accountLabel,
+          row.selectionKey,
+        ],
+        'auth'
+      );
+    },
+    [canUseCodexDegradationControls, codexDegradations]
+  );
+  const buildCodexAccountProbeTarget = useCallback(
+    (row: AccountRow): CodexProbeTargetSpec => {
+      const matchedSummary = resolveCodexAccountDegradation(row);
+      return resolveCodexAuthProbeTarget({
+        matchedSummary,
+        rawId: typeof row.raw.id === 'string' ? row.raw.id : '',
+        fileName: row.fileName,
+        authIndex: row.authIndex,
+        displayName: row.accountLabel || row.fileName,
+      });
+    },
+    [resolveCodexAccountDegradation]
   );
   const [documentVisible, setDocumentVisible] = useState(
     () => typeof document === 'undefined' || document.visibilityState !== 'hidden'
@@ -13385,6 +13450,25 @@ export function AccountsPage() {
       </Button>
     ) : null;
 
+    const codexProbeButton =
+      canUseCodexDegradationControls &&
+      !codexDegradations.trialHoldUninitialized &&
+      row.provider === CODEX_CONFIG.type ? (
+        <Button
+          variant="secondary"
+          size="sm"
+          iconOnly
+          className={`${styles.accountIconButton} ${styles.accountIconButtonRefresh}`}
+          data-testid={`account-codex-probe-btn-${row.selectionKey}`}
+          onClick={() => void codexSingleProbe.startSingleProbe(buildCodexAccountProbeTarget(row))}
+          disabled={disableControls || row.runtimeOnly}
+          title={t('codex_ext.run_single_probe', { defaultValue: 'GPT 降智双探针' })}
+          aria-label={t('codex_ext.run_single_probe', { defaultValue: 'GPT 降智双探针' })}
+        >
+          <IconActivity size={15} />
+        </Button>
+      ) : null;
+
     const refreshButton = isCredentialQuotaSupported(row) ? (
       <Button
         variant="secondary"
@@ -13485,6 +13569,7 @@ export function AccountsPage() {
             {downloadButton}
           </div>
           <div className={styles.accountGridCardPrimaryActions}>
+            {codexProbeButton}
             {refreshButton}
             {modelsButton}
             {settingsButton}
@@ -13498,6 +13583,7 @@ export function AccountsPage() {
       <div className={styles.rowActions} onClick={(event) => event.stopPropagation()}>
         <div className={styles.accountQuickActionsGrid}>
           {reauthButton}
+          {codexProbeButton}
           {refreshButton}
           {settingsButton}
           {modelsButton}
@@ -14374,6 +14460,25 @@ export function AccountsPage() {
                       >
                         {t(ctx.item.health.labelKey)}
                       </span>
+                      {(() => {
+                        const degradationSummary = resolveCodexAccountDegradation(row);
+                        if (!degradationSummary) return null;
+                        return (
+                          <CodexDegradationBadge
+                            compact
+                            summary={degradationSummary}
+                            onClick={
+                              degradationSummary.latest_run_id
+                                ? () =>
+                                    codexSingleProbe.openReportForSummary(
+                                      degradationSummary,
+                                      buildCodexAccountProbeTarget(row)
+                                    )
+                                : undefined
+                            }
+                          />
+                        );
+                      })()}
                       <ToggleSwitch
                         size="sm"
                         checked={!row.disabled}
@@ -14916,6 +15021,25 @@ export function AccountsPage() {
                       >
                         {t(ctx.item.health.labelKey)}
                       </span>
+                      {(() => {
+                        const degradationSummary = resolveCodexAccountDegradation(row);
+                        if (!degradationSummary) return null;
+                        return (
+                          <CodexDegradationBadge
+                            compact
+                            summary={degradationSummary}
+                            onClick={
+                              degradationSummary.latest_run_id
+                                ? () =>
+                                    codexSingleProbe.openReportForSummary(
+                                      degradationSummary,
+                                      buildCodexAccountProbeTarget(row)
+                                    )
+                                : undefined
+                            }
+                          />
+                        );
+                      })()}
                     </div>
                     <div className={styles.accountHealthMetaRow}>
                       {editingPriorityState?.rowKey === row.selectionKey ? (
@@ -15467,6 +15591,8 @@ export function AccountsPage() {
           />
         );
       }
+      const selectedDegradationSummary = resolveCodexAccountDegradation(selectedRow);
+      const selectedProbeTarget = buildCodexAccountProbeTarget(selectedRow);
       if (detailTab === 'diagnostics') {
         return (
           <AccountDiagnosticsTab
@@ -15493,6 +15619,21 @@ export function AccountsPage() {
                 beforeId,
               })
             }
+            managerServiceAvailable={canUseCodexDegradationControls}
+            codexDegradationSummary={selectedDegradationSummary}
+            codexDegradationTrialHold={codexDegradations.trialHoldUninitialized}
+            onProbeCodexDegradation={() =>
+              void codexSingleProbe.startSingleProbe(selectedProbeTarget)
+            }
+            onOpenCodexDegradationReport={
+              selectedDegradationSummary
+                ? () =>
+                    codexSingleProbe.openReportForSummary(
+                      selectedDegradationSummary,
+                      selectedProbeTarget
+                    )
+                : undefined
+            }
           />
         );
       }
@@ -15501,6 +15642,22 @@ export function AccountsPage() {
           detailView={detailView}
           getHealthStatusClass={getHealthStatusClass}
           onSelectTab={(tab) => void openAccountDetail(selectedRow, tab)}
+          managerServiceAvailable={canUseCodexDegradationControls}
+          isCodexAccount={selectedRow.provider === CODEX_CONFIG.type}
+          codexDegradationSummary={selectedDegradationSummary}
+          codexDegradationTrialHold={codexDegradations.trialHoldUninitialized}
+          onProbeCodexDegradation={() =>
+            void codexSingleProbe.startSingleProbe(selectedProbeTarget)
+          }
+          onOpenCodexDegradationReport={
+            selectedDegradationSummary
+              ? () =>
+                  codexSingleProbe.openReportForSummary(
+                    selectedDegradationSummary,
+                    selectedProbeTarget
+                  )
+              : undefined
+          }
         />
       );
     };
@@ -16158,6 +16315,27 @@ export function AccountsPage() {
         onVerifyLiveStatus={handleCodexResetVerifyLiveStatus}
         onRetrySameIntent={handleCodexResetRetrySameIntent}
         onClose={handleCodexResetModalClose}
+      />
+      <CodexBudgetPreviewModal
+        open={codexSingleProbe.previewOpen}
+        kind="probe"
+        loading={codexSingleProbe.previewLoading}
+        submitting={codexSingleProbe.previewSubmitting}
+        error={codexSingleProbe.previewError}
+        probePreview={codexSingleProbe.previewData}
+        confirmLabel={t('codex_ext.confirm_single_probe', { defaultValue: '确认并执行双探针' })}
+        onConfirm={(previewId) => void codexSingleProbe.confirmSingleProbe(previewId)}
+        onClose={codexSingleProbe.closePreview}
+      />
+      <CodexProbeReportModal
+        open={codexSingleProbe.reportOpen}
+        onClose={codexSingleProbe.closeReport}
+        run={codexSingleProbe.reportRun}
+        runId={codexSingleProbe.reportRunId}
+        managerServiceBase={featureAvailability.managerServiceBase ?? ''}
+        managementKey={managementKey}
+        onReprobe={codexSingleProbe.reprobeCurrentReportTarget}
+        reprobeDisabled={disableControls || codexDegradations.trialHoldUninitialized}
       />
     </div>
   );

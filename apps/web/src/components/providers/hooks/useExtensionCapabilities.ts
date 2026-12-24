@@ -24,6 +24,7 @@ export interface ExtensionCapabilitiesState {
   hasGroupRoutingV1: boolean;
   hasQuotaReadV1: boolean;
   hasRuntimeLeaseV1: boolean;
+  hasDiagnosticRunV1: boolean;
   hasKeyHeadersV1: boolean;
   response: ExtensionCapabilitiesResponse | null;
   refresh: () => Promise<void>;
@@ -208,6 +209,7 @@ export function useExtensionCapabilities(options?: {
     hasGroupRoutingV1: capabilitySet.has('group_routing_v1'),
     hasQuotaReadV1: capabilitySet.has('quota_read_v1'),
     hasRuntimeLeaseV1: capabilitySet.has('runtime_lease_v1'),
+    hasDiagnosticRunV1: capabilitySet.has('diagnostic_run_v1'),
     hasKeyHeadersV1,
     response: effectiveResponse,
     refresh,

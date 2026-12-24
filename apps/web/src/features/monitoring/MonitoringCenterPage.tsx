@@ -64,6 +64,7 @@ import { MonitoringActionBar } from '@/features/monitoring/components/Monitoring
 import { MonitoringDatabaseMaintenanceHint } from '@/features/monitoring/components/MonitoringDatabaseMaintenanceHint';
 import { MonitoringFiltersPanel } from '@/features/monitoring/components/MonitoringFiltersPanel';
 import { UsageImportProgressModal } from '@/features/monitoring/components/UsageImportProgressModal';
+import { CodexMonitoringWorkspaceCard } from '@/features/monitoring/components/CodexMonitoringWorkspaceCard';
 import { UsageCoverageWarning } from '@/components/usage/UsageCoverageWarning';
 import {
   formatDateTimeLocalInput,
@@ -2625,6 +2626,12 @@ export function MonitoringCenterPage() {
             />
           );
         }}
+      />
+
+      <CodexMonitoringWorkspaceCard
+        managerServiceAvailable={requestMonitoringAvailability.managerServiceAvailable}
+        managerServiceBase={requestMonitoringAvailability.serviceBase}
+        managementKey={managementKey}
       />
 
       <UsageImportProgressModal

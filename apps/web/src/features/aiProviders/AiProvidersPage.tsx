@@ -24,7 +24,19 @@ import {
 } from '@/components/providers';
 import { useProviderAccountHistory } from '@/components/providers/hooks/useProviderAccountHistory';
 import { useExtensionCapabilities } from '@/components/providers/hooks/useExtensionCapabilities';
-import { useProviderQuotas } from '@/components/providers/hooks/useProviderQuotas';
+import {
+  resolveProviderQuotaTargetId,
+  useProviderQuotas,
+} from '@/components/providers/hooks/useProviderQuotas';
+import {
+  CodexBudgetPreviewModal,
+  CodexProbeReportModal,
+  DEFAULT_ACTIVATION_MODEL,
+  isCodexProbeEligibleProviderKind,
+  isPanelLiteRuntime,
+  useCodexDegradations,
+  useCodexSingleProbe,
+} from '@/components/codex';
 import type { ProviderWorkspaceDrawerHandle } from '@/components/providers/ProviderWorkspaceDrawer';
 import { ProviderGroupsDrawer } from './ProviderGroupsDrawer';
 import { rowMatchesSavedAnchor } from '@/components/providers/ProviderWorkspaceDrawer/useProviderDrawerEditor';
@@ -53,7 +65,13 @@ import { providersApi } from '@/services/api';
 import { getUsageServiceErrorCode } from '@/services/api/usageService';
 import { useAuthStore, useConfigStore, useNotificationStore, useThemeStore } from '@/stores';
 import { isConfigRequestSupersededError } from '@/stores/useConfigStore';
-import type { GeminiKeyConfig, OpenAIProviderConfig, ProviderKeyConfig } from '@/types';
+import type {
+  CodexProbeTargetSpec,
+  CodexTargetDegradationSummary,
+  GeminiKeyConfig,
+  OpenAIProviderConfig,
+  ProviderKeyConfig,
+} from '@/types';
 import {
   PROVIDER_WORKSPACE_PAGE_SIZE_OPTIONS,
   readAiProvidersWorkspaceUiState,
@@ -2218,6 +2236,81 @@ export function AiProvidersPage() {
     enabled: isCurrentLayer && extensionCaps.managerServiceAvailable && !extensionCaps.trialHold,
   });
 
+  const hasCodexEligibleProviders = useMemo(
+    () => rows.some((row) => isCodexProbeEligibleProviderKind(row.kind)),
+    [rows]
+  );
+
+  const codexDegradations = useCodexDegradations({
+    enabled:
+      isCurrentLayer &&
+      extensionCaps.managerServiceAvailable &&
+      !extensionCaps.trialHold &&
+      hasCodexEligibleProviders,
+    managerServiceBase: extensionCaps.managerServiceBase,
+    trialHold: extensionCaps.trialHold,
+  });
+
+  const codexSingleProbe = useCodexSingleProbe({
+    managerServiceBase: extensionCaps.managerServiceBase,
+    onProbeCompleted: async () => {
+      await codexDegradations.refresh();
+    },
+  });
+
+  const buildProviderProbeTarget = useCallback((row: ProviderRow): CodexProbeTargetSpec => {
+    const targetId = resolveProviderQuotaTargetId(row);
+    const firstModel = row.modelNames[0] || DEFAULT_ACTIVATION_MODEL;
+    return {
+      target_kind: 'provider',
+      target_id: targetId,
+      display_name: row.label,
+      model: firstModel,
+    };
+  }, []);
+
+  const degradationsByRowKey = useMemo(() => {
+    const map = new Map<string, CodexTargetDegradationSummary>();
+    if (!extensionCaps.managerServiceAvailable || isPanelLiteRuntime()) {
+      return map;
+    }
+    for (const row of rows) {
+      if (!isCodexProbeEligibleProviderKind(row.kind)) continue;
+      const summary = codexDegradations.findSummary(
+        [
+          resolveProviderQuotaTargetId(row),
+          row.raw.id,
+          row.raw.authIndex,
+          row.alias,
+          row.label,
+          row.key,
+        ],
+        'provider'
+      );
+      if (summary) {
+        map.set(row.key, summary);
+      }
+    }
+    return map;
+  }, [codexDegradations, extensionCaps.managerServiceAvailable, rows]);
+
+  const canUseCodexDegradationControls =
+    extensionCaps.managerServiceAvailable && !extensionCaps.trialHold && !isPanelLiteRuntime();
+
+  const handleOpenProviderDegradationReport = useCallback(
+    (row: ProviderRow, summary: CodexTargetDegradationSummary) => {
+      codexSingleProbe.openReportForSummary(summary, buildProviderProbeTarget(row));
+    },
+    [buildProviderProbeTarget, codexSingleProbe]
+  );
+
+  const handleProbeProviderDegradation = useCallback(
+    (row: ProviderRow) => {
+      void codexSingleProbe.startSingleProbe(buildProviderProbeTarget(row));
+    },
+    [buildProviderProbeTarget, codexSingleProbe]
+  );
+
   const sharedListProps = {
     rows: pagedRows,
     loading,
@@ -2241,6 +2334,14 @@ export function AiProvidersPage() {
     routingStrategy: config ? config.routingStrategy || 'round-robin' : undefined,
     globalDisableCooling: config?.disableCooling,
     quotasByRowKey,
+    degradationsByRowKey: canUseCodexDegradationControls ? degradationsByRowKey : undefined,
+    onOpenDegradationReport: canUseCodexDegradationControls
+      ? handleOpenProviderDegradationReport
+      : undefined,
+    onProbeDegradation:
+      canUseCodexDegradationControls && extensionCaps.writable
+        ? handleProbeProviderDegradation
+        : undefined,
   };
   return (
     <div className={styles.container}>
@@ -2546,11 +2647,22 @@ export function AiProvidersPage() {
         managerServiceAvailable={extensionCaps.managerServiceAvailable}
         managerServiceBase={extensionCaps.managerServiceBase}
         quotaSnapshot={resolvedDrawerRow ? (quotasByRowKey.get(resolvedDrawerRow.key) ?? null) : null}
+        degradationSummary={
+          resolvedDrawerRow ? (degradationsByRowKey.get(resolvedDrawerRow.key) ?? null) : null
+        }
         extensionWritable={extensionCaps.writable}
         extensionTrialHold={extensionCaps.trialHold}
         supportsKeyHeaders={extensionCaps.hasKeyHeadersV1}
         supportsGroupRouting={extensionCaps.hasGroupRoutingV1}
         onQuotaSnapshotUpdated={updateRowQuota}
+        onProbeDegradation={
+          canUseCodexDegradationControls && extensionCaps.writable
+            ? handleProbeProviderDegradation
+            : undefined
+        }
+        onOpenDegradationReport={
+          canUseCodexDegradationControls ? handleOpenProviderDegradationReport : undefined
+        }
         onClose={closeDrawer}
         onSaved={handleDrawerSaved}
         onToggleEnabled={handleRowToggle}
@@ -2586,6 +2698,28 @@ export function AiProvidersPage() {
           }
         }}
         onClose={() => setHealthCheckOpen(false)}
+      />
+
+      <CodexBudgetPreviewModal
+        open={codexSingleProbe.previewOpen}
+        kind="probe"
+        loading={codexSingleProbe.previewLoading}
+        submitting={codexSingleProbe.previewSubmitting}
+        error={codexSingleProbe.previewError}
+        probePreview={codexSingleProbe.previewData}
+        confirmLabel={t('codex_ext.confirm_single_probe', { defaultValue: '确认并执行双探针' })}
+        onConfirm={(previewId) => void codexSingleProbe.confirmSingleProbe(previewId)}
+        onClose={codexSingleProbe.closePreview}
+      />
+
+      <CodexProbeReportModal
+        open={codexSingleProbe.reportOpen}
+        onClose={codexSingleProbe.closeReport}
+        run={codexSingleProbe.reportRun}
+        runId={codexSingleProbe.reportRunId}
+        managerServiceBase={extensionCaps.managerServiceBase}
+        onReprobe={codexSingleProbe.reprobeCurrentReportTarget}
+        reprobeDisabled={!extensionCaps.writable || extensionCaps.trialHold}
       />
     </div>
   );
