@@ -1,0 +1,276 @@
+package extquota
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/extmount"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
+	repoext "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/extquota"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaext"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/providerquota"
+	_ "modernc.org/sqlite"
+)
+
+func TestControllerTrialHoldUninitializedReturnsHTTP200NoSQL500(t *testing.T) {
+	// 打开全新未建表的内存库 + 开启 60s Trial Hold 写冻结。
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer db.Close()
+
+	middleware.EngageProcessStartupWriteFreeze()
+	defer middleware.ReleaseProcessStartupWriteFreeze()
+
+	if err := sqlite.MigrateExtCPAWave1(db); err != nil {
+		t.Fatalf("MigrateExtCPAWave1 under freeze: %v", err)
+	}
+
+	repo := repoext.New(db)
+	vault, _ := providerquota.NewSecretVault(repo, []byte("0123456789abcdef0123456789abcdef"))
+	svc := providerquota.NewService(nil, repo, vault, providerquota.ServiceOptions{})
+	h := NewHandler(nil, repo, svc)
+	rt := &extmount.Router{QuotaHandler: h}
+
+	// 全部只读接口（含 GET/POST /quotas/query、/capabilities、/leases、/quotas/config、/quotas/secrets）
+	// 必须返回 HTTP 200 + status="trial_hold_uninitialized" 空数据，严禁 SQL 500。
+	readCases := []struct {
+		method  string
+		subpath string
+		body    string
+	}{
+		{http.MethodGet, "capabilities", ""},
+		{http.MethodGet, "quotas/query", ""},
+		{http.MethodPost, "quotas/query", `{"targets":[{"target_kind":"provider","target_id":"p1"}]}`},
+		{http.MethodGet, "quotas/config", ""},
+		{http.MethodGet, "quotas/secrets", ""},
+		{http.MethodGet, "leases", ""},
+	}
+	for _, tc := range readCases {
+		req := httptest.NewRequest(tc.method, "/api/v2/extensions/"+tc.subpath, strings.NewReader(tc.body))
+		rec := httptest.NewRecorder()
+		rt.ServeSubpath(rec, req, tc.subpath, true)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s %s status = %d, want 200; body=%s", tc.method, tc.subpath, rec.Code, rec.Body.String())
+		}
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("%s %s invalid JSON: %v", tc.method, tc.subpath, err)
+		}
+		if body["status"] != cpaext.TrialHoldUninitializedStatus {
+			t.Fatalf("%s %s status field = %v, want %q", tc.method, tc.subpath, body["status"], cpaext.TrialHoldUninitializedStatus)
+		}
+	}
+
+	// 全部写入接口在 Trial Hold 期间返回 HTTP 503。
+	writeCases := []struct {
+		method  string
+		subpath string
+		body    string
+	}{
+		{http.MethodPut, "quotas/config", `{"target_kind":"provider","target_id":"p1","source":"deepseek"}`},
+		{http.MethodPost, "quotas/refresh", `{"target_kind":"provider","target_id":"p1","source":"deepseek"}`},
+		{http.MethodPut, "quotas/secrets", `{"target_id":"p1","source":"openrouter-account","secret":"sk-123"}`},
+		{http.MethodPost, "leases/fence", `{"revoke_all":true}`},
+	}
+	for _, tc := range writeCases {
+		req := httptest.NewRequest(tc.method, "/api/v2/extensions/"+tc.subpath, strings.NewReader(tc.body))
+		rec := httptest.NewRecorder()
+		rt.ServeSubpath(rec, req, tc.subpath, true)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s %s under freeze status = %d, want 503; body=%s", tc.method, tc.subpath, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestControllerCapabilitiesFlatContractSecretsMaskingAndFullFlow(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+	defer db.Close()
+	if err := sqlite.MigrateExtCPAWave1(db); err != nil {
+		t.Fatalf("MigrateExtCPAWave1: %v", err)
+	}
+
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	cpaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(cpaext.HeaderServerID, "srv-live-1")
+		switch r.URL.Path {
+		case cpaext.CapabilitiesPath:
+			_ = json.NewEncoder(w).Encode(cpaext.CapabilitiesDTO{
+				ServerID:          "srv-live-1",
+				IdentityPersisted: true,
+				BootID:            "boot-live-1",
+				ContractVersion:   "v1",
+				AppliedRev:        9,
+				Capabilities:      []string{cpaext.CapGroupRoutingV1, cpaext.CapRuntimeLeaseV1, cpaext.CapQuotaReadV1, cpaext.CapKeyHeadersV1},
+			})
+		case "/v8/management/extensions/quota-read":
+			rem := "128.50"
+			_ = json.NewEncoder(w).Encode(cpaext.QuotaReadResponseDTO{
+				JobID:            "j1",
+				Status:           "ok",
+				ServerID:         "srv-live-1",
+				BootID:           "boot-live-1",
+				Source:           providerquota.SourceDeepSeek,
+				TargetKind:       "provider",
+				TargetID:         "p-ds",
+				BindingRev:       "default",
+				ObservedAtUnixMS: now.UnixMilli(),
+				Complete:         true,
+				Metrics: []cpaext.QuotaMetricDTO{
+					{Key: "balance.CNY", Kind: providerquota.KindBalance, Pool: providerquota.PoolShared, Currency: "CNY", Unit: "CNY", Remaining: &rem, Status: providerquota.MetricStatusNormal},
+				},
+			})
+		case "/v8/management/extensions/writer/fence":
+			_ = json.NewEncoder(w).Encode(cpaext.WriterFenceResponseDTO{
+				ServerID:       "srv-live-1",
+				BootID:         "boot-live-1",
+				FencedEpoch:    3,
+				RevokedSlots:   0,
+				FencedAtUnixMS: now.UnixMilli(),
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cpaSrv.Close()
+
+	repo := repoext.New(db)
+	vault, _ := providerquota.NewSecretVault(repo, []byte("0123456789abcdef0123456789abcdef"))
+	auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", cpaSrv.URL, "mgmt-secret", 2, cpaSrv.Client())
+	svc := providerquota.NewService(auth, repo, vault, providerquota.ServiceOptions{
+		HTTPClient: cpaSrv.Client(),
+		NowFunc:    func() time.Time { return now },
+	})
+	h := NewHandler(auth, repo, svc)
+	rt := &extmount.Router{QuotaHandler: h}
+
+	// 1. GET /capabilities：核验顶层扁平结构与 apps/web/src/types/extensions.ts 对齐。
+	reqCap := httptest.NewRequest(http.MethodGet, "/api/v2/extensions/capabilities", nil)
+	recCap := httptest.NewRecorder()
+	rt.ServeSubpath(recCap, reqCap, "capabilities", true)
+	if recCap.Code != http.StatusOK {
+		t.Fatalf("GET /capabilities = %d, body=%s", recCap.Code, recCap.Body.String())
+	}
+	var capRaw map[string]any
+	if err := json.Unmarshal(recCap.Body.Bytes(), &capRaw); err != nil {
+		t.Fatalf("decode capabilities JSON: %v", err)
+	}
+	if capRaw["status"] != "ok" || capRaw["supported"] != true || capRaw["writable"] != true ||
+		capRaw["contract_version"] != "v1" || capRaw["applied_rev"].(float64) != 9 || capRaw["server_id"] != "srv-live-1" {
+		t.Fatalf("capabilities must match flat top-level extensions.ts contract, got: %v", capRaw)
+	}
+	if _, isSlice := capRaw["capabilities"].([]any); !isSlice {
+		t.Fatalf("top-level capabilities must be a JSON string array, got: %T", capRaw["capabilities"])
+	}
+
+	// 2. PUT /quotas/secrets & GET /quotas/secrets：绝不回显明文秘密。
+	secretPlain := "sk-or-management-never-echo-me-8888"
+	reqSec := httptest.NewRequest(http.MethodPut, "/api/v2/extensions/quotas/secrets", bytes.NewBufferString(
+		`{"target_id":"p-or","source":"openrouter-account","secret":"`+secretPlain+`"}`,
+	))
+	reqSec.Header.Set(cpaext.HeaderClientSession, "sess-tab-1")
+	recSec := httptest.NewRecorder()
+	rt.ServeSubpath(recSec, reqSec, "quotas/secrets", true)
+	if recSec.Code != http.StatusOK {
+		t.Fatalf("PUT /quotas/secrets = %d body=%s", recSec.Code, recSec.Body.String())
+	}
+	if strings.Contains(recSec.Body.String(), secretPlain) {
+		t.Fatalf("PUT /quotas/secrets response leaked plaintext secret!")
+	}
+	var secResp map[string]any
+	_ = json.Unmarshal(recSec.Body.Bytes(), &secResp)
+	if secResp["has_secret"] != true || secResp["secret_updated_at_ms"].(float64) <= 0 {
+		t.Fatalf("expected has_secret=true and secret_updated_at_ms, got %v", secResp)
+	}
+
+	reqSecList := httptest.NewRequest(http.MethodGet, "/api/v2/extensions/quotas/secrets", nil)
+	recSecList := httptest.NewRecorder()
+	rt.ServeSubpath(recSecList, reqSecList, "quotas/secrets", true)
+	if recSecList.Code != http.StatusOK || strings.Contains(recSecList.Body.String(), secretPlain) {
+		t.Fatalf("GET /quotas/secrets failed or leaked plaintext: code=%d body=%s", recSecList.Code, recSecList.Body.String())
+	}
+
+	// 3. PUT /quotas/config + POST /quotas/refresh + 5s 节流返回 429 + POST /quotas/query。
+	reqCfg := httptest.NewRequest(http.MethodPut, "/api/v2/extensions/quotas/config", bytes.NewBufferString(
+		`{"target_kind":"provider","target_id":"p-ds","source":"deepseek","enabled":true,"poll_interval_sec":300,"auto_action":"none"}`,
+	))
+	recCfg := httptest.NewRecorder()
+	rt.ServeSubpath(recCfg, reqCfg, "quotas/config", true)
+	if recCfg.Code != http.StatusOK {
+		t.Fatalf("PUT /quotas/config = %d body=%s", recCfg.Code, recCfg.Body.String())
+	}
+
+	reqRef1 := httptest.NewRequest(http.MethodPost, "/api/v2/extensions/quotas/refresh", bytes.NewBufferString(
+		`{"target_kind":"provider","target_id":"p-ds","source":"deepseek"}`,
+	))
+	recRef1 := httptest.NewRecorder()
+	rt.ServeSubpath(recRef1, reqRef1, "quotas/refresh", true)
+	if recRef1.Code != http.StatusOK || !strings.Contains(recRef1.Body.String(), "128.50") {
+		t.Fatalf("POST /quotas/refresh(1) = %d body=%s", recRef1.Code, recRef1.Body.String())
+	}
+
+	// 立即二次手动刷新命中 5s 节流 -> HTTP 429 + Retry-After。
+	reqRef2 := httptest.NewRequest(http.MethodPost, "/api/v2/extensions/quotas/refresh", bytes.NewBufferString(
+		`{"target_kind":"provider","target_id":"p-ds","source":"deepseek"}`,
+	))
+	recRef2 := httptest.NewRecorder()
+	rt.ServeSubpath(recRef2, reqRef2, "quotas/refresh", true)
+	if recRef2.Code != http.StatusTooManyRequests || recRef2.Header().Get("Retry-After") == "" {
+		t.Fatalf("POST /quotas/refresh(2 within 5s) = %d Retry-After=%q", recRef2.Code, recRef2.Header().Get("Retry-After"))
+	}
+
+	// 批量查询 /quotas/query。
+	reqQ := httptest.NewRequest(http.MethodPost, "/api/v2/extensions/quotas/query", bytes.NewBufferString(
+		`{"targets":[{"target_kind":"provider","target_id":"p-ds"}]}`,
+	))
+	recQ := httptest.NewRecorder()
+	rt.ServeSubpath(recQ, reqQ, "quotas/query", true)
+	if recQ.Code != http.StatusOK {
+		t.Fatalf("POST /quotas/query = %d body=%s", recQ.Code, recQ.Body.String())
+	}
+	var qResp QuotaQueryResponse
+	_ = json.Unmarshal(recQ.Body.Bytes(), &qResp)
+	if qResp.Status != "ok" || len(qResp.Items) != 1 || qResp.Items[0].CompactSummary != "¥ 128.50" {
+		t.Fatalf("unexpected POST /quotas/query response: %+v", qResp)
+	}
+
+	// 4. GET /leases 与 POST /leases/fence。
+	reqLeases := httptest.NewRequest(http.MethodGet, "/api/v2/extensions/leases", nil)
+	recLeases := httptest.NewRecorder()
+	rt.ServeSubpath(recLeases, reqLeases, "leases", true)
+	if recLeases.Code != http.StatusOK {
+		t.Fatalf("GET /leases = %d body=%s", recLeases.Code, recLeases.Body.String())
+	}
+
+	reqFence := httptest.NewRequest(http.MethodPost, "/api/v2/extensions/leases/fence", bytes.NewBufferString(`{"revoke_all":true,"reason":"manual_stop"}`))
+	recFence := httptest.NewRecorder()
+	rt.ServeSubpath(recFence, reqFence, "leases/fence", true)
+	if recFence.Code != http.StatusOK || !strings.Contains(recFence.Body.String(), `"fenced"`) {
+		t.Fatalf("POST /leases/fence = %d body=%s", recFence.Code, recFence.Body.String())
+	}
+
+	// 确认审计日志不留存任何明文凭据。
+	evts, err := repo.ListAuditEvents(context.Background(), "srv-live-1", 20)
+	if err != nil || len(evts) == 0 {
+		t.Fatalf("ListAuditEvents = (%d, %v)", len(evts), err)
+	}
+	for _, ev := range evts {
+		if strings.Contains(ev.DetailJSON, secretPlain) {
+			t.Fatalf("audit event leaked plaintext secret: %+v", ev)
+		}
+	}
+}
