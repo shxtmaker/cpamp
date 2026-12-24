@@ -452,6 +452,8 @@ func ValidatePristine(ctx context.Context, q queryer) error {
 		// index payload beyond the empty initialization blocks is source state.
 		"usage_monitoring_event_search_v1_config": {1, `k='version' and v=4`, nil},
 		"usage_monitoring_event_search_v1_data":   {2, `(id=1 and length(block)=0) or (id=10 and hex(block)='00000000000000')`, nil},
+		// Wave 1 extension migration version marker written by sqlite.MigrateExtCPAWave1.
+		"ext_cpa_schema_migrations":               {1, `version=1 and checksum='ext_cpa_wave1_v1_20261224' and applied_at_ms>0`, nil},
 	}
 	rows, err := q.QueryContext(ctx, `select name from sqlite_schema where type='table' order by name`)
 	if err != nil {

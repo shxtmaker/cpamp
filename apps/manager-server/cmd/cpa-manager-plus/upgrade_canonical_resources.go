@@ -1835,6 +1835,10 @@ var upgradeProtectedSourceSubtrees = map[string]map[string]bool{
 	"oauth": {
 		"auth-dir": true,
 	},
+	"routing": {
+		"provider-groups": true,
+		"group-routing":   true,
+	},
 }
 
 var upgradeSensitiveSourceKeyNames = map[string]bool{
@@ -2564,7 +2568,7 @@ func upgradePlanSourceChanges(rawDoc, baselineDoc, targetDoc map[string]any) ([]
 			return freshconfig.Rejection{Code: freshconfig.CodeSourceInvalidYAML, Field: path, Message: "null values cannot be added as new keys"}
 		}
 		parts := strings.Split(path, ".")
-		if len(parts) == 1 && upgradeRawPathHasProtectedOrStripped(rawDoc, path) {
+		if len(parts) == 1 && (upgradeRawPathHasProtectedOrStripped(rawDoc, path) || upgradeHasProtectedSubtree(path)) {
 			return freshconfig.Rejection{Code: freshconfig.CodeSourceProtectedPath, Field: path, Message: "cannot overwrite mapping containing protected keys"}
 		}
 		if upgradeIsPayloadRulePath(path) && upgradeRawPathHasProtectedOrStripped(rawDoc, path) {
@@ -2671,7 +2675,7 @@ func upgradePlanSourceChanges(rawDoc, baselineDoc, targetDoc map[string]any) ([]
 			}
 			if nextChild, ok := nextVal.(map[string]any); ok {
 				if len(nextChild) == 0 {
-					if upgradeRawPathHasProtectedOrStripped(rawDoc, path) {
+					if upgradeRawPathHasProtectedOrStripped(rawDoc, path) || upgradeHasProtectedSubtree(path) {
 						return freshconfig.Rejection{Code: freshconfig.CodeSourceProtectedPath, Field: path, Message: "cannot overwrite mapping containing protected keys"}
 					}
 					if err := recordSet(path, nextChild); err != nil {
