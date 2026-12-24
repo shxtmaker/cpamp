@@ -236,6 +236,10 @@ func (w *RateLimitAutoDisableWorker) HandleUsageEvents(ctx context.Context, cfg 
 		if ctx.Err() != nil {
 			return
 		}
+		// Wave 2 防御性隔离：activation/probe 主动流量即便触发 HTTP 429 usage_limit_reached 也严禁评估冷却或自动封号。
+		if isActiveTaskTrafficEvent(event) {
+			continue
+		}
 		candidate, ok := quotaAutoDisableCandidateFromEvent(event, baseURL, managementKey, now)
 		if !ok {
 			continue
@@ -1350,7 +1354,43 @@ func (w *RateLimitAutoDisableWorker) retireClaimedGeneration(
 	return false, errors.New(reason)
 }
 
+func isActiveTaskTrafficEvent(event usage.Event) bool {
+	raw := strings.TrimSpace(event.RawJSON)
+	if raw == "" {
+		return false
+	}
+	lower := strings.ToLower(raw)
+	if !strings.Contains(lower, "traffic_kind") && !strings.Contains(lower, "traffickind") {
+		return false
+	}
+	var payload struct {
+		TrafficKind      string `json:"traffic_kind"`
+		TrafficKindCamel string `json:"trafficKind"`
+		Detail           *struct {
+			TrafficKind      string `json:"traffic_kind"`
+			TrafficKindCamel string `json:"trafficKind"`
+		} `json:"detail"`
+	}
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		return false
+	}
+	candidates := []string{payload.TrafficKind, payload.TrafficKindCamel}
+	if payload.Detail != nil {
+		candidates = append(candidates, payload.Detail.TrafficKind, payload.Detail.TrafficKindCamel)
+	}
+	for _, tk := range candidates {
+		trimmed := strings.TrimSpace(tk)
+		if strings.EqualFold(trimmed, "activation") || strings.EqualFold(trimmed, "probe") {
+			return true
+		}
+	}
+	return false
+}
+
 func quotaAutoDisableCandidateFromEvent(event usage.Event, baseURL string, managementKey string, now time.Time) (quotaAutoDisableCandidate, bool) {
+	if isActiveTaskTrafficEvent(event) {
+		return quotaAutoDisableCandidate{}, false
+	}
 	if resetAt, ok := xaiFreeUsageResetTimeFromEvent(event, now); ok {
 		fileName := strings.TrimSpace(event.AuthFileSnapshot)
 		if fileName == "" {
