@@ -36,6 +36,9 @@ type AdapterFetcher struct {
 	directGetter JSONGetter
 	nowFunc      func() time.Time
 	pollWait     time.Duration
+
+	// 仅限包内单测注入的本地测试 Origin，绝不从用户可写的 ExtraConfig 读取（防 SSRF 绕过）。
+	testOriginOverrides map[string]string
 }
 
 // NewAdapterFetcher 创建多源额度抓取器。
@@ -142,7 +145,7 @@ func (f *AdapterFetcher) fetchOpenRouterAccount(ctx context.Context, serverID, b
 		return res, err
 	}
 	origin := openRouterOfficialOrigin
-	if custom, ok := cfg.ExtraConfig["test_origin"].(string); ok && custom != "" {
+	if custom := f.testOriginOverrides[SourceOpenRouterAccount]; custom != "" {
 		origin = strings.TrimRight(custom, "/")
 	}
 	status, hdr, body, err := f.directGetter(ctx, origin+"/api/v1/credits", map[string]string{
@@ -196,7 +199,7 @@ func (f *AdapterFetcher) fetchOpenDesign(ctx context.Context, serverID, bindingR
 		return res, err
 	}
 	origin := openDesignOfficialOrigin
-	if custom, ok := cfg.ExtraConfig["test_origin"].(string); ok && custom != "" {
+	if custom := f.testOriginOverrides[SourceOpenDesign]; custom != "" {
 		origin = strings.TrimRight(custom, "/")
 	}
 	headers := map[string]string{
@@ -269,8 +272,8 @@ func (f *AdapterFetcher) fetchNewAPIUser(ctx context.Context, serverID, bindingR
 		CanSumKeys:   false,
 	}
 	endpoint := strings.TrimRight(strings.TrimSpace(cfg.CustomEndpoint), "/")
-	if testOrigin, ok := cfg.ExtraConfig["test_origin"].(string); ok && testOrigin != "" {
-		endpoint = strings.TrimRight(testOrigin, "/")
+	if custom := f.testOriginOverrides[SourceNewAPIUser]; custom != "" {
+		endpoint = strings.TrimRight(custom, "/")
 	} else {
 		var valErr error
 		endpoint, valErr = ValidateCustomEndpointURL(endpoint)

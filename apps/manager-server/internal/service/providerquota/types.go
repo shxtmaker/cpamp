@@ -262,6 +262,14 @@ func ValidateConfig(cfg *ProviderQuotaConfig) error {
 			return fmt.Errorf("%w: %v", ErrInvalidConfig, err)
 		}
 	}
+	if len(cfg.ExtraConfig) > 0 {
+		for k := range cfg.ExtraConfig {
+			lower := strings.ToLower(strings.TrimSpace(k))
+			if lower == "test_origin" || strings.HasPrefix(lower, "test_") || strings.HasPrefix(lower, "__") {
+				return fmt.Errorf("%w: extra_config key %q is forbidden", ErrInvalidConfig, k)
+			}
+		}
+	}
 	return nil
 }
 
