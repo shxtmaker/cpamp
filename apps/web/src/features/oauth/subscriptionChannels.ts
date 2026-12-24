@@ -203,11 +203,8 @@ export function resolveSubscriptionChannelCapability(
     groupable: normalizeCapabilityStatus(live.groupable),
     region: live.region || meta.region,
     display_name: live.display_name || meta.displayName,
-    flows: Array.isArray(live.flows) && live.flows.length > 0 ? live.flows : meta.defaultFlows,
-    import_modes:
-      Array.isArray(live.import_modes) && live.import_modes.length > 0
-        ? live.import_modes
-        : meta.defaultImportModes,
+    flows: Array.isArray(live.flows) ? live.flows : meta.defaultFlows,
+    import_modes: Array.isArray(live.import_modes) ? live.import_modes : meta.defaultImportModes,
     requires_enterprise_host:
       typeof live.requires_enterprise_host === 'boolean'
         ? live.requires_enterprise_host

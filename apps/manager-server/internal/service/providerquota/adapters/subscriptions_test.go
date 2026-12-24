@@ -162,3 +162,56 @@ func TestSubscriptionAdapter_InnerUpstream401DoesNotTripManagementGate(t *testin
 		t.Fatalf("expected inner 401 classification, got status=%d code=%q", res.InnerHTTPStatus, res.ErrorCode)
 	}
 }
+
+func TestSubscriptionAdapter_GLMCodingPoolNormalizationAndTruthTableRouting(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	auth := &stubSubQuotaAuthority{
+		handler: func(cpaext.ManagementRequest) (cpaext.ManagementResponse, error) {
+			body, _ := json.Marshal(cpaext.QuotaReadResponseDTO{
+				JobID:           "job-glm-1",
+				Status:          "completed",
+				Source:          cpaext.ChannelGLMCoding,
+				InnerHTTPStatus: http.StatusOK,
+				Complete:        true,
+				Metrics: []cpaext.QuotaMetricDTO{
+					{
+						Key:       "coding.tools.monthly",
+						Kind:      providerquota.KindCredits,
+						Pool:      "coding_plan",
+						Total:     strPtr("1000"),
+						Remaining: strPtr("0"),
+						Status:    providerquota.MetricStatusExhausted,
+					},
+				},
+			})
+			return cpaext.ManagementResponse{StatusCode: http.StatusOK, Body: body}, nil
+		},
+	}
+
+	RegisterAll(auth)
+	defer func() {
+		for _, id := range cpaext.SubscriptionChannelIDs {
+			providerquota.UnregisterSubscriptionProvider(id)
+		}
+	}()
+
+	adapter := newCPASubscriptionAdapter(cpaext.ChannelGLMCoding, "cn", auth)
+	adapter.nowFunc = func() time.Time { return now }
+	res, err := adapter.FetchSubscriptionQuota(context.Background(), providerquota.SubscriptionQuotaRequest{
+		TargetKind: "auth",
+		TargetID:   "glm-coding-1.json",
+		ChannelID:  cpaext.ChannelGLMCoding,
+	})
+	if err != nil {
+		t.Fatalf("FetchSubscriptionQuota failed: %v", err)
+	}
+	if len(res.Metrics) != 1 || res.Metrics[0].Pool != providerquota.PoolPrimary {
+		t.Fatalf("expected coding_plan primary normalization, got %+v", res.Metrics)
+	}
+
+	// Must route to evaluateSubscription even with zero add-on packs.
+	verdicts := providerquota.EvaluateTruthTable(cpaext.ChannelGLMCoding, "auth", "glm-coding-1.json", res.Metrics, false, nil, now.UnixMilli())
+	if len(verdicts) == 0 || verdicts[0].ConstraintID != "subscription.credits" || verdicts[0].Verdict != providerquota.VerdictExhausted {
+		t.Fatalf("expected subscription.credits VerdictExhausted, got %+v", verdicts)
+	}
+}

@@ -266,7 +266,7 @@ func normalizeSubscriptionMetrics(channelID string, raw []cpaext.QuotaMetricDTO)
 		if kind == "" {
 			kind = providerquota.KindCredits
 		}
-		if kind == providerquota.KindCredits && pool == "" {
+		if kind == providerquota.KindCredits && (pool == "" || pool == "coding_plan") {
 			lowerKey := strings.ToLower(key)
 			if strings.Contains(lowerKey, "addon") || strings.Contains(lowerKey, "add_on") || strings.Contains(lowerKey, "pack") {
 				pool = providerquota.PoolAddon

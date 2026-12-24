@@ -117,7 +117,7 @@ func EvaluateTruthTable(
 		return evaluateNewAPI(PoolShared, targetKind, targetID, metrics, hardBlock, minRem, recRem)
 
 	default:
-		if src == SourceSubscription || isSubscriptionMetrics(metrics) {
+		if _, isSubProvider := LookupSubscriptionProvider(src); isSubProvider || src == SourceSubscription || isSubscriptionMetrics(metrics) {
 			return evaluateSubscription(targetKind, targetID, metrics, hardBlock, minRem, recRem, maxUsedPct, recUsedPct, nowMS)
 		}
 		return evaluateWindowOrMeterSource(targetKind, targetID, metrics, hardBlock, minRem, recRem, maxUsedPct, recUsedPct)
