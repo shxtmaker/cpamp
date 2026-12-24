@@ -802,6 +802,30 @@ func TestResolveGroupChainPrefixFormatsAndACL(t *testing.T) {
 	}
 }
 
+func TestResolveStrongETagStatusMapping(t *testing.T) {
+	// Missing both header and body -> 428 Precondition Required.
+	if _, err := resolveStrongETag("", ""); !errors.Is(err, ErrPreconditionRequired) || HTTPStatusOf(err) != http.StatusPreconditionRequired {
+		t.Fatalf("missing ETag = (%v, status=%d), want 428 ErrPreconditionRequired", err, HTTPStatusOf(err))
+	}
+	// Weak and wildcard ETags -> 412 Precondition Failed.
+	for _, tc := range [][2]string{
+		{`W/"rev-1"`, ""},
+		{`w/"rev-1"`, ""},
+		{"*", ""},
+		{"", `W/"rev-1"`},
+		{"", "*"},
+	} {
+		if _, err := resolveStrongETag(tc[0], tc[1]); !errors.Is(err, ErrPreconditionFailed) || HTTPStatusOf(err) != http.StatusPreconditionFailed {
+			t.Fatalf("resolveStrongETag(%q, %q) = (%v, status=%d), want 412 ErrPreconditionFailed", tc[0], tc[1], err, HTTPStatusOf(err))
+		}
+	}
+	// Strong ETag succeeds.
+	got, err := resolveStrongETag(`"rev-1"`, `"rev-1"`)
+	if err != nil || got != `"rev-1"` {
+		t.Fatalf("resolveStrongETag strong = (%q, %v), want \"rev-1\", nil", got, err)
+	}
+}
+
 func containsSubstr(items []string, sub string) bool {
 	for _, item := range items {
 		if strings.Contains(item, sub) {
