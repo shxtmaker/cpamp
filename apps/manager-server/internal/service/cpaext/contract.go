@@ -21,9 +21,10 @@ const (
 	// HeaderClientSession isolates per-browser-tab OAuth and long-running task ownership.
 	HeaderClientSession = "X-CPAMP-Client-Session"
 
-	// HeaderWriterEpoch and HeaderSlotRevision carry lease concurrency headers.
+	// HeaderWriterEpoch, HeaderSlotRevision, and HeaderBootID carry lease concurrency headers.
 	HeaderWriterEpoch  = "X-CPA-Writer-Epoch"
 	HeaderSlotRevision = "X-CPA-Slot-Revision"
+	HeaderBootID       = "X-CPA-Boot-ID"
 
 	// TrialHoldUninitializedStatus is returned with HTTP 200 when ext_cpa_* tables
 	// are not yet created during the 60s post-upgrade Trial Hold window.

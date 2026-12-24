@@ -404,7 +404,7 @@ func (g *TrialHoldGate) Wrap(next http.Handler) http.Handler {
 				return
 			}
 		}
-		if r == nil || isTrialHoldReadMethod(r.Method) {
+		if r == nil || isTrialHoldReadMethod(r.Method) || isTrialHoldReadOnlyExtensionPost(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -546,6 +546,21 @@ func isCanonicalTrialPathURL(u *url.URL, path string) bool {
 
 func isTrialHoldReadMethod(method string) bool {
 	return method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
+}
+
+func isTrialHoldReadOnlyExtensionPost(r *http.Request) bool {
+	if r == nil || r.URL == nil || r.Method != http.MethodPost {
+		return false
+	}
+	if r.URL.RawPath != "" && r.URL.EscapedPath() != r.URL.Path {
+		return false
+	}
+	p := r.URL.Path
+	if strings.Contains(p, "..") {
+		return false
+	}
+	return strings.HasSuffix(p, "/api/v2/extensions/quotas/query") ||
+		strings.HasSuffix(p, "/api/v2/extensions/routing/preview")
 }
 
 func isStrictLoopbackRemoteAddr(remoteAddr string) bool {
