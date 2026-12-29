@@ -186,17 +186,24 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		if status <= 0 {
 			status = http.StatusInternalServerError
 		}
-		writeError(w, status, se.Code, se.Error(), se.Errors)
+		writeErrorWithOptions(w, status, se.Code, se.Error(), se.Errors, se.PreviewRequired)
 		return
 	}
 	writeError(w, http.StatusInternalServerError, "internal_error", err.Error(), nil)
 }
 
 func writeError(w http.ResponseWriter, status int, code, message string, details []string) {
+	writeErrorWithOptions(w, status, code, message, details, false)
+}
+
+func writeErrorWithOptions(w http.ResponseWriter, status int, code, message string, details []string, previewRequired bool) {
 	payload := map[string]any{
 		"error":   code,
 		"code":    code,
 		"message": message,
+	}
+	if previewRequired {
+		payload["preview_required"] = true
 	}
 	if len(details) > 0 {
 		payload["errors"] = details

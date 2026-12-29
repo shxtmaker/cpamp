@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { modelsApi } from '@/services/api/models';
 import type { ModelInfo } from '@/utils/models';
-import { useModelsStore } from './useModelsStore';
+import { buildModelsConnectionScopeKey, useModelsStore } from './useModelsStore';
 
 vi.mock('@/services/api/models', () => ({
   modelsApi: {
@@ -105,5 +105,84 @@ describe('model list revalidation', () => {
     old.resolve([{ name: 'superseded' }]);
     await pending;
     expect(useModelsStore.getState().models).toEqual([{ name: 'cached' }]);
+  });
+
+  it('increments monotonic connectionEpoch across A -> B -> A and aborts stale guarded fetches', async () => {
+    const epochA1 = useModelsStore.getState().syncConnectionScope('/a/api/v2/cpamp', 'key-a');
+    const scopeA = buildModelsConnectionScopeKey('/a/api/v2/cpamp', 'key-a');
+    const epochB = useModelsStore.getState().syncConnectionScope('/b/api/v2/cpamp', 'key-b');
+    const epochA2 = useModelsStore.getState().syncConnectionScope('/a/api/v2/cpamp', 'key-a');
+
+    expect(epochB).toBeGreaterThan(epochA1);
+    expect(epochA2).toBeGreaterThan(epochB);
+
+    // A stale caller holding epochA1 is rejected before dispatch even after returning to scope A.
+    const abortedBeforeDispatch = await useModelsStore
+      .getState()
+      .fetchModelsWithResult('/a/api/v2/cpamp', undefined, true, 'key-a', {
+        expectedConnectionEpoch: epochA1,
+        expectedScopeKey: scopeA,
+      });
+    expect(abortedBeforeDispatch).toEqual({ status: 'stale_aborted' });
+    expect(modelsApi.fetchModels).not.toHaveBeenCalled();
+
+    // A guarded in-flight request aborted mid-flight by scope switch never writes data or error.
+    const slowA = deferred();
+    vi.mocked(modelsApi.fetchModels).mockReturnValueOnce(slowA.promise);
+    const pendingA = useModelsStore
+      .getState()
+      .fetchModelsWithResult('/a/api/v2/cpamp', undefined, true, 'key-a', {
+        expectedConnectionEpoch: epochA2,
+        expectedScopeKey: scopeA,
+      });
+
+    useModelsStore.getState().syncConnectionScope('/b/api/v2/cpamp', 'key-b');
+    vi.mocked(modelsApi.fetchModels).mockResolvedValueOnce([{ name: 'B-model' }]);
+    const bResult = await useModelsStore
+      .getState()
+      .fetchModelsWithResult('/b/api/v2/cpamp', undefined, true, 'key-b');
+    expect(bResult).toEqual({ status: 'ok', models: [{ name: 'B-model' }] });
+
+    slowA.resolve([{ name: 'A-stale' }]);
+    await expect(pendingA).resolves.toEqual({ status: 'stale_aborted' });
+    expect(useModelsStore.getState().models).toEqual([{ name: 'B-model' }]);
+    expect(useModelsStore.getState().error).toBeNull();
+  });
+
+  it('distinguishes ok empty snapshots from error and stale_aborted in fetchModelsWithResult', async () => {
+    const epoch = useModelsStore.getState().syncConnectionScope('/a/api/v2/cpamp', 'key-a');
+    const scope = buildModelsConnectionScopeKey('/a/api/v2/cpamp', 'key-a');
+
+    vi.mocked(modelsApi.fetchModels).mockResolvedValueOnce([{ name: 'existing-1' }]);
+    const initial = await useModelsStore
+      .getState()
+      .fetchModelsWithResult('/a/api/v2/cpamp', undefined, true, 'key-a', {
+        expectedConnectionEpoch: epoch,
+        expectedScopeKey: scope,
+      });
+    expect(initial).toEqual({ status: 'ok', models: [{ name: 'existing-1' }] });
+
+    // Read-back 503 retains existing snapshot and returns structured error.
+    const err503 = Object.assign(new Error('Service Unavailable'), { status: 503 });
+    vi.mocked(modelsApi.fetchModels).mockRejectedValueOnce(err503);
+    const failed = await useModelsStore
+      .getState()
+      .fetchModelsWithResult('/a/api/v2/cpamp', undefined, true, 'key-a', {
+        expectedConnectionEpoch: epoch,
+        expectedScopeKey: scope,
+      });
+    expect(failed).toEqual({ status: 'error', error: err503 });
+    expect(useModelsStore.getState().models).toEqual([{ name: 'existing-1' }]);
+
+    // Valid empty array replaces snapshot with 0 items and returns ok.
+    vi.mocked(modelsApi.fetchModels).mockResolvedValueOnce([]);
+    const emptyRes = await useModelsStore
+      .getState()
+      .fetchModelsWithResult('/a/api/v2/cpamp', undefined, true, 'key-a', {
+        expectedConnectionEpoch: epoch,
+        expectedScopeKey: scope,
+      });
+    expect(emptyRes).toEqual({ status: 'ok', models: [] });
+    expect(useModelsStore.getState().models).toEqual([]);
   });
 });

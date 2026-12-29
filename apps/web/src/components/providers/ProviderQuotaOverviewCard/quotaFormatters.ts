@@ -245,6 +245,10 @@ export function resolveCompactQuotaSummary(
     return null;
   }
 
+  const isBindingUnverified =
+    snapshot.status === 'binding_unverified' ||
+    snapshot.error_code === 'binding_unverified' ||
+    snapshot.error_code === 'binding_rev_mismatch';
   const stale = Boolean(snapshot.stale || snapshot.status === 'stale');
   const sourceLabel = formatQuotaSourceLabel(snapshot.source);
 
@@ -252,7 +256,7 @@ export function resolveCompactQuotaSummary(
     const tone: CompactQuotaBadgeInfo['tone'] =
       snapshot.status === 'error'
         ? 'bad'
-        : stale
+        : stale || isBindingUnverified
           ? 'warn'
           : 'good';
     return {
@@ -260,13 +264,25 @@ export function resolveCompactQuotaSummary(
       tone,
       stale,
       title: `${sourceLabel} · ${snapshot.compact_summary.trim()}${
-        stale ? ` (${t('ai_providers.quota_stale_badge', { defaultValue: '更新失败 · 上次数据' })})` : ''
+        isBindingUnverified
+          ? ` (${t('ai_providers.quota_binding_unverified_badge', { defaultValue: '待核对' })})`
+          : stale
+            ? ` (${t('ai_providers.quota_stale_badge', { defaultValue: '更新失败 · 上次数据' })})`
+            : ''
       }`,
     };
   }
 
   const metrics = snapshot.metrics ?? [];
   if (metrics.length === 0) {
+    if (isBindingUnverified) {
+      return {
+        text: t('ai_providers.quota_binding_unverified_badge', { defaultValue: '待核对' }),
+        tone: 'warn',
+        stale,
+        title: snapshot.error_message || sourceLabel,
+      };
+    }
     if (snapshot.status === 'error') {
       return {
         text: t('ai_providers.quota_error_short', { defaultValue: '额度异常' }),
@@ -307,7 +323,7 @@ export function resolveCompactQuotaSummary(
       tone = 'bad';
     }
   }
-  if (stale && tone === 'good') {
+  if ((stale || isBindingUnverified) && tone === 'good') {
     tone = 'warn';
   }
 
@@ -316,7 +332,11 @@ export function resolveCompactQuotaSummary(
     tone,
     stale,
     title: `${sourceLabel} · ${text}${
-      stale ? ` (${t('ai_providers.quota_stale_badge', { defaultValue: '更新失败 · 上次数据' })})` : ''
+      isBindingUnverified
+        ? ` (${t('ai_providers.quota_binding_unverified_badge', { defaultValue: '待核对' })})`
+        : stale
+          ? ` (${t('ai_providers.quota_stale_badge', { defaultValue: '更新失败 · 上次数据' })})`
+          : ''
     }`,
   };
 }

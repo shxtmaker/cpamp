@@ -15,10 +15,17 @@ import {
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const web = path.join(root, 'apps/web');
 const src = path.join(web, 'src');
-const managerApi = path.join(src, 'services/api/usageService.ts');
-const panelShim = path.join(src, 'panel/unsupportedManagerApi.ts');
-const fullWebApi = path.join(src, 'fullweb/publicApi.ts');
-const panelPublicApiShim = path.join(src, 'panel/unsupportedPublicApi.ts');
+const managerApi = path.resolve(src, 'services/api/usageService.ts');
+const panelShim = path.resolve(src, 'panel/unsupportedManagerApi.ts');
+const fullWebApi = path.resolve(src, 'fullweb/publicApi.ts');
+const panelPublicApiShim = path.resolve(src, 'panel/unsupportedPublicApi.ts');
+const toPosixPath = (filePath) => filePath.replaceAll('\\', '/');
+const toCanonicalFileId = (filePath) => {
+  const resolved = path.resolve(filePath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+};
+const managerApiId = toCanonicalFileId(managerApi);
+const fullWebApiId = toCanonicalFileId(fullWebApi);
 const config = ts.readConfigFile(path.join(web, 'tsconfig.json'), ts.sys.readFile);
 const { options } = ts.parseJsonConfigFileContent(config.config, ts.sys, web);
 const resolutionCache = ts.createModuleResolutionCache(web, (file) => file, options);
@@ -62,13 +69,20 @@ function runtimeImports(file) {
   return imports;
 }
 
-function graph(entry, panel = false, { skipLegacyCompatibility = false } = {}) {
-  const seen = new Set();
-  const pending = [path.join(src, entry)];
+function graph(
+  entry,
+  panel = false,
+  { skipLegacyCompatibility = false, disableShims = [] } = {}
+) {
+  const disabled = new Set(disableShims);
+  const seen = new Map();
+  const pending = [path.resolve(src, entry)];
   while (pending.length) {
     const file = pending.pop();
-    if (seen.has(file)) continue;
-    seen.add(file);
+    const fileId = toCanonicalFileId(file);
+    if (seen.has(fileId)) continue;
+    seen.set(fileId, file);
+    const relPosix = toPosixPath(path.relative(src, file));
     for (const specifier of runtimeImports(file)) {
       // Bootstrap and the canonical transport stay isolated. The verified
       // Console route explicitly reuses the original login/session modules,
@@ -77,7 +91,7 @@ function graph(entry, panel = false, { skipLegacyCompatibility = false } = {}) {
       // that they never call legacy discovery/login instead of canonical auth.
       if (
         skipLegacyCompatibility &&
-        file.endsWith('/fullweb/FreshConsolePage.tsx') &&
+        relPosix === 'fullweb/FreshConsolePage.tsx' &&
         ['./LegacyConsolePage', './FullWebLoginPage', './freshSession'].includes(specifier)
       ) {
         continue;
@@ -87,9 +101,9 @@ function graph(entry, panel = false, { skipLegacyCompatibility = false } = {}) {
       // only these exact UI/storage/credential-key edges may reach legacy dependencies.
       if (
         skipLegacyCompatibility &&
-        ((file.endsWith('/fullweb/UpgradeAuthenticationEntry.tsx') &&
+        ((relPosix === 'fullweb/UpgradeAuthenticationEntry.tsx' &&
           specifier === './FullWebLoginPage') ||
-          (file.endsWith('/fullweb/upgradeSession.ts') &&
+          (relPosix === 'fullweb/upgradeSession.ts' &&
             [
               '../stores/useAuthStore',
               '../services/storage/secureStorage',
@@ -106,13 +120,26 @@ function graph(entry, panel = false, { skipLegacyCompatibility = false } = {}) {
         resolutionCache
       ).resolvedModule;
       if (!resolution || resolution.isExternalLibraryImport) continue;
-      let target = resolution.resolvedFileName;
-      if (panel && target === managerApi) target = panelShim;
-      if (panel && target === fullWebApi) target = panelPublicApiShim;
+      let target = path.resolve(resolution.resolvedFileName);
+      const targetId = toCanonicalFileId(target);
+      if (panel && !disabled.has('managerApi') && targetId === managerApiId) {
+        target = panelShim;
+      }
+      if (panel && !disabled.has('fullWebApi') && targetId === fullWebApiId) {
+        target = panelPublicApiShim;
+      }
       if (/\.[cm]?[jt]sx?$/.test(target) && !target.endsWith('.d.ts')) pending.push(target);
     }
   }
-  return [...seen].map((file) => path.relative(src, file));
+  return [...seen.values()].map((file) => toPosixPath(path.relative(src, file)));
+}
+
+function assertPanelGraphIsolated(files) {
+  expect(files).toContain('panel/unsupportedManagerApi.ts');
+  expect(files).toContain('panel/unsupportedPublicApi.ts');
+  expect(files).toContain('services/api/client.ts');
+  expect(files).not.toContain('services/api/usageService.ts');
+  expect(files.filter((file) => file.startsWith('fullweb/'))).toEqual([]);
 }
 
 describe('Full Web / Panel Lite runtime dependency isolation', () => {
@@ -284,14 +311,22 @@ describe('Full Web / Panel Lite runtime dependency isolation', () => {
 
   it('Panel graph excludes Full Web transport/auth and replaces the legacy Manager transport', () => {
     const files = graph('main.tsx', true);
-    expect(files).toContain('panel/unsupportedManagerApi.ts');
-    expect(files).toContain('panel/unsupportedPublicApi.ts');
-    expect(files).toContain('services/api/client.ts');
-    expect(files).not.toContain('services/api/usageService.ts');
-    expect(files.filter((file) => file.startsWith('fullweb/'))).toEqual([]);
+    assertPanelGraphIsolated(files);
     const vite = readFileSync(path.join(web, 'vite.config.ts'), 'utf8');
     expect(vite).toContain('unsupportedManagerApi.ts');
     expect(vite).toContain('unsupportedPublicApi.ts');
+  }, 30_000);
+
+  it('fails the Panel isolation assertion when either Panel shim replacement is removed', () => {
+    const withoutManagerShim = graph('main.tsx', true, { disableShims: ['managerApi'] });
+    expect(withoutManagerShim).toContain('services/api/usageService.ts');
+    expect(withoutManagerShim).not.toContain('panel/unsupportedManagerApi.ts');
+    expect(() => assertPanelGraphIsolated(withoutManagerShim)).toThrow();
+
+    const withoutFullWebShim = graph('main.tsx', true, { disableShims: ['fullWebApi'] });
+    expect(withoutFullWebShim).toContain('fullweb/publicApi.ts');
+    expect(withoutFullWebShim).not.toContain('panel/unsupportedPublicApi.ts');
+    expect(() => assertPanelGraphIsolated(withoutFullWebShim)).toThrow();
   }, 30_000);
 
 

@@ -23,27 +23,28 @@ import (
 )
 
 const (
-	cpaRoutingTargetsPath  = "/v8/management/routing/targets"
-	cpaQuotaReadPath       = "/v8/management/extensions/quota-read"
-	cpaDiagnosticRunsPath  = "/v8/management/extensions/diagnostic-runs"
-	defaultActivationModel = "gpt-6.3-astra"
-	defaultReasoningEffort = "low"
-	defaultDailyBudget     = 2
-	defaultWeeklyCeiling   = 95.0
-	defaultMaxOutputTokens = 16
-	defaultTokensPerCall   = 25
-	defaultTickInterval    = 30 * time.Second
-	defaultDriftDelay      = 3 * time.Second
-	defaultDiagPollDelay   = 1 * time.Second
-	defaultDiagPollMax     = 30
-	defaultQuotaPollDelay  = 500 * time.Millisecond
-	defaultQuotaPollMax    = 15
-	anchorMatchToleranceMS = int64(120_000) // ±120s
-	driftMinThresholdMS    = int64(2_000)   // 2s drift threshold on 3s recheck
-	fullFiveHourResetSec   = int64(17940)   // 5h - 60s floating threshold
-	fiveHourSeconds        = int64(18000)
-	weeklySeconds          = int64(604800)
-	fiveHourMillis         = fiveHourSeconds * 1000
+	cpaRoutingTargetsPath             = "/v8/management/routing/targets"
+	cpaQuotaReadPath                  = "/v8/management/extensions/quota-read"
+	cpaDiagnosticRunsPath             = "/v8/management/extensions/diagnostic-runs"
+	defaultActivationModel            = "gpt-6.3-astra"
+	defaultReasoningEffort            = "low"
+	defaultDailyBudget                = 2
+	defaultWeeklyCeiling              = 95.0
+	defaultMaxOutputTokens            = 16
+	defaultTokensPerCall              = 25
+	defaultTickInterval               = 30 * time.Second
+	defaultDriftDelay                 = 3 * time.Second
+	defaultDiagPollDelay              = 1 * time.Second
+	defaultDiagPollMax                = 30
+	defaultQuotaPollDelay             = 500 * time.Millisecond
+	defaultQuotaPollMax               = 15
+	anchorMatchToleranceMS            = int64(120_000) // ±120s
+	driftMinThresholdMS               = int64(2_000)   // 2s drift threshold on 3s recheck
+	fullFiveHourResetSec              = int64(17940)   // 5h - 60s floating threshold
+	fiveHourSeconds                   = int64(18000)
+	weeklySeconds                     = int64(604800)
+	fiveHourMillis                    = fiveHourSeconds * 1000
+	taskStepStatusDiagnosticSucceeded = "diagnostic_succeeded"
 )
 
 // QuotaSnapshotWriter 抽象 quotasnapshot.Service.Write，使真实 *quotasnapshot.Service 可零适配直连。
@@ -1266,8 +1267,10 @@ func (s *Service) finalizeDiagnosticOutcome(
 			_ = s.store.UpsertTaskStep(ctx, stepRec)
 			return logEntry
 		}
-		// 激活发送成功：执行一次只读 quota-read 核验真实锁定窗口，并通过 quotasnapshot.Service.Write 回写观测！
-		return s.verifyAndConfirmActivation(ctx, snap, logEntry, stepRec, target, policy, planType, accountEmail)
+		// Record diagnostic execution success separately from 5h window confirmation.
+		stepRec.Status = taskStepStatusDiagnosticSucceeded
+		_ = s.store.UpsertTaskStep(ctx, stepRec)
+		return s.verifyAndConfirmActivation(ctx, snap, logEntry, &stepRec, target, policy, planType, accountEmail)
 
 	case cpaext.DiagnosticStatusPending, cpaext.DiagnosticStatusRunning:
 		logEntry.Status = codexcontract.ActivationStatusUncertain
@@ -1288,11 +1291,99 @@ func (s *Service) finalizeDiagnosticOutcome(
 	}
 }
 
+// hasValidConfirmedFiveHourWindow is the single shared strict evidence validator
+// used by both immediate post-activation verification and read-only uncertain
+// reconciliation. It requires a present 5h window, non-nil valid used_percent,
+// a future ResetAtMS (> nowMS), and either positive usage or a reset timestamp
+// matching createdAtMS + 5h within anchorMatchToleranceMS.
+func hasValidConfirmedFiveHourWindow(parsed parsedCodexQuota, createdAtMS, nowMS int64) bool {
+	if parsed.FiveHour == nil || parsed.FiveHour.ResetAtMS == nil || parsed.FiveHour.UsedPercent == nil {
+		return false
+	}
+	resetAt := *parsed.FiveHour.ResetAtMS
+	if resetAt <= nowMS {
+		return false
+	}
+	used := *parsed.FiveHour.UsedPercent
+	if math.IsNaN(used) || math.IsInf(used, 0) || used < 0 {
+		return false
+	}
+	if used > 0 {
+		return true
+	}
+	if createdAtMS <= 0 {
+		return false
+	}
+	expectedReset := createdAtMS + fiveHourMillis
+	return absInt64(resetAt-expectedReset) <= anchorMatchToleranceMS
+}
+
+func isDiagnosticSucceededStep(step codexcontract.TaskStepRecord) bool {
+	st := strings.ToLower(strings.TrimSpace(step.Status))
+	if st != taskStepStatusDiagnosticSucceeded && st != cpaext.DiagnosticStatusSucceeded {
+		return false
+	}
+	return step.InnerHTTPStatus < 400
+}
+
+func (s *Service) applyConfirmedFiveHourWindow(
+	ctx context.Context,
+	snap cpaext.AuthoritySnapshot,
+	logEntry codexcontract.ActivationLog,
+	stepRec *codexcontract.TaskStepRecord,
+	target cpaext.RoutingTargetDTO,
+	policy codexcontract.AccountPolicy,
+	planType string,
+	accountEmail string,
+	verifyResp cpaext.QuotaReadResponseDTO,
+	parsed parsedCodexQuota,
+	nowMS int64,
+) codexcontract.ActivationLog {
+	if parsed.PlanType != "" {
+		planType = parsed.PlanType
+	}
+	if parsed.AccountEmail != "" {
+		accountEmail = parsed.AccountEmail
+	}
+	if parsed.WorkspaceID != "" && logEntry.WorkspaceID == "" {
+		logEntry.WorkspaceID = parsed.WorkspaceID
+	}
+
+	confirmedResetAtMS := *parsed.FiveHour.ResetAtMS
+	used := *parsed.FiveHour.UsedPercent
+	windowState := codexcontract.WindowStateActiveConfirmedZero
+	if used > 0 {
+		windowState = codexcontract.WindowStateActiveInProgress
+	}
+
+	logEntry.WindowState = windowState
+	logEntry.ObservedUsedPercent = cloneFloatPtr(parsed.FiveHour.UsedPercent)
+	logEntry.ObservedResetAtMS = confirmedResetAtMS
+	logEntry.ConfirmedResetAtMS = confirmedResetAtMS
+	if parsed.Weekly != nil && parsed.Weekly.UsedPercent != nil {
+		logEntry.WeeklyUsedPercent = cloneFloatPtr(parsed.Weekly.UsedPercent)
+	}
+	logEntry.Status = codexcontract.ActivationStatusConfirmed
+	logEntry.SkipReason = ""
+	logEntry.ErrorCode = ""
+	logEntry.ErrorMessage = ""
+	logEntry.UpdatedAtMS = nowMS
+
+	// Persist verified quota observation back to quotasnapshot.Service.Write.
+	_ = s.writeVerifiedQuotaSnapshot(ctx, logEntry.RunID, target, policy, logEntry.WorkspaceID, planType, accountEmail, verifyResp, parsed)
+	_ = s.store.UpdateActivationLog(ctx, logEntry)
+	if stepRec != nil {
+		_ = s.store.UpsertTaskStep(ctx, *stepRec)
+	}
+	_ = s.store.UpdateAccountConfirmedAnchor(ctx, snap.ServerID, logEntry.AccountID, windowState, confirmedResetAtMS, nowMS)
+	return logEntry
+}
+
 func (s *Service) verifyAndConfirmActivation(
 	ctx context.Context,
 	snap cpaext.AuthoritySnapshot,
 	logEntry codexcontract.ActivationLog,
-	stepRec codexcontract.TaskStepRecord,
+	stepRec *codexcontract.TaskStepRecord,
 	target cpaext.RoutingTargetDTO,
 	policy codexcontract.AccountPolicy,
 	planType string,
@@ -1300,45 +1391,74 @@ func (s *Service) verifyAndConfirmActivation(
 ) codexcontract.ActivationLog {
 	nowMS := s.now().UTC().UnixMilli()
 	verifyResp, vErr := s.readCodexQuota(ctx, snap, target, logEntry.WorkspaceID)
-	var confirmedResetAtMS int64
 	if vErr == nil {
 		parsed := parseCodexQuotaRead(verifyResp, policy)
-		if parsed.PlanType != "" {
-			planType = parsed.PlanType
+		if hasValidConfirmedFiveHourWindow(parsed, logEntry.CreatedAtMS, nowMS) {
+			return s.applyConfirmedFiveHourWindow(ctx, snap, logEntry, stepRec, target, policy, planType, accountEmail, verifyResp, parsed, nowMS)
 		}
-		if parsed.AccountEmail != "" {
-			accountEmail = parsed.AccountEmail
-		}
+		// Quota read returned without strict 5h window confirmation: keep uncertain for
+		// read-only reconciliation and never write a fake WindowStateActiveConfirmedZero.
 		if parsed.WorkspaceID != "" && logEntry.WorkspaceID == "" {
 			logEntry.WorkspaceID = parsed.WorkspaceID
+		}
+		if parsed.Weekly != nil && parsed.Weekly.UsedPercent != nil {
+			logEntry.WeeklyUsedPercent = cloneFloatPtr(parsed.Weekly.UsedPercent)
 		}
 		if parsed.FiveHour != nil {
 			if parsed.FiveHour.UsedPercent != nil {
 				logEntry.ObservedUsedPercent = cloneFloatPtr(parsed.FiveHour.UsedPercent)
 			}
 			if parsed.FiveHour.ResetAtMS != nil && *parsed.FiveHour.ResetAtMS > 0 {
-				confirmedResetAtMS = *parsed.FiveHour.ResetAtMS
-				logEntry.ObservedResetAtMS = confirmedResetAtMS
-				logEntry.ConfirmedResetAtMS = confirmedResetAtMS
+				logEntry.ObservedResetAtMS = *parsed.FiveHour.ResetAtMS
 			}
 		}
-		if parsed.Weekly != nil && parsed.Weekly.UsedPercent != nil {
-			logEntry.WeeklyUsedPercent = cloneFloatPtr(parsed.Weekly.UsedPercent)
+		switch {
+		case parsed.FiveHour == nil:
+			logEntry.ErrorCode = "diagnostic_succeeded_window_missing"
+			logEntry.ErrorMessage = "diagnostic succeeded but 5h quota window was missing during verification"
+		case parsed.FiveHour.ResetAtMS == nil || *parsed.FiveHour.ResetAtMS <= nowMS:
+			logEntry.ErrorCode = "diagnostic_succeeded_reset_expired"
+			logEntry.ErrorMessage = "diagnostic succeeded but 5h window reset_at_ms was missing or expired"
+		default:
+			logEntry.ErrorCode = "diagnostic_succeeded_window_unconfirmed"
+			logEntry.ErrorMessage = "diagnostic succeeded but 5h window evidence did not match expected activation window"
 		}
-		// 将核验获得的真实观测写回 quotasnapshot.Service.Write（严格区分 complete vs partial）。
-		_ = s.writeVerifiedQuotaSnapshot(ctx, logEntry.RunID, target, policy, logEntry.WorkspaceID, planType, accountEmail, verifyResp, parsed)
+		// If an entire 5h cycle has elapsed and read-only quota verification still
+		// returns no valid locked 5h window, converge to failed so future cycles are
+		// not blocked indefinitely (never re-POSTs).
+		if logEntry.CreatedAtMS > 0 && nowMS-logEntry.CreatedAtMS >= fiveHourMillis {
+			logEntry.Status = codexcontract.ActivationStatusFailed
+			logEntry.WindowState = codexcontract.WindowStateUnknown
+			logEntry.SkipReason = taskStepStatusDiagnosticSucceeded
+			logEntry.ConfirmedResetAtMS = 0
+			logEntry.UpdatedAtMS = nowMS
+			_ = s.store.UpdateActivationLog(ctx, logEntry)
+			if stepRec != nil {
+				_ = s.store.UpsertTaskStep(ctx, *stepRec)
+			}
+			return logEntry
+		}
+	} else {
+		logEntry.ErrorCode = "diagnostic_succeeded_verification_error"
+		logEntry.ErrorMessage = vErr.Error()
 	}
 
-	logEntry.Status = codexcontract.ActivationStatusConfirmed
+	// Keep the record in the read-only uncertain reconciliation queue with the original run_id.
+	logEntry.Status = codexcontract.ActivationStatusUncertain
+	logEntry.WindowState = codexcontract.WindowStateUnknown
+	logEntry.SkipReason = taskStepStatusDiagnosticSucceeded
+	logEntry.ConfirmedResetAtMS = 0
 	logEntry.UpdatedAtMS = nowMS
 	_ = s.store.UpdateActivationLog(ctx, logEntry)
-	_ = s.store.UpsertTaskStep(ctx, stepRec)
-	_ = s.store.UpdateAccountConfirmedAnchor(ctx, snap.ServerID, logEntry.AccountID, codexcontract.WindowStateActiveConfirmedZero, confirmedResetAtMS, nowMS)
+	if stepRec != nil {
+		_ = s.store.UpsertTaskStep(ctx, *stepRec)
+	}
 	return logEntry
 }
 
-// reconcileUncertainLog 仅通过原 run_id 只读查询 GET /v8/management/extensions/diagnostic-runs/:id
-// 与只读 quota-read 完成对账，严禁新生成 run_id 或重新 POST 发送。
+// reconcileUncertainLog reconciles pending uncertain/dispatching activation records
+// strictly via read-only GET /v8/management/extensions/diagnostic-runs/:id and
+// read-only quota-read. It never mints a new run_id or re-POSTs a diagnostic run.
 func (s *Service) reconcileUncertainLog(
 	ctx context.Context,
 	snap cpaext.AuthoritySnapshot,
@@ -1348,11 +1468,52 @@ func (s *Service) reconcileUncertainLog(
 	policy codexcontract.AccountPolicy,
 ) codexcontract.ActivationLog {
 	nowMS := s.now().UTC().UnixMilli()
+	diagnosticAlreadySucceeded := strings.EqualFold(strings.TrimSpace(logEntry.SkipReason), taskStepStatusDiagnosticSucceeded)
+	var (
+		existingStep    codexcontract.TaskStepRecord
+		hasExistingStep bool
+	)
+	if strings.TrimSpace(logEntry.RunID) != "" {
+		if step, th, sErr := s.store.GetTaskStep(ctx, snap.ServerID, logEntry.RunID, logEntry.StepID); sErr == nil && !th && step.RunID != "" {
+			existingStep = step
+			hasExistingStep = true
+			if isDiagnosticSucceededStep(step) {
+				diagnosticAlreadySucceeded = true
+			}
+		}
+	}
+
+	// If diagnostic execution already succeeded and only 5h window confirmation is pending,
+	// verify strictly via read-only quota-read using the shared validator.
+	if diagnosticAlreadySucceeded {
+		stepRec := existingStep
+		if !hasExistingStep {
+			stepRec = codexcontract.TaskStepRecord{
+				ServerID:        snap.ServerID,
+				RunID:           logEntry.RunID,
+				StepID:          logEntry.StepID,
+				TaskKind:        "activation",
+				TargetKind:      "auth",
+				TargetID:        logEntry.AccountID,
+				BindingRev:      target.BindingRev,
+				TemplateVersion: cpaext.DiagnosticTemplateCodexActivationV1,
+				Status:          taskStepStatusDiagnosticSucceeded,
+				StartedAtMS:     logEntry.CreatedAtMS,
+				FinishedAtMS:    logEntry.UpdatedAtMS,
+				UpdatedAtMS:     nowMS,
+			}
+		} else {
+			stepRec.Status = taskStepStatusDiagnosticSucceeded
+			stepRec.UpdatedAtMS = nowMS
+		}
+		return s.verifyAndConfirmActivation(ctx, snap, logEntry, &stepRec, target, policy, policy.PlanType, "")
+	}
+
 	if strings.TrimSpace(logEntry.RunID) != "" {
 		probeIDs := []string{logEntry.RunID}
-		if step, th, sErr := s.store.GetTaskStep(ctx, snap.ServerID, logEntry.RunID, logEntry.StepID); sErr == nil && !th && strings.TrimSpace(step.ResultJSON) != "" {
+		if hasExistingStep && strings.TrimSpace(existingStep.ResultJSON) != "" {
 			var prevDTO cpaext.DiagnosticRunResponseDTO
-			if json.Unmarshal([]byte(step.ResultJSON), &prevDTO) == nil && strings.TrimSpace(prevDTO.ID) != "" && prevDTO.ID != logEntry.RunID {
+			if json.Unmarshal([]byte(existingStep.ResultJSON), &prevDTO) == nil && strings.TrimSpace(prevDTO.ID) != "" && prevDTO.ID != logEntry.RunID {
 				probeIDs = append([]string{strings.TrimSpace(prevDTO.ID)}, probeIDs...)
 			}
 		}
@@ -1374,42 +1535,25 @@ func (s *Service) reconcileUncertainLog(
 				return s.finalizeDiagnosticOutcome(ctx, snap, settings, logEntry, diagResp, target, policy, policy.PlanType, "")
 			}
 			if statusCode != http.StatusNotFound {
-				// 网络抖动仍保持 uncertain，留待下轮继续查原 run_id。
+				// Transient network error: keep uncertain for next read-only check.
 				return logEntry
 			}
 		}
 	}
 
-	// 若 CPA 已重启导致原 run_id 查无记录（404），仅回退只读 quota-read 核验窗口是否已锁定，绝不补发！
+	// If CPA no longer has the original run_id (404, e.g. after restart), fall back
+	// to read-only quota-read using the exact same shared 5h window evidence validator.
 	verifyResp, qErr := s.readCodexQuota(ctx, snap, target, logEntry.WorkspaceID)
 	if qErr != nil {
 		return logEntry
 	}
 	parsed := parseCodexQuotaRead(verifyResp, policy)
-	if parsed.FiveHour != nil && parsed.FiveHour.ResetAtMS != nil && *parsed.FiveHour.ResetAtMS > nowMS {
-		resetAt := *parsed.FiveHour.ResetAtMS
-		used := float64Val(parsed.FiveHour.UsedPercent)
-		expectedReset := logEntry.CreatedAtMS + fiveHourMillis
-		// 已产生用量或重置时刻落在原发送时刻 +5h ±120s 内，确认原调用已生效。
-		if used > 0 || absInt64(resetAt-expectedReset) <= anchorMatchToleranceMS {
-			logEntry.ConfirmedResetAtMS = resetAt
-			logEntry.ObservedResetAtMS = resetAt
-			logEntry.ObservedUsedPercent = cloneFloatPtr(parsed.FiveHour.UsedPercent)
-			if parsed.Weekly != nil && parsed.Weekly.UsedPercent != nil {
-				logEntry.WeeklyUsedPercent = cloneFloatPtr(parsed.Weekly.UsedPercent)
-			}
-			logEntry.Status = codexcontract.ActivationStatusConfirmed
-			logEntry.ErrorCode = ""
-			logEntry.ErrorMessage = ""
-			logEntry.UpdatedAtMS = nowMS
-			_ = s.writeVerifiedQuotaSnapshot(ctx, logEntry.RunID, target, policy, firstNonEmpty(parsed.WorkspaceID, logEntry.WorkspaceID), parsed.PlanType, parsed.AccountEmail, verifyResp, parsed)
-			_ = s.store.UpdateActivationLog(ctx, logEntry)
-			_ = s.store.UpdateAccountConfirmedAnchor(ctx, snap.ServerID, logEntry.AccountID, codexcontract.WindowStateActiveConfirmedZero, resetAt, nowMS)
-			return logEntry
-		}
+	if hasValidConfirmedFiveHourWindow(parsed, logEntry.CreatedAtMS, nowMS) {
+		return s.applyConfirmedFiveHourWindow(ctx, snap, logEntry, nil, target, policy, policy.PlanType, "", verifyResp, parsed, nowMS)
 	}
 
-	// 超过 10 分钟仍查无 run_id 且未观察到锁定窗口，收敛为 failed（不再阻塞后续周期，也不自动补发）。
+	// After 10 minutes with run_id not found and no locked 5h window observed, converge
+	// to failed so subsequent cycles are not permanently blocked (never re-POSTs).
 	if nowMS-logEntry.CreatedAtMS >= int64(10*time.Minute/time.Millisecond) {
 		logEntry.Status = codexcontract.ActivationStatusFailed
 		logEntry.ErrorCode = "reconcile_not_found_unconfirmed"

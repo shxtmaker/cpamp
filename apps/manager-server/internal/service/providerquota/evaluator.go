@@ -518,6 +518,76 @@ func evaluateZhipu(targetKind, targetID string, metrics []QuotaMetricItem, hardB
 	return out
 }
 
+// IsToolOrMCPQuotaMetric reports whether a quota metric represents an
+// independent tool/MCP call quota (such as unit=="calls", coding.tools.*,
+// pool=="tool", or non-model tool scopes like search-prime/web-reader) rather
+// than a shared primary inference credit pool.
+func IsToolOrMCPQuotaMetric(m QuotaMetricItem) bool {
+	if strings.EqualFold(strings.TrimSpace(m.Kind), KindWindow) {
+		return false
+	}
+	pool := strings.ToLower(strings.TrimSpace(m.Pool))
+	if pool == PoolTool || pool == "tools" || pool == "mcp" {
+		return true
+	}
+	unit := strings.ToLower(strings.TrimSpace(m.Unit))
+	if unit == "calls" || unit == "call" || unit == "times" || unit == "invocations" {
+		return true
+	}
+	key := strings.ToLower(strings.TrimSpace(m.Key))
+	if key == "coding.tools" ||
+		strings.HasPrefix(key, "coding.tools.") ||
+		strings.HasPrefix(key, "tools.") ||
+		strings.HasPrefix(key, "tool.") ||
+		strings.HasPrefix(key, "mcp.") ||
+		strings.Contains(key, ".tools.") ||
+		strings.Contains(key, ".tool.") ||
+		strings.Contains(key, ".mcp.") {
+		return true
+	}
+	return hasNonModelToolScope(m.ModelScope)
+}
+
+func hasNonModelToolScope(scope string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(scope))
+	if trimmed == "" || trimmed == "*" || trimmed == "__all__" {
+		return false
+	}
+	for _, part := range strings.Split(trimmed, ",") {
+		token := strings.TrimSpace(part)
+		if token == "" {
+			continue
+		}
+		if token == "search-prime" ||
+			token == "web-reader" ||
+			token == "web_reader" ||
+			token == "web-search" ||
+			token == "web_search" ||
+			token == "zread" ||
+			token == "mcp" ||
+			strings.Contains(token, "search") ||
+			strings.Contains(token, "reader") ||
+			strings.Contains(token, "mcp") ||
+			strings.Contains(token, "tool") {
+			return true
+		}
+	}
+	return false
+}
+
+// ToolConstraintID builds the canonical independent constraint identifier for a
+// tool/MCP quota metric without collapsing it into subscription.credits.
+func ToolConstraintID(key string) string {
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" {
+		return "subscription.tool.quota"
+	}
+	if strings.HasPrefix(strings.ToLower(trimmed), "subscription.tool.") {
+		return trimmed
+	}
+	return "subscription.tool." + trimmed
+}
+
 func evaluateSubscription(
 	targetKind, targetID string,
 	metrics []QuotaMetricItem,
@@ -527,13 +597,47 @@ func evaluateSubscription(
 	recUsedPct *float64,
 	nowMS int64,
 ) []ConstraintVerdict {
-	// 订阅积分真值规则（§4.1）：
-	// 主订阅积分池（pool="primary"）为 0，但存在任一未过期有效加油包（pool="addon"）剩余 > 0 时保持可用！
-	// 同时独立评估滚动窗口（kind="window"），若窗口满载则按独立 window constraint_id 处置。
-	var primarySum, addonSum *big.Rat
-	hasPrimary := false
-	hasActiveAddon := false
+	// Subscription truth table rules:
+	// 1. Only merge shareable inference balances that share the same unit and compatible scope.
+	//    When primary credits are 0, any unexpired shareable add-on pack (>0) with matching
+	//    unit keeps the pool available.
+	// 2. Rolling windows (kind="window") are evaluated independently with their own ConstraintID,
+	//    ModelScope, and ResetAtMS.
+	// 3. Independent tool/MCP call quotas (unit="calls", coding.tools.*, pool="tool", or non-model
+	//    tool ModelScope) are NEVER merged into primarySum and NEVER escalated to ModelScope="*"
+	//    global leases; they preserve their own ConstraintID, ModelScope, and ResetAtMS as
+	//    display-only warnings when exhausted.
+	type poolKey struct {
+		unit  string
+		scope string
+	}
+	type creditPoolAgg struct {
+		primarySum        *big.Rat
+		addonSum          *big.Rat
+		hasPrimary        bool
+		hasAddon          bool
+		hasActiveAddon    bool
+		unlimited         bool
+		earliestResetAtMS *int64
+	}
+	pools := make(map[poolKey]*creditPoolAgg)
+	poolOrder := make([]poolKey, 0, 2)
+	globalActiveAddonByUnit := make(map[string]*big.Rat)
+	globalUnlimitedByUnit := make(map[string]bool)
+
+	getPool := func(unit, scope string) *creditPoolAgg {
+		k := poolKey{unit: unit, scope: scope}
+		agg, ok := pools[k]
+		if !ok {
+			agg = &creditPoolAgg{}
+			pools[k] = agg
+			poolOrder = append(poolOrder, k)
+		}
+		return agg
+	}
+
 	windowVerdicts := make([]ConstraintVerdict, 0)
+	toolVerdicts := make([]ConstraintVerdict, 0)
 
 	for _, m := range metrics {
 		if m.Kind == KindCost {
@@ -543,16 +647,28 @@ func evaluateSubscription(
 			windowVerdicts = append(windowVerdicts, evaluateSingleWindowOrCredit(targetKind, targetID, m, hardBlock, minRem, recRem, maxUsedPct, recUsedPct))
 			continue
 		}
+		if IsToolOrMCPQuotaMetric(m) {
+			toolVerdicts = append(toolVerdicts, evaluateSubscriptionToolMetric(targetKind, targetID, m, minRem, maxUsedPct))
+			continue
+		}
+
+		normUnit := strings.ToLower(strings.TrimSpace(m.Unit))
+		if normUnit == "" {
+			if strings.EqualFold(strings.TrimSpace(m.Kind), KindTokens) {
+				normUnit = "tokens"
+			} else {
+				normUnit = "credits"
+			}
+		}
+		normScope := normalizeModelScope(m.ModelScope)
+
 		if m.Unlimited {
-			return []ConstraintVerdict{{
-				ConstraintID:     "subscription.credits",
-				ModelScope:       "*",
-				EffectTargetKind: targetKind,
-				EffectTargetID:   targetID,
-				Verdict:          VerdictAvailable,
-				RecoveryReady:    true,
-				Reason:           "subscription_unlimited",
-			}}
+			agg := getPool(normUnit, normScope)
+			agg.unlimited = true
+			if normScope == "*" {
+				globalUnlimitedByUnit[normUnit] = true
+			}
+			continue
 		}
 		if m.ExpiresAtMS != nil && *m.ExpiresAtMS > 0 && nowMS > 0 && *m.ExpiresAtMS <= nowMS {
 			continue
@@ -564,50 +680,90 @@ func evaluateSubscription(
 		if err != nil {
 			continue
 		}
-		if m.Pool == PoolAddon {
-			if addonSum == nil {
-				addonSum = DecimalZero()
+
+		agg := getPool(normUnit, normScope)
+		if m.ResetAtMS != nil && *m.ResetAtMS > 0 {
+			if agg.earliestResetAtMS == nil || *m.ResetAtMS < *agg.earliestResetAtMS {
+				v := *m.ResetAtMS
+				agg.earliestResetAtMS = &v
 			}
-			addonSum = DecimalAdd(addonSum, rem)
+		}
+		if strings.EqualFold(strings.TrimSpace(m.Pool), PoolAddon) {
+			agg.hasAddon = true
+			if agg.addonSum == nil {
+				agg.addonSum = DecimalZero()
+			}
+			agg.addonSum = DecimalAdd(agg.addonSum, rem)
 			if rem.Sign() > 0 {
-				hasActiveAddon = true
+				agg.hasActiveAddon = true
+				if normScope == "*" {
+					globalActiveAddonByUnit[normUnit] = DecimalAdd(globalActiveAddonByUnit[normUnit], rem)
+				}
 			}
 		} else {
-			hasPrimary = true
-			if primarySum == nil {
-				primarySum = DecimalZero()
+			agg.hasPrimary = true
+			if agg.primarySum == nil {
+				agg.primarySum = DecimalZero()
 			}
-			primarySum = DecimalAdd(primarySum, rem)
+			agg.primarySum = DecimalAdd(agg.primarySum, rem)
 		}
 	}
 
-	out := make([]ConstraintVerdict, 0, 1+len(windowVerdicts))
-	if hasPrimary || addonSum != nil {
-		combined := DecimalAdd(primarySum, addonSum)
-		// 只要有有效未过期加油包 > 0（即使主池为 0），依然可用！
+	out := make([]ConstraintVerdict, 0, len(poolOrder)+len(windowVerdicts)+len(toolVerdicts))
+	for _, k := range poolOrder {
+		agg := pools[k]
+		cid := "subscription." + k.unit
+		if k.scope != "*" {
+			cid = cid + "." + k.scope
+		}
+		if agg.unlimited || globalUnlimitedByUnit[k.unit] {
+			out = append(out, ConstraintVerdict{
+				ConstraintID:     cid,
+				ModelScope:       k.scope,
+				EffectTargetKind: targetKind,
+				EffectTargetID:   targetID,
+				Verdict:          VerdictAvailable,
+				RecoveryReady:    true,
+				ResetAtMS:        agg.earliestResetAtMS,
+				Reason:           "subscription_unlimited",
+			})
+			continue
+		}
+		if !agg.hasPrimary && !agg.hasAddon {
+			continue
+		}
+		combined := DecimalAdd(agg.primarySum, agg.addonSum)
+		hasActiveAddon := agg.hasActiveAddon
+		if k.scope != "*" && globalActiveAddonByUnit[k.unit] != nil && globalActiveAddonByUnit[k.unit].Sign() > 0 {
+			hasActiveAddon = true
+			combined = DecimalAdd(combined, globalActiveAddonByUnit[k.unit])
+		}
 		if hasActiveAddon || combined.Cmp(minRem) > 0 {
 			out = append(out, ConstraintVerdict{
-				ConstraintID:     "subscription.credits",
-				ModelScope:       "*",
+				ConstraintID:     cid,
+				ModelScope:       k.scope,
 				EffectTargetKind: targetKind,
 				EffectTargetID:   targetID,
 				Verdict:          VerdictAvailable,
 				RecoveryReady:    isRemainingRecovered(combined, minRem, recRem),
+				ResetAtMS:        agg.earliestResetAtMS,
 				Reason:           "subscription_credits_or_addon_available",
 			})
 		} else {
 			out = append(out, ConstraintVerdict{
-				ConstraintID:     "subscription.credits",
-				ModelScope:       "*",
+				ConstraintID:     cid,
+				ModelScope:       k.scope,
 				EffectTargetKind: targetKind,
 				EffectTargetID:   targetID,
 				Verdict:          VerdictExhausted,
 				HardBlock:        hardBlock,
+				ResetAtMS:        agg.earliestResetAtMS,
 				Reason:           "subscription_primary_and_addon_exhausted",
 			})
 		}
 	}
 	out = append(out, windowVerdicts...)
+	out = append(out, toolVerdicts...)
 	if len(out) == 0 {
 		out = append(out, ConstraintVerdict{
 			ConstraintID:     "subscription.credits",
@@ -619,6 +775,87 @@ func evaluateSubscription(
 		})
 	}
 	return out
+}
+
+func evaluateSubscriptionToolMetric(
+	targetKind, targetID string,
+	m QuotaMetricItem,
+	minRem *big.Rat,
+	maxUsedPct float64,
+) ConstraintVerdict {
+	cid := ToolConstraintID(m.Key)
+	toolScope := strings.TrimSpace(m.ModelScope)
+	if toolScope == "" || toolScope == "*" || toolScope == "__all__" {
+		toolScope = firstNonEmptyStr(m.Key, "tool")
+	}
+	if m.Unlimited {
+		return ConstraintVerdict{
+			ConstraintID:     cid,
+			ModelScope:       toolScope,
+			EffectTargetKind: targetKind,
+			EffectTargetID:   targetID,
+			Verdict:          VerdictAvailable,
+			RecoveryReady:    true,
+			ResetAtMS:        m.ResetAtMS,
+			Reason:           "subscription_tool_quota_unlimited",
+		}
+	}
+
+	exhausted := false
+	hasEvidence := false
+	if m.Remaining != nil {
+		if rem, err := ParseDecimal(*m.Remaining); err == nil {
+			hasEvidence = true
+			if rem.Cmp(minRem) <= 0 {
+				exhausted = true
+			}
+		}
+	}
+	if m.UsedPercent != nil {
+		hasEvidence = true
+		if *m.UsedPercent >= maxUsedPct {
+			exhausted = true
+		}
+	}
+	if !hasEvidence && strings.EqualFold(strings.TrimSpace(m.Status), MetricStatusExhausted) {
+		hasEvidence = true
+		exhausted = true
+	}
+
+	if exhausted {
+		// Tool/MCP call limits cannot be proven equivalent to inference model routing scopes;
+		// report as display-only warning and never escalate to a ModelScope="*" global lease.
+		return ConstraintVerdict{
+			ConstraintID:     cid,
+			ModelScope:       toolScope,
+			EffectTargetKind: targetKind,
+			EffectTargetID:   targetID,
+			Verdict:          VerdictDisplayOnly,
+			ResetAtMS:        m.ResetAtMS,
+			Reason:           "subscription_tool_quota_exhausted_display_only",
+		}
+	}
+	if hasEvidence {
+		return ConstraintVerdict{
+			ConstraintID:     cid,
+			ModelScope:       toolScope,
+			EffectTargetKind: targetKind,
+			EffectTargetID:   targetID,
+			Verdict:          VerdictAvailable,
+			RecoveryReady:    true,
+			ResetAtMS:        m.ResetAtMS,
+			Reason:           "subscription_tool_quota_available",
+		}
+	}
+	return ConstraintVerdict{
+		ConstraintID:     cid,
+		ModelScope:       toolScope,
+		EffectTargetKind: targetKind,
+		EffectTargetID:   targetID,
+		Verdict:          VerdictDisplayOnly,
+		ResetAtMS:        m.ResetAtMS,
+		Reason:           "subscription_tool_quota_unknown",
+	}
 }
 
 func evaluateNewAPI(pool, effectKind, targetID string, metrics []QuotaMetricItem, hardBlock bool, minRem, recRem *big.Rat) []ConstraintVerdict {

@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -368,5 +370,152 @@ func TestHTTPHandlerConcurrentSameETagReturns412(t *testing.T) {
 	}
 	if got200 != 1 || got412 != 1 {
 		t.Fatalf("concurrent HTTP same-ETag PUT got 200=%d 412=%d, want 1 and 1", got200, got412)
+	}
+}
+
+func TestHTTPHandlerPreviewRequired428ContractAndRecovery(t *testing.T) {
+	middleware.ReleaseProcessTrialHold()
+	t.Cleanup(middleware.ReleaseProcessTrialHold)
+
+	// Load the shared F07 contract fixture to assert wire parity.
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("failed to resolve current test file path")
+	}
+	fixturePath := filepath.Join(filepath.Dir(thisFile), "..", "..", "..", "..", "..", "..", "tests", "fixtures", "group-policy-preview-vectors.json")
+	rawFixture, err := os.ReadFile(fixturePath)
+	if err != nil {
+		t.Fatalf("read shared preview fixture %s: %v", fixturePath, err)
+	}
+	var fixture struct {
+		Contract struct {
+			Status          int    `json:"status"`
+			Error           string `json:"error"`
+			Code            string `json:"code"`
+			PreviewRequired bool   `json:"preview_required"`
+		} `json:"http_428_preview_required_contract"`
+	}
+	if err := json.Unmarshal(rawFixture, &fixture); err != nil {
+		t.Fatalf("unmarshal shared fixture: %v", err)
+	}
+
+	auth := newStubAuthority()
+	// Start disabled with unbound-policy=deny (F07 exact scenario).
+	auth.policy.GroupRouting.Enabled = false
+	auth.policy.GroupRouting.UnboundPolicy = "deny"
+
+	now := time.Date(2026, 12, 28, 15, 0, 0, 0, time.UTC)
+	routingSvc := svc.New(auth, svc.Options{
+		Clock:      func() time.Time { return now },
+		PreviewTTL: 2 * time.Minute,
+	})
+	router := &extmount.Router{RoutingHandler: NewHandler(routingSvc)}
+
+	serve := func(method, subpath, session, ifMatch, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/control/api/v2/extensions/"+subpath, strings.NewReader(body))
+		if session != "" {
+			req.Header.Set(cpaext.HeaderClientSession, session)
+		}
+		if ifMatch != "" {
+			req.Header.Set("If-Match", ifMatch)
+		}
+		rec := httptest.NewRecorder()
+		router.ServeSubpath(rec, req, subpath, true)
+		return rec
+	}
+
+	nextRouting := auth.policy.GroupRouting
+	nextRouting.Enabled = true
+
+	// 1. PUT without preview_id on disabled+deny -> enabled+deny returns HTTP 428
+	// with structured preview_required: true and code preview_confirmation_required.
+	directBody, _ := json.Marshal(svc.GroupPolicySaveRequest{
+		ETag:           `"etag-1"`,
+		ProviderGroups: auth.policy.ProviderGroups,
+		GroupRouting:   nextRouting,
+	})
+	rec428 := serve(http.MethodPut, "routing/group-policy", "tab-f07", `"etag-1"`, string(directBody))
+	if rec428.Code != fixture.Contract.Status {
+		t.Fatalf("PUT without preview_id status = %d %s, want %d", rec428.Code, rec428.Body.String(), fixture.Contract.Status)
+	}
+	var errPayload map[string]any
+	if err := json.Unmarshal(rec428.Body.Bytes(), &errPayload); err != nil {
+		t.Fatalf("decode 428 body: %v", err)
+	}
+	if errPayload["error"] != fixture.Contract.Error ||
+		errPayload["code"] != fixture.Contract.Code ||
+		errPayload["preview_required"] != fixture.Contract.PreviewRequired {
+		t.Fatalf("428 body = %#v, want error=%q code=%q preview_required=%v",
+			errPayload, fixture.Contract.Error, fixture.Contract.Code, fixture.Contract.PreviewRequired)
+	}
+
+	// 2. Missing If-Match returns HTTP 428 precondition_required WITHOUT preview_required: true.
+	missingIfMatch := serve(http.MethodPut, "routing/group-policy", "tab-f07", "", `{"provider-groups":[],"group-routing":{"enabled":false}}`)
+	if missingIfMatch.Code != http.StatusPreconditionRequired {
+		t.Fatalf("missing If-Match status = %d, want 428", missingIfMatch.Code)
+	}
+	var missingPayload map[string]any
+	if err := json.Unmarshal(missingIfMatch.Body.Bytes(), &missingPayload); err != nil {
+		t.Fatalf("decode missing If-Match body: %v", err)
+	}
+	if missingPayload["code"] != "precondition_required" {
+		t.Fatalf("missing If-Match code = %v, want precondition_required", missingPayload["code"])
+	}
+	if _, hasPreviewFlag := missingPayload["preview_required"]; hasPreviewFlag {
+		t.Fatalf("missing If-Match 428 must not set preview_required, got %#v", missingPayload)
+	}
+
+	// 3. Web catches 428, calls POST /routing/preview -> receives preview_required: true + preview_id.
+	prevBody, _ := json.Marshal(svc.RoutingPreviewRequest{
+		ProviderGroups: auth.policy.ProviderGroups,
+		GroupRouting:   nextRouting,
+	})
+	prevRec := serve(http.MethodPost, "routing/preview", "tab-f07", "", string(prevBody))
+	if prevRec.Code != http.StatusOK {
+		t.Fatalf("POST routing/preview = %d %s", prevRec.Code, prevRec.Body.String())
+	}
+	var prevResp svc.RoutingPreviewResponse
+	if err := json.Unmarshal(prevRec.Body.Bytes(), &prevResp); err != nil || !prevResp.Valid || !prevResp.PreviewRequired || prevResp.PreviewID == "" {
+		t.Fatalf("unexpected preview response: %+v err=%v", prevResp, err)
+	}
+
+	// 4. Advance virtual clock past PreviewTTL -> expired preview_id returns 409 with preview_required: true.
+	now = now.Add(3 * time.Minute)
+	expiredSaveBody, _ := json.Marshal(svc.GroupPolicySaveRequest{
+		ETag:           `"etag-1"`,
+		PreviewID:      prevResp.PreviewID,
+		ProviderGroups: auth.policy.ProviderGroups,
+		GroupRouting:   nextRouting,
+	})
+	expRec := serve(http.MethodPut, "routing/group-policy", "tab-f07", `"etag-1"`, string(expiredSaveBody))
+	if expRec.Code != http.StatusConflict {
+		t.Fatalf("expired preview PUT = %d %s, want 409", expRec.Code, expRec.Body.String())
+	}
+	var expPayload map[string]any
+	if err := json.Unmarshal(expRec.Body.Bytes(), &expPayload); err != nil {
+		t.Fatalf("decode expired preview body: %v", err)
+	}
+	if expPayload["code"] != "preview_expired" || expPayload["preview_required"] != true {
+		t.Fatalf("expired preview body = %#v, want code=preview_expired preview_required=true", expPayload)
+	}
+
+	// 5. Re-preview and retry PUT with fresh preview_id succeeds with 200.
+	prevRec2 := serve(http.MethodPost, "routing/preview", "tab-f07", "", string(prevBody))
+	if prevRec2.Code != http.StatusOK {
+		t.Fatalf("second POST routing/preview = %d %s", prevRec2.Code, prevRec2.Body.String())
+	}
+	var prevResp2 svc.RoutingPreviewResponse
+	if err := json.Unmarshal(prevRec2.Body.Bytes(), &prevResp2); err != nil || prevResp2.PreviewID == "" {
+		t.Fatalf("unexpected second preview response: %+v err=%v", prevResp2, err)
+	}
+	okBody, _ := json.Marshal(svc.GroupPolicySaveRequest{
+		ETag:           `"etag-1"`,
+		PreviewID:      prevResp2.PreviewID,
+		ProviderGroups: auth.policy.ProviderGroups,
+		GroupRouting:   nextRouting,
+	})
+	okRec := serve(http.MethodPut, "routing/group-policy", "tab-f07", `"etag-1"`, string(okBody))
+	if okRec.Code != http.StatusOK || okRec.Header().Get("ETag") != `"etag-2"` {
+		t.Fatalf("confirmed PUT = %d etag=%q body=%s", okRec.Code, okRec.Header().Get("ETag"), okRec.Body.String())
 	}
 }

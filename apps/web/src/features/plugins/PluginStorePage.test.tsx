@@ -233,7 +233,7 @@ describe('PluginStorePage UI preference persistence', () => {
     mocks.list.mockResolvedValue(storeResponse);
     mocks.install.mockReset();
     mocks.getCpampSourceStatus.mockReset();
-    mocks.getCpampSourceStatus.mockResolvedValue(null);
+    mocks.getCpampSourceStatus.mockResolvedValue({ kind: 'unsupported' });
     mocks.setCpampSourceEnabled.mockReset();
     mocks.deletePlugin.mockReset();
     mocks.showNotification.mockReset();
@@ -970,13 +970,16 @@ describe('PluginStorePage UI preference persistence', () => {
 
   it('toggles the CPAMP source directly in managed mode and reloads the store list', async () => {
     mocks.getCpampSourceStatus.mockResolvedValue({
-      mode: 'managed',
-      managed: true,
-      editable: true,
-      preference: true,
-      configured: true,
-      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
-      sourceName: 'CPAMP Plugins Store',
+      kind: 'ok',
+      status: {
+        mode: 'managed',
+        managed: true,
+        editable: true,
+        preference: true,
+        configured: true,
+        sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+        sourceName: 'CPAMP Plugins Store',
+      },
     });
     mocks.setCpampSourceEnabled.mockResolvedValue({
       mode: 'managed',
@@ -1032,13 +1035,16 @@ describe('PluginStorePage UI preference persistence', () => {
 
   it('requires confirmation before mutating external CPA plugin sources', async () => {
     mocks.getCpampSourceStatus.mockResolvedValue({
-      mode: 'external',
-      managed: false,
-      editable: true,
-      preference: false,
-      configured: false,
-      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
-      sourceName: 'CPAMP Plugins Store',
+      kind: 'ok',
+      status: {
+        mode: 'external',
+        managed: false,
+        editable: true,
+        preference: false,
+        configured: false,
+        sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+        sourceName: 'CPAMP Plugins Store',
+      },
     });
     mocks.setCpampSourceEnabled.mockResolvedValue({
       mode: 'external',
@@ -1101,13 +1107,16 @@ describe('PluginStorePage UI preference persistence', () => {
   it('releases the busy lock when a concurrent status refresh supersedes an in-flight PUT', async () => {
     const pendingPut = deferred<unknown>();
     mocks.getCpampSourceStatus.mockResolvedValue({
-      mode: 'managed',
-      managed: true,
-      editable: true,
-      preference: true,
-      configured: true,
-      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
-      sourceName: 'CPAMP Plugins Store',
+      kind: 'ok',
+      status: {
+        mode: 'managed',
+        managed: true,
+        editable: true,
+        preference: true,
+        configured: true,
+        sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+        sourceName: 'CPAMP Plugins Store',
+      },
     });
     mocks.setCpampSourceEnabled.mockImplementation(() => pendingPut.promise);
 
@@ -1170,13 +1179,16 @@ describe('PluginStorePage UI preference persistence', () => {
 
   it('does not dispatch a PUT when the External confirmation resolves after the session is revoked', async () => {
     mocks.getCpampSourceStatus.mockResolvedValue({
-      mode: 'external',
-      managed: false,
-      editable: true,
-      preference: false,
-      configured: false,
-      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
-      sourceName: 'CPAMP Plugins Store',
+      kind: 'ok',
+      status: {
+        mode: 'external',
+        managed: false,
+        editable: true,
+        preference: false,
+        configured: false,
+        sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+        sourceName: 'CPAMP Plugins Store',
+      },
     });
 
     await act(async () => {
@@ -1221,13 +1233,16 @@ describe('PluginStorePage UI preference persistence', () => {
 
   it('surfaces the parsed server error message/code instead of a hardcoded status string', async () => {
     mocks.getCpampSourceStatus.mockResolvedValue({
-      mode: 'external',
-      managed: false,
-      editable: true,
-      preference: false,
-      configured: false,
-      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
-      sourceName: 'CPAMP Plugins Store',
+      kind: 'ok',
+      status: {
+        mode: 'external',
+        managed: false,
+        editable: true,
+        preference: false,
+        configured: false,
+        sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+        sourceName: 'CPAMP Plugins Store',
+      },
     });
     const failure = Object.assign(
       new Error('External CPA must be upgraded before the store source can change'),
@@ -1279,13 +1294,16 @@ describe('PluginStorePage UI preference persistence', () => {
   it('releases the busy lock and clears status when the connection scope changes mid-PUT', async () => {
     const pendingPut = deferred<unknown>();
     mocks.getCpampSourceStatus.mockResolvedValue({
-      mode: 'managed',
-      managed: true,
-      editable: true,
-      preference: true,
-      configured: true,
-      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
-      sourceName: 'CPAMP Plugins Store',
+      kind: 'ok',
+      status: {
+        mode: 'managed',
+        managed: true,
+        editable: true,
+        preference: true,
+        configured: true,
+        sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+        sourceName: 'CPAMP Plugins Store',
+      },
     });
     mocks.setCpampSourceEnabled.mockImplementation(() => pendingPut.promise);
 
@@ -1346,13 +1364,16 @@ describe('PluginStorePage UI preference persistence', () => {
 
   it('does not show the success toast when the PUT resolves without a status payload', async () => {
     mocks.getCpampSourceStatus.mockResolvedValue({
-      mode: 'managed',
-      managed: true,
-      editable: true,
-      preference: true,
-      configured: true,
-      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
-      sourceName: 'CPAMP Plugins Store',
+      kind: 'ok',
+      status: {
+        mode: 'managed',
+        managed: true,
+        editable: true,
+        preference: true,
+        configured: true,
+        sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+        sourceName: 'CPAMP Plugins Store',
+      },
     });
     mocks.setCpampSourceEnabled.mockResolvedValue(null);
 
@@ -1388,14 +1409,17 @@ describe('PluginStorePage UI preference persistence', () => {
 
   it('shows a disabled switch with a hint in private profile mode', async () => {
     mocks.getCpampSourceStatus.mockResolvedValue({
-      mode: 'private',
-      managed: false,
-      editable: false,
-      preference: false,
-      configured: false,
-      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
-      sourceName: 'CPAMP Plugins Store',
-      reason: 'private_profile_unsupported',
+      kind: 'ok',
+      status: {
+        mode: 'private',
+        managed: false,
+        editable: false,
+        preference: false,
+        configured: false,
+        sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+        sourceName: 'CPAMP Plugins Store',
+        reason: 'private_profile_unsupported',
+      },
     });
 
     await act(async () => {
@@ -1425,13 +1449,16 @@ describe('PluginStorePage UI preference persistence', () => {
 
   it('hides the CPAMP source switch when the status is unavailable or not editable outside private mode', async () => {
     mocks.getCpampSourceStatus.mockResolvedValue({
-      mode: 'managed',
-      managed: true,
-      editable: false,
-      preference: false,
-      configured: false,
-      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
-      sourceName: 'CPAMP Plugins Store',
+      kind: 'ok',
+      status: {
+        mode: 'managed',
+        managed: true,
+        editable: false,
+        preference: false,
+        configured: false,
+        sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+        sourceName: 'CPAMP Plugins Store',
+      },
     });
 
     await act(async () => {
@@ -1506,13 +1533,16 @@ describe('PluginStorePage UI preference persistence', () => {
 
     await act(async () => {
       next.resolve({
-        mode: 'managed',
-        managed: true,
-        editable: true,
-        preference: true,
-        configured: true,
-        sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
-        sourceName: 'CPAMP Plugins Store',
+        kind: 'ok',
+        status: {
+          mode: 'managed',
+          managed: true,
+          editable: true,
+          preference: true,
+          configured: true,
+          sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+          sourceName: 'CPAMP Plugins Store',
+        },
       });
       await flushPromises();
     });
@@ -1521,6 +1551,339 @@ describe('PluginStorePage UI preference persistence', () => {
       renderer!.root.findAllByProps({
         'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
       })
+    ).toHaveLength(0);
+  });
+
+  it('S03: invalidates stale in-flight GET started during PUT so late GET cannot revert the toggle', async () => {
+    const pendingPut = deferred<unknown>();
+    const staleGet = deferred<unknown>();
+    const enabledStatus = {
+      mode: 'managed',
+      managed: true,
+      editable: true,
+      preference: true,
+      configured: true,
+      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+      sourceName: 'CPAMP Plugins Store',
+    };
+    const disabledStatus = {
+      ...enabledStatus,
+      preference: false,
+      configured: false,
+    };
+
+    mocks.getCpampSourceStatus
+      .mockResolvedValueOnce({ kind: 'ok', status: enabledStatus })
+      .mockImplementationOnce(() => staleGet.promise);
+    mocks.setCpampSourceEnabled.mockImplementationOnce(() => pendingPut.promise);
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter>
+          <PluginStorePage active />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    const sourceSwitch = renderer!.root.findByProps({
+      'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
+    });
+    expect(sourceSwitch.props.checked).toBe(true);
+
+    // Start PUT to disable the source.
+    await act(async () => {
+      sourceSwitch.props.onChange({ target: { checked: false } });
+      await flushPromises();
+    });
+    expect(mocks.setCpampSourceEnabled).toHaveBeenCalledTimes(1);
+
+    // Tab toggle triggers a GET while PUT is still in flight.
+    await act(async () => {
+      renderer!.update(
+        <MemoryRouter>
+          <PluginStorePage active={false} />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+    await act(async () => {
+      renderer!.update(
+        <MemoryRouter>
+          <PluginStorePage active />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    // PUT succeeds first -> toggle updates to disabled (checked: false).
+    await act(async () => {
+      pendingPut.resolve(disabledStatus);
+      await flushPromises();
+    });
+    const afterPut = renderer!.root.findByProps({
+      'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
+    });
+    expect(afterPut.props.checked).toBe(false);
+    expect(afterPut.props.disabled).toBe(false);
+
+    // Late stale GET resolves with old enabled state -> must be ignored!
+    await act(async () => {
+      staleGet.resolve({ kind: 'ok', status: enabledStatus });
+      await flushPromises();
+    });
+    const afterStaleGet = renderer!.root.findByProps({
+      'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
+    });
+    expect(afterStaleGet.props.checked).toBe(false);
+  });
+
+  it('S03: invalidates earlier GET started before PUT when PUT confirms enabling the source', async () => {
+    const disabledStatus = {
+      mode: 'managed',
+      managed: true,
+      editable: true,
+      preference: false,
+      configured: false,
+      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+      sourceName: 'CPAMP Plugins Store',
+    };
+    const enabledStatus = {
+      ...disabledStatus,
+      preference: true,
+      configured: true,
+    };
+    const staleGet = deferred<unknown>();
+
+    mocks.getCpampSourceStatus
+      .mockResolvedValueOnce({ kind: 'ok', status: disabledStatus })
+      .mockImplementationOnce(() => staleGet.promise);
+    mocks.setCpampSourceEnabled.mockResolvedValueOnce(enabledStatus);
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter>
+          <PluginStorePage active />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    // Trigger an in-flight GET before PUT begins.
+    await act(async () => {
+      renderer!.update(
+        <MemoryRouter>
+          <PluginStorePage active={false} />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+    await act(async () => {
+      renderer!.update(
+        <MemoryRouter>
+          <PluginStorePage active />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    // User toggles switch on -> PUT starts and completes while earlier GET is still pending.
+    const sourceSwitch = renderer!.root.findByProps({
+      'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
+    });
+    await act(async () => {
+      sourceSwitch.props.onChange({ target: { checked: true } });
+      await flushPromises();
+    });
+    expect(
+      renderer!.root.findByProps({
+        'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
+      }).props.checked
+    ).toBe(true);
+
+    // Earlier GET settles with stale disabled state -> must stay enabled.
+    await act(async () => {
+      staleGet.resolve({ kind: 'ok', status: disabledStatus });
+      await flushPromises();
+    });
+    expect(
+      renderer!.root.findByProps({
+        'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
+      }).props.checked
+    ).toBe(true);
+  });
+
+  it('S03: retains last known toggle on 503/network transient errors, supports retry recovery, and hides only on unsupported/unauthorized', async () => {
+    const enabledStatus = {
+      mode: 'managed',
+      managed: true,
+      editable: true,
+      preference: true,
+      configured: true,
+      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+      sourceName: 'CPAMP Plugins Store',
+    };
+    const disabledStatus = {
+      ...enabledStatus,
+      preference: false,
+      configured: false,
+    };
+
+    // 1) Initial load succeeds -> subsequent 503 retains toggle + shows non-blocking retry -> retry recovers.
+    mocks.getCpampSourceStatus
+      .mockResolvedValueOnce({ kind: 'ok', status: enabledStatus })
+      .mockResolvedValueOnce({
+        kind: 'transient_error',
+        message: 'Service Unavailable',
+        status: 503,
+      })
+      .mockResolvedValueOnce({ kind: 'ok', status: disabledStatus })
+      .mockResolvedValueOnce({ kind: 'unauthorized' });
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter>
+          <PluginStorePage active />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+    expect(
+      renderer!.root.findByProps({
+        'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
+      }).props.checked
+    ).toBe(true);
+
+    // Tab revalidation hits 503 -> toggle stays visible & checked, retry control appears.
+    await act(async () => {
+      renderer!.update(
+        <MemoryRouter>
+          <PluginStorePage active={false} />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+    await act(async () => {
+      renderer!.update(
+        <MemoryRouter>
+          <PluginStorePage active />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+    expect(
+      renderer!.root.findByProps({
+        'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
+      }).props.checked
+    ).toBe(true);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'cpamp-source-status-error' })
+    ).toBeTruthy();
+
+    // Clicking retry reloads status, clears error prompt, and updates switch to live state.
+    await act(async () => {
+      renderer!.root
+        .findByProps({ 'data-testid': 'cpamp-source-status-retry' })
+        .props.onClick();
+      await flushPromises();
+    });
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'cpamp-source-status-error' })
+    ).toHaveLength(0);
+    expect(
+      renderer!.root.findByProps({
+        'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
+      }).props.checked
+    ).toBe(false);
+
+    // Unauthorized (401/403) immediately hides the restricted control and shows no retry error.
+    await act(async () => {
+      renderer!.update(
+        <MemoryRouter>
+          <PluginStorePage active={false} />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+    await act(async () => {
+      renderer!.update(
+        <MemoryRouter>
+          <PluginStorePage active />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+    expect(
+      renderer!.root.findAllByProps({
+        'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
+      })
+    ).toHaveLength(0);
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'cpamp-source-status-error' })
+    ).toHaveLength(0);
+
+    await act(async () => {
+      renderer!.unmount();
+    });
+    renderer = undefined;
+
+    // 2) Initial network error does NOT collapse into unsupported; retry recovers the toggle.
+    mocks.getCpampSourceStatus.mockReset();
+    mocks.getCpampSourceStatus
+      .mockResolvedValueOnce({ kind: 'transient_error', message: 'Failed to fetch' })
+      .mockResolvedValueOnce({ kind: 'ok', status: enabledStatus })
+      .mockResolvedValueOnce({ kind: 'unsupported' });
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter>
+          <PluginStorePage active />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'cpamp-source-status-error' })
+    ).toBeTruthy();
+    await act(async () => {
+      renderer!.root
+        .findByProps({ 'data-testid': 'cpamp-source-status-retry' })
+        .props.onClick();
+      await flushPromises();
+    });
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'cpamp-source-status-error' })
+    ).toHaveLength(0);
+    expect(
+      renderer!.root.findByProps({
+        'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
+      }).props.checked
+    ).toBe(true);
+
+    // 3) Unsupported (404/405) hides both toggle and retry prompt cleanly.
+    await act(async () => {
+      renderer!.update(
+        <MemoryRouter>
+          <PluginStorePage active={false} />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+    await act(async () => {
+      renderer!.update(
+        <MemoryRouter>
+          <PluginStorePage active />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+    expect(
+      renderer!.root.findAllByProps({
+        'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
+      })
+    ).toHaveLength(0);
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'cpamp-source-status-error' })
     ).toHaveLength(0);
   });
 });

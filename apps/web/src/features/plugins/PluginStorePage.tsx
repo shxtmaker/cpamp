@@ -586,6 +586,8 @@ export function PluginStorePage({
   const [cpampSourceStatus, setCpampSourceStatus] = useState<PluginStoreSourceStatus | null>(
     null
   );
+  const [cpampSourceError, setCpampSourceError] = useState<string | null>(null);
+  const [cpampSourceLoading, setCpampSourceLoading] = useState(false);
   const [cpampSourceBusy, setCpampSourceBusy] = useState(false);
   const [pageSize, setPageSize] = useState<number>(initialUiState.pageSize);
   const [installingID, setInstallingID] = useState('');
@@ -640,6 +642,7 @@ export function PluginStorePage({
   // status request id so a concurrent `loadCpampSourceStatus` re-read can
   // never orphan `cpampSourceBusy = true`.
   const sourceMutationRequestIdRef = useRef(0);
+  const cpampSourceBusyRef = useRef(false);
   const pollingAbortControllerRef = useRef<AbortController | null>(null);
   const abortActivePolling = useCallback(() => {
     pollingAbortControllerRef.current?.abort();
@@ -651,6 +654,7 @@ export function PluginStorePage({
     listRequestIdRef.current += 1;
     sourceStatusRequestIdRef.current += 1;
     sourceMutationRequestIdRef.current += 1;
+    cpampSourceBusyRef.current = false;
     abortActivePolling();
     // Same as the installed-plugins page: an abandoned install must release the
     // restored connection without letting its late `finally` clear a newer one.
@@ -661,6 +665,8 @@ export function PluginStorePage({
     setInstallingID('');
     setLoading(false);
     setCpampSourceStatus(null);
+    setCpampSourceError(null);
+    setCpampSourceLoading(false);
     setCpampSourceBusy(false);
   }, [abortActivePolling]);
   const connectionScope = `${apiBase}\u0000${managementKey}`;
@@ -732,6 +738,8 @@ export function PluginStorePage({
     const requestId = ++sourceStatusRequestIdRef.current;
     if (!connected || !supportsPlugin || typeof pluginStoreApi.getCpampSourceStatus !== 'function') {
       setCpampSourceStatus(null);
+      setCpampSourceError(null);
+      setCpampSourceLoading(false);
       return;
     }
     // Only a manager_embedded session with the canonical Full Web apiBase may
@@ -739,17 +747,56 @@ export function PluginStorePage({
     // without issuing a request.
     if (sessionMode !== 'manager_embedded') {
       setCpampSourceStatus(null);
+      setCpampSourceError(null);
+      setCpampSourceLoading(false);
       return;
     }
-    const status = await pluginStoreApi.getCpampSourceStatus(requestScope, { sessionMode });
-    if (
-      requestId !== sourceStatusRequestIdRef.current ||
-      operationEpochRef.current !== operationEpoch
-    ) {
-      return;
+    setCpampSourceLoading(true);
+    try {
+      const result = await pluginStoreApi.getCpampSourceStatus(requestScope, { sessionMode });
+      if (
+        requestId !== sourceStatusRequestIdRef.current ||
+        operationEpochRef.current !== operationEpoch
+      ) {
+        return;
+      }
+      if (!result || result.kind === 'unsupported' || result.kind === 'unauthorized') {
+        setCpampSourceStatus(null);
+        setCpampSourceError(null);
+        return;
+      }
+      if (result.kind === 'transient_error') {
+        // Retain the last known toggle snapshot on transient read failures and
+        // expose a non-blocking retry action instead of hiding the control.
+        setCpampSourceError(result.message);
+        return;
+      }
+      setCpampSourceStatus(result.status);
+      setCpampSourceError(null);
+    } catch (err: unknown) {
+      if (
+        requestId !== sourceStatusRequestIdRef.current ||
+        operationEpochRef.current !== operationEpoch
+      ) {
+        return;
+      }
+      setCpampSourceError(
+        getErrorMessage(
+          err,
+          t('plugin_store.cpamp_source_status_failed', {
+            defaultValue: 'Failed to load CPAMP Plugins Store source status',
+          })
+        )
+      );
+    } finally {
+      if (
+        requestId === sourceStatusRequestIdRef.current &&
+        operationEpochRef.current === operationEpoch
+      ) {
+        setCpampSourceLoading(false);
+      }
     }
-    setCpampSourceStatus(status);
-  }, [connected, operationEpoch, requestScope, sessionMode, supportsPlugin]);
+  }, [connected, operationEpoch, requestScope, sessionMode, supportsPlugin, t]);
 
   useHeaderRefresh(loadStore, active && connected && supportsPlugin);
 
@@ -1196,8 +1243,12 @@ export function PluginStorePage({
       // An External confirmation modal can stay open while the session is
       // revoked or replaced; its late `onConfirm` must not dispatch a PUT.
       if (!canContinueOperation()) return;
-      if (cpampSourceBusy) return;
+      if (cpampSourceBusyRef.current) return;
+      cpampSourceBusyRef.current = true;
       setCpampSourceBusy(true);
+      // Invalidate any earlier in-flight GET before dispatching PUT.
+      sourceStatusRequestIdRef.current += 1;
+      setCpampSourceLoading(false);
       const mutationRequestId = ++sourceMutationRequestIdRef.current;
       try {
         const nextStatus = await pluginStoreApi.setCpampSourceEnabled(
@@ -1211,7 +1262,14 @@ export function PluginStorePage({
         ) {
           return;
         }
-        if (nextStatus) setCpampSourceStatus(nextStatus);
+        // Invalidate any GET that started while PUT was in flight so its late
+        // response cannot revert the confirmed mutation result.
+        sourceStatusRequestIdRef.current += 1;
+        setCpampSourceLoading(false);
+        if (nextStatus) {
+          setCpampSourceStatus(nextStatus);
+          setCpampSourceError(null);
+        }
         await loadStore();
         if (
           mutationRequestId !== sourceMutationRequestIdRef.current ||
@@ -1229,6 +1287,13 @@ export function PluginStorePage({
         ) {
           return;
         }
+        const status = getErrorStatus(err);
+        if (status === 401 || status === 403) {
+          sourceStatusRequestIdRef.current += 1;
+          setCpampSourceStatus(null);
+          setCpampSourceError(null);
+          setCpampSourceLoading(false);
+        }
         // Prefer the parsed server message/code (e.g. the structured 409
         // `external_cpa_version_unsupported`) over a hardcoded status string.
         const failureMessage =
@@ -1242,13 +1307,13 @@ export function PluginStorePage({
         );
       } finally {
         if (mutationRequestId === sourceMutationRequestIdRef.current) {
+          cpampSourceBusyRef.current = false;
           setCpampSourceBusy(false);
         }
       }
     },
     [
       canContinueOperation,
-      cpampSourceBusy,
       loadStore,
       requestScope,
       sessionMode,
@@ -1763,20 +1828,43 @@ export function PluginStorePage({
               </div>
             ) : null}
             {cpampSourceStatus && cpampSourceStatus.editable === true ? (
-              <ToggleSwitch
-                className={styles.sourceSwitch}
-                size="sm"
-                checked={cpampSourceStatus.configured === true}
-                onChange={handleCpampSourceToggle}
-                disabled={cpampSourceBusy || !canOperate}
-                label={t('plugin_store.cpamp_source_switch_label')}
-                ariaLabel={t('plugin_store.cpamp_source_switch_label')}
-                title={t(
-                  cpampSourceStatus.configured === true
-                    ? 'plugin_store.cpamp_source_switch_disable_title'
-                    : 'plugin_store.cpamp_source_switch_enable_title'
-                )}
-              />
+              <span className={styles.sourceSwitchHint}>
+                <ToggleSwitch
+                  className={styles.sourceSwitch}
+                  size="sm"
+                  checked={cpampSourceStatus.configured === true}
+                  onChange={handleCpampSourceToggle}
+                  disabled={cpampSourceBusy || !canOperate}
+                  label={t('plugin_store.cpamp_source_switch_label')}
+                  ariaLabel={t('plugin_store.cpamp_source_switch_label')}
+                  title={t(
+                    cpampSourceStatus.configured === true
+                      ? 'plugin_store.cpamp_source_switch_disable_title'
+                      : 'plugin_store.cpamp_source_switch_enable_title'
+                  )}
+                />
+                {cpampSourceError ? (
+                  <span
+                    className={styles.sourceSwitchHintText}
+                    data-testid="cpamp-source-status-error"
+                    title={cpampSourceError}
+                  >
+                    {t('plugin_store.cpamp_source_status_stale', {
+                      defaultValue: 'Status refresh failed',
+                    })}
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => void loadCpampSourceStatus()}
+                      loading={cpampSourceLoading}
+                      disabled={cpampSourceLoading || cpampSourceBusy}
+                      data-testid="cpamp-source-status-retry"
+                    >
+                      {t('plugin_store.retry')}
+                    </Button>
+                  </span>
+                ) : null}
+              </span>
             ) : cpampSourceStatus &&
               cpampSourceStatus.editable === false &&
               cpampSourceStatus.mode === 'private' ? (
@@ -1795,6 +1883,49 @@ export function PluginStorePage({
                 <span className={styles.sourceSwitchHintText}>
                   {t('plugin_store.cpamp_source_private_unavailable')}
                 </span>
+                {cpampSourceError ? (
+                  <span
+                    className={styles.sourceSwitchHintText}
+                    data-testid="cpamp-source-status-error"
+                    title={cpampSourceError}
+                  >
+                    {t('plugin_store.cpamp_source_status_stale', {
+                      defaultValue: 'Status refresh failed',
+                    })}
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => void loadCpampSourceStatus()}
+                      loading={cpampSourceLoading}
+                      disabled={cpampSourceLoading || cpampSourceBusy}
+                      data-testid="cpamp-source-status-retry"
+                    >
+                      {t('plugin_store.retry')}
+                    </Button>
+                  </span>
+                ) : null}
+              </span>
+            ) : cpampSourceError ? (
+              <span
+                className={styles.sourceSwitchHint}
+                data-testid="cpamp-source-status-error"
+                title={cpampSourceError}
+              >
+                <span className={styles.sourceSwitchHintText}>
+                  {t('plugin_store.cpamp_source_status_failed', {
+                    defaultValue: 'Failed to load CPAMP Plugins Store source status',
+                  })}
+                </span>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => void loadCpampSourceStatus()}
+                  loading={cpampSourceLoading}
+                  disabled={cpampSourceLoading || cpampSourceBusy}
+                  data-testid="cpamp-source-status-retry"
+                >
+                  {t('plugin_store.retry')}
+                </Button>
               </span>
             ) : null}
             {data ? (

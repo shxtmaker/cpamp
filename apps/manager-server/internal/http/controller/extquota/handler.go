@@ -66,13 +66,14 @@ type QuotaRefreshRequest struct {
 	} `json:"targets,omitempty"`
 }
 
-// QuotaSecretUpsertRequest 对应 PUT/POST /api/v2/extensions/quotas/secrets 请求体。
+// QuotaSecretUpsertRequest corresponds to PUT/POST /api/v2/extensions/quotas/secrets.
 type QuotaSecretUpsertRequest struct {
 	SecretRefID string `json:"secret_ref_id,omitempty"`
 	TargetID    string `json:"target_id"`
 	Source      string `json:"source"`
 	Secret      string `json:"secret,omitempty"`
 	Value       string `json:"value,omitempty"`
+	Staged      bool   `json:"staged,omitempty"`
 }
 
 // QuotaSecretDeleteRequest 对应 DELETE /api/v2/extensions/quotas/secrets 可选请求体。
@@ -287,7 +288,18 @@ func (h *Handler) handleQuotasConfig(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		items, err := h.service.ListConfigs(r.Context())
+		q := r.URL.Query()
+		targetKind := strings.TrimSpace(q.Get("target_kind"))
+		targetID := strings.TrimSpace(q.Get("target_id"))
+		var (
+			items []providerquota.ProviderQuotaConfig
+			err   error
+		)
+		if targetKind != "" || targetID != "" {
+			items, err = h.service.ListConfigsForTarget(r.Context(), targetKind, targetID)
+		} else {
+			items, err = h.service.ListConfigs(r.Context())
+		}
 		if errors.Is(err, repoext.ErrTrialHoldUninitialized) {
 			writeJSON(w, http.StatusOK, map[string]any{
 				"status": cpaext.TrialHoldUninitializedStatus,
@@ -320,7 +332,7 @@ func (h *Handler) handleQuotasConfig(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON payload")
 			return
 		}
-		saved, fenceRes, err := h.service.SaveConfig(r.Context(), cfg, clientSession(r))
+		saveRes, err := h.service.SaveConfigDetailed(r.Context(), cfg, clientSession(r))
 		if err != nil {
 			if errors.Is(err, repoext.ErrWriteFrozen) {
 				writeTrialHold503(w)
@@ -334,11 +346,15 @@ func (h *Handler) handleQuotasConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		resp := map[string]any{
-			"status": "ok",
-			"config": saved,
+			"status":        "ok",
+			"config":        saveRes.Config,
+			"fence_pending": saveRes.FencePending,
 		}
-		if fenceRes != nil {
-			resp["fence"] = fenceRes
+		if saveRes.Fence != nil {
+			resp["fence"] = saveRes.Fence
+		}
+		if len(saveRes.DisabledConfigs) > 0 {
+			resp["disabled_configs"] = saveRes.DisabledConfigs
 		}
 		writeJSON(w, http.StatusOK, resp)
 
@@ -468,7 +484,7 @@ func (h *Handler) handleQuotasSecrets(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusUnprocessableEntity, "invalid_secret_request", "source and non-empty secret are required")
 			return
 		}
-		meta, err := h.service.SaveSecret(r.Context(), req.TargetID, req.Source, req.SecretRefID, plaintext, clientSession(r))
+		meta, err := h.service.SaveSecretWithOptions(r.Context(), req.TargetID, req.Source, req.SecretRefID, plaintext, req.Staged, clientSession(r))
 		if err != nil {
 			if errors.Is(err, repoext.ErrWriteFrozen) {
 				writeTrialHold503(w)

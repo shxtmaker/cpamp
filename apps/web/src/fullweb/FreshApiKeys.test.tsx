@@ -3,8 +3,14 @@ import { StrictMode, type ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FreshApiKeys } from './FreshApiKeys';
 import { createPublicApiClient, PublicApiError, type PublicApiClient } from './publicApi';
-import { fullWebText as t } from '../i18n/fullweb';
-import { keyWorkspaceText as k } from '../i18n/freshKeyWorkspace';
+import { fullWebLanguage, fullWebText as t, setFullWebLanguage } from '../i18n/fullweb';
+import {
+  formatKeyModelsSummaryLine,
+  formatKeyOtherModelsSummary,
+  formatKeySortFieldCalls,
+  formatKeyUsageColumnHeader,
+  keyWorkspaceText as k,
+} from '../i18n/freshKeyWorkspace';
 import { externalWorkspaceText as x } from '../i18n/freshExternal';
 import { DropdownMenu } from '../components/ui/DropdownMenu';
 import { FRESH_API_KEYS_UI_STORAGE_KEY } from './freshApiKeysUiState';
@@ -56,6 +62,7 @@ vi.mock('../components/ui/Drawer', () => ({
           <div>{title}</div>
           <button
             type="button"
+            data-testid="details-drawer-close"
             aria-label={closeLabel || 'common.close'}
             disabled={closeDisabled}
             onClick={() => {
@@ -101,8 +108,11 @@ function withIdleKeyOperation(transport: typeof fetch) {
 
 describe('Fresh client key persistence UI', () => {
   let renderer: ReactTestRenderer;
+  let previousLanguage = 'en';
   const unauthorized = vi.fn();
   beforeEach(() => {
+    previousLanguage = fullWebLanguage();
+    setFullWebLanguage('en');
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     unauthorized.mockClear();
     vi.stubGlobal('window', { location: new URL('https://manager.example/console') });
@@ -123,6 +133,7 @@ describe('Fresh client key persistence UI', () => {
   });
   afterEach(async () => {
     if (renderer) await act(async () => renderer.unmount());
+    setFullWebLanguage(previousLanguage);
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
@@ -133,10 +144,13 @@ describe('Fresh client key persistence UI', () => {
     if (!node || typeof node !== 'object' || !('children' in node)) return '';
     return readText((node as ReactTestInstance).children);
   };
-  const button = (text: string) =>
-    renderer.root
-      .findAllByType('button')
-      .find((item) => item.props['aria-label'] === text || readText(item.props.children) === text)!;
+  const button = (text: string) => {
+    const buttons = renderer.root.findAllByType('button');
+    return (
+      buttons.find((item) => item.props['aria-label'] === text) ??
+      buttons.find((item) => readText(item.props.children) === text)!
+    );
+  };
   async function mount(
     fetchMock: ReturnType<typeof vi.fn<typeof fetch>>,
     onCreationPending = vi.fn(),
@@ -200,11 +214,22 @@ describe('Fresh client key persistence UI', () => {
       );
       return;
     }
+    if (text === t('keysCloseDetails')) {
+      const drawerClose = renderer.root.findAllByProps({ 'data-testid': 'details-drawer-close' });
+      if (drawerClose.length > 0) {
+        await act(async () => drawerClose[0].props.onClick());
+        return;
+      }
+    }
     await act(async () => button(text).props.onClick());
   }
   async function openCreate() {
-    if (!renderer.root.findAllByType('form').length)
-      await act(async () => button(t('keysCreate')).props.onClick());
+    if (!renderer.root.findAllByType('form').length) {
+      const createTrigger =
+        renderer.root.findAllByProps({ 'data-testid': 'key-create-open' })[0] ??
+        button(t('keysCreate'));
+      await act(async () => createTrigger.props.onClick());
+    }
   }
   async function setCreateName(value: string) {
     await openCreate();
@@ -1009,7 +1034,7 @@ describe('Fresh client key persistence UI', () => {
     ).toHaveLength(0);
     expect(view()).toContain('claude-sonnet-4-5');
     expect(readText(rowNode)).toContain('+1');
-    expect(readText(rowNode)).toContain('3 models');
+    expect(readText(rowNode)).toContain(formatKeyModelsSummaryLine(3));
     expect(readText(rowNode)).not.toContain('12 / 6');
     expect(readText(rowNode)).toContain('gemini-2.5-pro');
 
@@ -1022,9 +1047,9 @@ describe('Fresh client key persistence UI', () => {
     const modelsPopover = renderer.root.findByProps({
       'data-testid': `key-models-popover-${key.id}`,
     });
-    expect(readText(modelsPopover)).toContain('12 calls');
+    expect(readText(modelsPopover)).toContain(`12 ${k('callsUnit')}`);
     expect(readText(modelsPopover)).toContain('$1.10');
-    expect(readText(modelsPopover)).toContain('6 calls');
+    expect(readText(modelsPopover)).toContain(`6 ${k('callsUnit')}`);
 
     // Usage cell renders credential-style 2x2 history metrics (requests, tokens, cost, success rate)
     const usageNode = renderer.root.findByProps({ 'data-testid': 'key-usage-' + key.id });
@@ -4261,7 +4286,7 @@ describe('Fresh client key persistence UI', () => {
     });
 
     await mount(fetchMock);
-    expect(view()).toContain('Usage (24h)');
+    expect(view()).toContain(formatKeyUsageColumnHeader('24h'));
 
     // Switch to 7d window -> requests bounded from_ms/to_ms query and updates header + values
     await act(async () => {
@@ -4272,7 +4297,7 @@ describe('Fresh client key persistence UI', () => {
     expect(requestedUrls.some((u) => /\/api-keys\/usage-summary\?from_ms=\d+&to_ms=\d+$/.test(u))).toBe(
       true
     );
-    expect(view()).toContain('Usage (7d)');
+    expect(view()).toContain(formatKeyUsageColumnHeader('7d'));
     expect(
       readText(renderer.root.findByProps({ 'data-testid': `key-usage-${keyHigh.id}` }))
     ).toContain('$8.75');
@@ -4379,7 +4404,7 @@ describe('Fresh client key persistence UI', () => {
     await act(async () => {
       renderer.root.findByProps({ 'data-testid': 'key-list-usage-window-7d' }).props.onClick();
     });
-    expect(view()).toContain('Usage (7d)');
+    expect(view()).toContain(formatKeyUsageColumnHeader('7d'));
     expect(
       readText(renderer.root.findByProps({ 'data-testid': `key-usage-${trackedKey.id}` }))
     ).not.toContain('$1.25');
@@ -4398,8 +4423,8 @@ describe('Fresh client key persistence UI', () => {
     const sortOptions = renderer.root
       .findAllByProps({ role: 'option' })
       .map((node) => node.props.children);
-    expect(sortOptions).toContain('Calls (7d)');
-    expect(sortOptions).not.toContain('Calls (24h)');
+    expect(sortOptions).toContain(formatKeySortFieldCalls('7d'));
+    expect(sortOptions).not.toContain(formatKeySortFieldCalls('24h'));
 
     // Resolve 7d summary and confirm new metrics appear.
     await act(async () => {
@@ -4436,7 +4461,7 @@ describe('Fresh client key persistence UI', () => {
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(view()).toContain('Usage (30d)');
+    expect(view()).toContain(formatKeyUsageColumnHeader('30d'));
     expect(
       readText(renderer.root.findByProps({ 'data-testid': `key-usage-${trackedKey.id}` }))
     ).not.toContain('$8.75');
@@ -4765,7 +4790,9 @@ describe('Fresh client key persistence UI', () => {
     expect(pcts).toEqual([34, 33, 33]);
     expect(pcts.reduce((sum, n) => sum + n, 0)).toBeLessThanOrEqual(100);
     const cardModelsText = readText(cardModelsSection);
-    expect(cardModelsText).toContain('1 other model · 5 calls');
+    expect(cardModelsText).toContain(
+      formatKeyOtherModelsSummary({ count: 1, callsText: `5 ${k('callsUnit')}` })
+    );
     expect(cardModelsText).not.toContain('≥');
     expect(cardModelsText).not.toContain('(0%)');
   });
@@ -4931,7 +4958,9 @@ describe('Fresh client key persistence UI', () => {
       'data-testid': `key-card-models-${cardKey.id}`,
     });
     const cardModelsText = readText(cardModelsSection);
-    expect(cardModelsText).toContain('1 other model · 5 calls');
+    expect(cardModelsText).toContain(
+      formatKeyOtherModelsSummary({ count: 1, callsText: `5 ${k('callsUnit')}` })
+    );
     expect(cardModelsText).not.toContain('<$0.01');
     expect(cardModelsText).not.toContain('(0%)');
 
@@ -6636,9 +6665,12 @@ describe('Fresh client key persistence UI', () => {
 
 describe('External unmanaged key adopt', () => {
   let renderer: ReactTestRenderer;
+  let previousLanguage = 'en';
   const unauthorized = vi.fn();
 
   beforeEach(() => {
+    previousLanguage = fullWebLanguage();
+    setFullWebLanguage('en');
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     unauthorized.mockClear();
     vi.stubGlobal('window', { location: new URL('https://manager.example/console') });
@@ -6652,6 +6684,7 @@ describe('External unmanaged key adopt', () => {
 
   afterEach(async () => {
     if (renderer) await act(async () => renderer.unmount());
+    setFullWebLanguage(previousLanguage);
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
@@ -7305,4 +7338,348 @@ describe('External unmanaged key adopt', () => {
     expect(instanceText(pageErr)).toContain(k('adoptConflictError'));
     expect(fetchMock.pendingCalls[fetchMock.pendingCalls.length - 1]).toBe(false);
   });
+});
+
+describe('Fresh client key localization parity (ZH and EN)', () => {
+  let renderer: ReactTestRenderer | undefined;
+  let previousLanguage = 'en';
+
+  beforeEach(() => {
+    previousLanguage = fullWebLanguage();
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    vi.stubGlobal('window', { location: new URL('https://manager.example/console') });
+    vi.stubGlobal('crypto', { getRandomValues: (bytes: Uint8Array) => bytes.fill(0xbb) });
+    vi.stubGlobal('navigator', {
+      clipboard: { writeText: vi.fn().mockResolvedValue(undefined) },
+    });
+    vi.stubGlobal('localStorage', {
+      setItem: vi.fn(() => {
+        throw new Error('forbidden');
+      }),
+    });
+    vi.stubGlobal('sessionStorage', {
+      setItem: vi.fn(() => {
+        throw new Error('forbidden');
+      }),
+    });
+  });
+
+  afterEach(async () => {
+    if (renderer) {
+      await act(async () => renderer!.unmount());
+      renderer = undefined;
+    }
+    setFullWebLanguage(previousLanguage);
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  const readText = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (Array.isArray(node)) return node.map(readText).join('');
+    if (!node || typeof node !== 'object' || !('children' in node)) return '';
+    return readText((node as ReactTestInstance).children);
+  };
+
+  it.each([
+    {
+      language: 'en' as const,
+      expectedHeaders: { '24h': 'Usage (24h)', '7d': 'Usage (7d)', '30d': 'Usage (30d)' },
+      expectedSortCalls: { '24h': 'Calls (24h)', '7d': 'Calls (7d)', '30d': 'Calls (30d)' },
+      singleModelLabel: '1 model',
+      multiModelLabel: '3 models',
+      otherSingleLabel: '1 other model · 5 calls',
+      otherMultiLabel: '2 other models · 5 calls',
+    },
+    {
+      language: 'zh-CN' as const,
+      expectedHeaders: { '24h': '用量 (24h)', '7d': '用量 (7d)', '30d': '用量 (30d)' },
+      expectedSortCalls: { '24h': '24h 调用', '7d': '7d 调用', '30d': '30d 调用' },
+      singleModelLabel: '共 1 个模型',
+      multiModelLabel: '共 3 个模型',
+      otherSingleLabel: '其余 1 个模型 · 5 次',
+      otherMultiLabel: '其余 2 个模型 · 5 次',
+    },
+  ])(
+    'aligns 24h/7d/30d headers, sort labels, and model singular/plural forms in $language',
+    async ({
+      language,
+      expectedHeaders,
+      expectedSortCalls,
+      singleModelLabel,
+      multiModelLabel,
+      otherSingleLabel,
+      otherMultiLabel,
+    }) => {
+      setFullWebLanguage(language);
+
+      // Static dictionary entries align with dynamic 24h formatters in both locales.
+      expect(k('usageColumn')).toBe(expectedHeaders['24h']);
+      expect(k('usageShortColumn')).toBe(expectedHeaders['24h']);
+      expect(k('sortFieldCalls24h')).toBe(expectedSortCalls['24h']);
+      expect(formatKeyUsageColumnHeader('24h')).toBe(expectedHeaders['24h']);
+      expect(formatKeyUsageColumnHeader('7d')).toBe(expectedHeaders['7d']);
+      expect(formatKeyUsageColumnHeader('30d')).toBe(expectedHeaders['30d']);
+      expect(formatKeySortFieldCalls('24h')).toBe(expectedSortCalls['24h']);
+      expect(formatKeySortFieldCalls('7d')).toBe(expectedSortCalls['7d']);
+      expect(formatKeySortFieldCalls('30d')).toBe(expectedSortCalls['30d']);
+      expect(formatKeyModelsSummaryLine(1)).toBe(singleModelLabel);
+      expect(formatKeyModelsSummaryLine(3)).toBe(multiModelLabel);
+      expect(
+        formatKeyOtherModelsSummary({ count: 1, callsText: `5 ${k('callsUnit')}` })
+      ).toBe(otherSingleLabel);
+      expect(
+        formatKeyOtherModelsSummary({ count: 2, callsText: `5 ${k('callsUnit')}` })
+      ).toBe(otherMultiLabel);
+
+      const singleModelKey = {
+        ...key,
+        id: '1'.repeat(32),
+        requestId: '2'.repeat(32),
+        name: 'Single Model Key',
+        runtimeState: 'effective_observed' as const,
+      };
+      const multiModelKey = {
+        ...key,
+        id: '3'.repeat(32),
+        requestId: '4'.repeat(32),
+        name: 'Multi Model Key',
+        runtimeState: 'effective_observed' as const,
+      };
+      const now = Date.now();
+      const fetchMock = vi.fn<typeof fetch>((input) => {
+        const url = String(input);
+        if (url.includes('/api-keys/usage-summary')) {
+          return Promise.resolve(
+            Response.json({
+              fromMs: now - 86_400_000,
+              toMs: now,
+              coverage: { state: 'complete', reason: 'observed' },
+              items: [
+                {
+                  keyId: singleModelKey.id,
+                  calls: 4,
+                  success: 4,
+                  failure: 0,
+                  totalTokens: 5_000,
+                  estimatedCostUsd: 0.2,
+                  modelCount: 1,
+                  topModels: [{ model: 'gpt-4o', calls: 4, estimatedCostUsd: 0.2 }],
+                  lastUsedAtMs: now - 500,
+                  coverage: { state: 'complete', reason: 'observed' },
+                },
+                {
+                  keyId: multiModelKey.id,
+                  calls: 35,
+                  success: 35,
+                  failure: 0,
+                  totalTokens: 40_000,
+                  estimatedCostUsd: 0.6,
+                  modelCount: 4,
+                  topModels: [
+                    { model: 'model-a', calls: 10, estimatedCostUsd: 0.3 },
+                    { model: 'model-b', calls: 10, estimatedCostUsd: 0.2 },
+                    { model: 'model-c', calls: 10, estimatedCostUsd: 0.1 },
+                  ],
+                  lastUsedAtMs: now - 300,
+                  coverage: { state: 'complete', reason: 'observed' },
+                },
+              ],
+            })
+          );
+        }
+        if (url.endsWith('/api-keys/access-info')) {
+          return Promise.resolve(
+            Response.json({
+              mode: 'new_managed',
+              managementBasePath: '/console',
+              inferenceBasePath: '/api',
+              protocols: [],
+              ready: true,
+            })
+          );
+        }
+        if (url.endsWith('/api-keys')) {
+          return Promise.resolve(
+            Response.json({
+              keys: [singleModelKey, multiModelKey],
+              gatewayPending: false,
+              revocationAvailable: true,
+            })
+          );
+        }
+        return Promise.resolve(Response.json({}));
+      });
+
+      await act(async () => {
+        renderer = create(
+          <FreshApiKeys
+            client={createPublicApiClient(() => context, fetchMock)}
+            credential="admin-test-only"
+            onUnauthorized={vi.fn()}
+            onCreationPending={vi.fn()}
+          />
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(JSON.stringify(renderer!.toJSON())).toContain(expectedHeaders['24h']);
+      expect(
+        readText(renderer!.root.findByProps({ 'data-testid': `key-row-${singleModelKey.id}` }))
+      ).toContain(singleModelLabel);
+
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-testid': 'key-list-usage-window-7d' }).props.onClick();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(JSON.stringify(renderer!.toJSON())).toContain(expectedHeaders['7d']);
+
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'aria-label': `${k('sortLabel')}: ${k('sortFieldCreated')}` })
+          .props.onClick();
+      });
+      const sort7dOptions = renderer!.root
+        .findAllByProps({ role: 'option' })
+        .map((node) => node.props.children);
+      expect(sort7dOptions).toContain(expectedSortCalls['7d']);
+
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-testid': 'key-list-usage-window-30d' }).props.onClick();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(JSON.stringify(renderer!.toJSON())).toContain(expectedHeaders['30d']);
+
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-testid': 'key-view-cards' }).props.onClick();
+      });
+      expect(
+        readText(renderer!.root.findByProps({ 'data-testid': `key-card-models-${multiModelKey.id}` }))
+      ).toContain(otherSingleLabel);
+    }
+  );
+
+  it.each(['en', 'zh-CN'] as const)(
+    'reopens recovery modal and invokes rebind cleanly after dismissing external blocker in %s',
+    async (language) => {
+      setFullWebLanguage(language);
+
+      const persistedBlocked = {
+        ...key,
+        id: '7'.repeat(32),
+        requestId: key.requestId,
+        name: '',
+        runtimeState: 'not_applied' as const,
+        effectCode: 'external_management_key_rejected',
+      };
+      const onRebind = vi.fn();
+      const fetchMock = vi.fn<typeof fetch>((input, init) => {
+        const url = String(input);
+        if (url.endsWith('/api-keys') && (!init?.method || init.method === 'GET')) {
+          return Promise.resolve(
+            Response.json({ keys: [], gatewayPending: false, revocationAvailable: true })
+          );
+        }
+        if (url.endsWith('/api-keys') && init?.method === 'POST') {
+          return Promise.resolve(
+            Response.json(
+              {
+                code: 'external_management_key_rejected',
+                detail: 'client_forbidden',
+                key: persistedBlocked,
+              },
+              { status: 409 }
+            )
+          );
+        }
+        if (url.endsWith('/api-keys/' + persistedBlocked.id)) {
+          return Promise.resolve(Response.json(persistedBlocked));
+        }
+        if (url.endsWith('/api-keys/' + persistedBlocked.id + '/usage')) {
+          return Promise.resolve(
+            Response.json({
+              keyId: persistedBlocked.id,
+              fromMs: 1,
+              toMs: 2,
+              coverage: { state: 'unknown', reason: 'usage_read_failed' },
+              totals: null,
+              series: [],
+            })
+          );
+        }
+        if (url.endsWith('/api-keys/usage-summary')) {
+          return Promise.resolve(
+            Response.json({
+              fromMs: 1,
+              toMs: 2,
+              coverage: { state: 'unknown', reason: 'usage_read_failed' },
+              items: [],
+            })
+          );
+        }
+        if (url.endsWith('/api-keys/access-info')) {
+          return Promise.resolve(
+            Response.json({
+              mode: 'connect_external',
+              managementBasePath: '/console',
+              inferenceBasePath: '/api',
+              protocols: [],
+              ready: true,
+            })
+          );
+        }
+        return Promise.reject(new Error('unexpected ' + url));
+      });
+
+      const client = createPublicApiClient(() => context, withIdleKeyOperation(fetchMock));
+      await act(async () => {
+        renderer = create(
+          <FreshApiKeys
+            client={client}
+            credential="admin-test-only"
+            onUnauthorized={vi.fn()}
+            onCreationPending={vi.fn()}
+            onRebind={onRebind}
+          />
+        );
+      });
+
+      const openAndSubmitCreate = async () => {
+        await act(async () => {
+          renderer!.root.findByProps({ 'data-testid': 'key-create-open' }).props.onClick();
+        });
+        await act(async () => {
+          renderer!.root.findByType('form').props.onSubmit({ preventDefault: vi.fn() });
+        });
+      };
+
+      await openAndSubmitCreate();
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-testid': 'dismiss-create-recovery' }).props.onClick();
+      });
+
+      // Open details drawer and close it via stable drawer close control without colliding with blockerDismiss.
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'open-key-' + persistedBlocked.id })
+          .props.onClick();
+      });
+      expect(
+        renderer!.root.findAllByProps({ 'data-testid': 'detail-retry-apply' })
+      ).toHaveLength(1);
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-testid': 'details-drawer-close' }).props.onClick();
+      });
+
+      // Reopen recovery modal and trigger direct rebind action.
+      await openAndSubmitCreate();
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-testid': 'recovery-rebind-action' }).props.onClick();
+      });
+      expect(onRebind).toHaveBeenCalledTimes(1);
+    }
+  );
 });

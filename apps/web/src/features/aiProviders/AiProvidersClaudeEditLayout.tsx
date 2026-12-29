@@ -5,7 +5,12 @@ import { useTranslation } from 'react-i18next';
 import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import { useExtensionCapabilities } from '@/components/providers/hooks/useExtensionCapabilities';
 import { ProviderGroupBindingField } from './ProviderGroupBindingField';
-import { ensureProviderStaticId, useProviderGroupBinding } from './providerGroupBinding';
+import { useProviderGroupBinding } from './providerGroupBinding';
+import {
+  formatProviderSavedGroupBindingFailedNotice,
+  resolveSavedProviderIndex,
+  useStagedProviderSave,
+} from './providerStagedSave';
 import {
   providersApi,
   readBackClaudeConfigAfterSave,
@@ -76,6 +81,7 @@ export type ClaudeEditOutletContext = {
   handleSave: () => Promise<void>;
   mergeDiscoveredModels: (selectedModels: ModelInfo[]) => void;
   groupBindingSlot?: ReactNode;
+  pendingGroupRetry?: boolean;
 };
 
 const buildEmptyForm = (): ProviderFormState => ({
@@ -320,6 +326,7 @@ export function AiProvidersClaudeEditLayout() {
   }, [configs, editIndex]);
 
   const extensionCaps = useExtensionCapabilities();
+  const stagedSave = useStagedProviderSave(`${draftKey}\u001f${extensionCaps.managerServiceBase}`);
   const groupBindingEnabled =
     extensionCaps.managerServiceAvailable &&
     extensionCaps.hasGroupRoutingV1 &&
@@ -329,6 +336,8 @@ export function AiProvidersClaudeEditLayout() {
     managerServiceBase: extensionCaps.managerServiceBase,
     staticId: initialData?.id,
     fallbackName: initialData?.name,
+    sessionKey: draftKey,
+    preserveDraft: stagedSave.lockedState !== null || stagedSave.hasPendingGroupRetry,
   });
 
   const invalidIndex = editIndex !== null && !initialData;
@@ -445,7 +454,7 @@ export function AiProvidersClaudeEditLayout() {
     if (!baseline) return false;
     return !areCloakConfigsEqual(baseline.cloak, normalizedCloak);
   }, [baseline, normalizedCloak]);
-  const isDirty =
+  const isProviderDirty =
     Boolean(draft?.initialized) &&
     baseline !== null &&
     ((baseline.name ?? '') !== String(form.name ?? '').trim() ||
@@ -462,6 +471,8 @@ export function AiProvidersClaudeEditLayout() {
       isModelsDirty ||
       isExcludedModelsDirty ||
       isCloakDirty);
+  const isDirty = isProviderDirty || groupBinding.isDirty;
+  const isRetryingGroupOnly = stagedSave.hasPendingGroupRetry && !isProviderDirty;
   const editorRootPath = useMemo(() => {
     if (hasIndexParam) {
       return `/ai-providers/claude/${params.index ?? ''}`;
@@ -544,6 +555,22 @@ export function AiProvidersClaudeEditLayout() {
     [setForm, showNotification, t]
   );
 
+  const handleReloadLatestGroups = useCallback(async () => {
+    try {
+      await groupBinding.reloadLatestPolicy({
+        preserveDraft: true,
+        extraIdentities: [
+          stagedSave.lockedState?.staticId,
+          stagedSave.pendingGroupRetry?.staticId,
+          form.name?.trim(),
+        ],
+      });
+      stagedSave.clearPendingConflictNotice();
+    } catch (err: unknown) {
+      showNotification(`${t('notification.refresh_failed')}: ${getErrorMessage(err)}`, 'error');
+    }
+  }, [form.name, groupBinding, showNotification, stagedSave, t]);
+
   const handleSave = useCallback(async () => {
     const canSave =
       !disableControls &&
@@ -551,105 +578,167 @@ export function AiProvidersClaudeEditLayout() {
       !resolvedLoading &&
       !invalidIndexParam &&
       !invalidIndex &&
-      !getCredentialWeightError(form.weight);
+      (isRetryingGroupOnly || !getCredentialWeightError(form.weight));
     if (!canSave) return;
 
     setSaving(true);
     try {
-      const existingConfig = editIndex !== null ? configs[editIndex] : undefined;
-      const v8Source = existingConfig?.v8Source ?? form.v8Source;
-      const staticId = groupBinding.isDirty
-        ? ensureProviderStaticId(existingConfig?.id, 'claude', form.name)
-        : existingConfig?.id;
-      const payload: ProviderKeyConfig = {
-        ...(v8Source ? { v8Source } : {}),
-        ...(staticId ? { id: staticId } : {}),
-        name: form.name?.trim() || undefined,
-        apiKey: form.apiKey.trim(),
-        priority: form.priority !== undefined ? Math.trunc(form.priority) : undefined,
-        weight: normalizeCredentialWeight(form.weight),
-        prefix: form.prefix?.trim() || undefined,
-        baseUrl: (form.baseUrl ?? '').trim() || undefined,
-        proxyUrl: form.proxyUrl?.trim() || undefined,
-        headers: buildHeaderObject(form.headers),
-        models: form.modelEntries
-          .map((entry) => {
-            const name = entry.name.trim();
-            if (!name) return null;
-            const alias = entry.alias.trim();
-            return { ...entry, name, alias: alias || name };
-          })
-          .filter(Boolean) as ProviderKeyConfig['models'],
-        excludedModels: parseExcludedModels(form.excludedText),
-        cloak: form.cloak,
-        authIndex: normalizeAuthIndex(form.authIndex) ?? undefined,
-        disableCooling: coolingPolicyToOverride(form.disableCooling),
-        fingerprintProfile: form.fingerprintProfile,
-        rebuildMidSystemMessage: form.rebuildMidSystemMessage,
-      };
+      const canCommitGroupBinding = Boolean(
+        groupBindingEnabled && extensionCaps.writable && groupBinding.policy
+      );
+      const result = await stagedSave.runStagedSave({
+        providerKind: 'claude',
+        routeEditIndex: editIndex,
+        isProviderDirty,
+        canCommitGroupBinding,
+        isGroupBindingDirty: groupBinding.isDirty,
+        existingStaticId: initialData?.id,
+        providerName: form.name?.trim() || undefined,
+        authIndex: normalizeAuthIndex(form.authIndex) ?? initialData?.authIndex,
+        groupBinding,
+        saveProviderStep: async ({ effectiveEditIndex: stepEditIndex, staticId }) => {
+          const existingConfig = stepEditIndex !== null ? configs[stepEditIndex] : undefined;
+          const v8Source = existingConfig?.v8Source ?? form.v8Source;
+          const payload: ProviderKeyConfig = {
+            ...(v8Source ? { v8Source } : {}),
+            ...(staticId ? { id: staticId } : {}),
+            name: form.name?.trim() || undefined,
+            apiKey: form.apiKey.trim(),
+            priority: form.priority !== undefined ? Math.trunc(form.priority) : undefined,
+            weight: normalizeCredentialWeight(form.weight),
+            prefix: form.prefix?.trim() || undefined,
+            baseUrl: (form.baseUrl ?? '').trim() || undefined,
+            proxyUrl: form.proxyUrl?.trim() || undefined,
+            headers: buildHeaderObject(form.headers),
+            models: form.modelEntries
+              .map((entry) => {
+                const name = entry.name.trim();
+                if (!name) return null;
+                const alias = entry.alias.trim();
+                return { ...entry, name, alias: alias || name };
+              })
+              .filter(Boolean) as ProviderKeyConfig['models'],
+            excludedModels: parseExcludedModels(form.excludedText),
+            cloak: form.cloak,
+            authIndex: normalizeAuthIndex(form.authIndex) ?? undefined,
+            disableCooling: coolingPolicyToOverride(form.disableCooling),
+            fingerprintProfile: form.fingerprintProfile,
+            rebuildMidSystemMessage: form.rebuildMidSystemMessage,
+          };
 
-      const fingerprintExplicitlyChanged =
-        editIndex !== null
-          ? configs[editIndex].fingerprintProfile !== payload.fingerprintProfile
-          : payload.fingerprintProfile !== undefined;
+          const fingerprintExplicitlyChanged =
+            stepEditIndex !== null
+              ? configs[stepEditIndex].fingerprintProfile !== payload.fingerprintProfile
+              : payload.fingerprintProfile !== undefined;
 
-      if (editIndex !== null) {
-        await providersApi.updateClaudeConfig(configs[editIndex], payload);
-      } else {
-        await providersApi.createClaudeConfig(payload);
+          if (stepEditIndex !== null) {
+            await providersApi.updateClaudeConfig(configs[stepEditIndex], payload);
+          } else {
+            await providersApi.createClaudeConfig(payload);
+          }
+
+          // The PUT succeeded: the config write is committed no matter what the
+          // fingerprint verification below concludes. Verification reads the
+          // persisted /config (never the runtime /claude-api-key endpoint, whose
+          // auth-index is derived and absent from /config) and only decides which
+          // notification the user gets.
+          let readBack: Awaited<ReturnType<typeof readBackClaudeConfigAfterSave>> | null = null;
+          try {
+            readBack = await readBackClaudeConfigAfterSave();
+          } catch {
+            readBack = null;
+          }
+          const nextConfigs = readBack
+            ? readBack.claudeApiKeys
+            : stepEditIndex !== null
+              ? configs.map((item, idx) => (idx === stepEditIndex ? payload : item))
+              : [...configs, payload];
+          setConfigs(nextConfigs);
+          if (readBack) {
+            updateConfigValue('claude-api-key', readBack.claudeApiKeys);
+          }
+          clearCache('claude-api-key');
+
+          const savedEditIndex = resolveSavedProviderIndex(nextConfigs, {
+            previousEditIndex: stepEditIndex,
+            staticId,
+            matchFallback: (item) =>
+              item.apiKey === payload.apiKey && (item.baseUrl ?? '') === (payload.baseUrl ?? ''),
+          });
+          setDraftBaseline(draftKey, buildClaudeBaseline(form));
+
+          let notificationKey =
+            stepEditIndex !== null
+              ? 'notification.claude_config_updated'
+              : 'notification.claude_config_added';
+          let notificationType: NotificationType = 'success';
+          if (!readBack) {
+            if (fingerprintExplicitlyChanged) {
+              notificationKey = 'notification.claude_fingerprint_verify_unavailable';
+              notificationType = 'warning';
+            }
+          } else if (fingerprintExplicitlyChanged) {
+            const verification = verifyClaudeFingerprintInRawConfig(
+              readBack.rawRecords,
+              payload.fingerprintProfile,
+              stepEditIndex !== null
+                ? {
+                    mode: 'edit',
+                    index: stepEditIndex,
+                    apiKey: payload.apiKey,
+                    baseUrl: payload.baseUrl,
+                  }
+                : { mode: 'create', apiKey: payload.apiKey, baseUrl: payload.baseUrl }
+            );
+            if (verification !== 'confirmed') {
+              notificationKey = 'notification.claude_fingerprint_not_applied';
+              notificationType = 'warning';
+            }
+          }
+
+          const syncedTarget = savedEditIndex !== null ? nextConfigs[savedEditIndex] : undefined;
+          return {
+            savedEditIndex,
+            staticId: syncedTarget?.id ?? staticId,
+            providerName: payload.name,
+            authIndex: syncedTarget?.authIndex ?? payload.authIndex,
+            notification: {
+              message: t(notificationKey),
+              type: notificationType,
+            },
+          };
+        },
+      });
+
+      if (result.outcome === 'aborted') {
+        return;
       }
 
-      if (groupBindingEnabled && groupBinding.isDirty && extensionCaps.writable && staticId) {
-        await groupBinding.commitBindings({
-          staticId,
-          providerName: payload.name,
-          authIndex: payload.authIndex,
-        });
-      }
-
-      // The PUT succeeded: the config write is committed no matter what the
-      // fingerprint verification below concludes. Verification reads the
-      // persisted /config (never the runtime /claude-api-key endpoint, whose
-      // auth-index is derived and absent from /config) and only decides which
-      // notification the user gets.
-      let readBack: Awaited<ReturnType<typeof readBackClaudeConfigAfterSave>> | null = null;
-      try {
-        readBack = await readBackClaudeConfigAfterSave();
-      } catch {
-        readBack = null;
-      }
-      if (readBack) {
-        setConfigs(readBack.claudeApiKeys);
-        updateConfigValue('claude-api-key', readBack.claudeApiKeys);
-      }
-      clearCache('claude-api-key');
-
-      let notificationKey =
-        editIndex !== null
-          ? 'notification.claude_config_updated'
-          : 'notification.claude_config_added';
-      let notificationType: NotificationType = 'success';
-      if (!readBack) {
-        if (fingerprintExplicitlyChanged) {
-          notificationKey = 'notification.claude_fingerprint_verify_unavailable';
-          notificationType = 'warning';
-        }
-      } else if (fingerprintExplicitlyChanged) {
-        const verification = verifyClaudeFingerprintInRawConfig(
-          readBack.rawRecords,
-          payload.fingerprintProfile,
-          editIndex !== null
-            ? { mode: 'edit', index: editIndex, apiKey: payload.apiKey, baseUrl: payload.baseUrl }
-            : { mode: 'create', apiKey: payload.apiKey, baseUrl: payload.baseUrl }
+      if (result.outcome === 'step2_failed') {
+        showNotification(
+          formatProviderSavedGroupBindingFailedNotice(t, result.reason),
+          'warning'
         );
-        if (verification !== 'confirmed') {
-          notificationKey = 'notification.claude_fingerprint_not_applied';
-          notificationType = 'warning';
-        }
+        return;
       }
-      showNotification(t(notificationKey), notificationType);
+
+      if (result.outcome === 'completed_group_only') {
+        showNotification(
+          t('ai_providers.provider_group_binding_updated', {
+            defaultValue: '供应商分组绑定已更新',
+          }),
+          'success'
+        );
+      } else {
+        showNotification(
+          result.notification?.message ??
+            t('ai_providers.provider_group_binding_updated', {
+              defaultValue: '供应商分组绑定已更新',
+            }),
+          result.notification?.type ?? 'success'
+        );
+      }
       allowNextNavigation();
-      setDraftBaseline(draftKey, buildClaudeBaseline(form));
       handleBack();
     } catch (err: unknown) {
       showNotification(`${t('notification.update_failed')}: ${getErrorMessage(err)}`, 'error');
@@ -660,23 +749,32 @@ export function AiProvidersClaudeEditLayout() {
     allowNextNavigation,
     clearCache,
     configs,
-    draftKey,
     disableControls,
+    draftKey,
     editIndex,
     extensionCaps.writable,
     form,
     groupBinding,
     groupBindingEnabled,
     handleBack,
+    initialData?.authIndex,
+    initialData?.id,
     invalidIndex,
     invalidIndexParam,
+    isProviderDirty,
+    isRetryingGroupOnly,
     resolvedLoading,
-    setDraftBaseline,
     saving,
+    setDraftBaseline,
     showNotification,
+    stagedSave,
     t,
     updateConfigValue,
   ]);
+
+  const pendingRetryNotice = stagedSave.pendingGroupRetry
+    ? formatProviderSavedGroupBindingFailedNotice(t, stagedSave.pendingGroupRetry.reason)
+    : undefined;
 
   const groupBindingSlot = (
     <ProviderGroupBindingField
@@ -686,6 +784,10 @@ export function AiProvidersClaudeEditLayout() {
       onChange={groupBinding.setSelectedGroupIds}
       loading={groupBinding.loading}
       disabled={saving || disableControls || !extensionCaps.writable}
+      pendingRetryNotice={pendingRetryNotice}
+      isConflict={stagedSave.pendingGroupRetry?.isConflict}
+      onReloadLatestGroups={stagedSave.pendingGroupRetry ? () => void handleReloadLatestGroups() : undefined}
+      reloading={groupBinding.reloading}
     />
   );
 
@@ -715,6 +817,7 @@ export function AiProvidersClaudeEditLayout() {
           handleSave,
           mergeDiscoveredModels,
           groupBindingSlot,
+          pendingGroupRetry: isRetryingGroupOnly,
         } satisfies ClaudeEditOutletContext
       }
       />

@@ -64,13 +64,14 @@ var (
 )
 
 // ServiceError carries a machine-readable code, HTTP status, user message, and
-// optional validation error list.
+// optional validation error list or preview requirement flag.
 type ServiceError struct {
-	Cause      error
-	HTTPStatus int
-	Code       string
-	Message    string
-	Errors     []string
+	Cause           error
+	HTTPStatus      int
+	Code            string
+	Message         string
+	Errors          []string
+	PreviewRequired bool
 }
 
 func (e *ServiceError) Error() string {
@@ -152,6 +153,7 @@ type RoutingPreviewResponse struct {
 	Status          string   `json:"status,omitempty"`
 	PreviewID       string   `json:"preview_id"`
 	Valid           bool     `json:"valid"`
+	PreviewRequired bool     `json:"preview_required"`
 	Warnings        []string `json:"warnings"`
 	Errors          []string `json:"errors"`
 	AffectedClients []string `json:"affected_clients,omitempty"`
@@ -165,6 +167,16 @@ func newServiceError(cause error, status int, code, message string, details ...s
 		Code:       code,
 		Message:    message,
 		Errors:     details,
+	}
+}
+
+func newPreviewServiceError(cause error, status int, code, message string, previewRequired bool) *ServiceError {
+	return &ServiceError{
+		Cause:           cause,
+		HTTPStatus:      status,
+		Code:            code,
+		Message:         message,
+		PreviewRequired: previewRequired,
 	}
 }
 

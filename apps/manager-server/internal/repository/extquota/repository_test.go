@@ -211,3 +211,248 @@ func TestRepositorySnapshotPreserveLastSuccessAndLeaseOutboxMonotonicity(t *test
 		t.Fatalf("ListAuditEvents = (%+v, %v)", evts, err)
 	}
 }
+
+func TestRepositoryQuotaWindowStatesAndNoLegacyCopy(t *testing.T) {
+	db := openMemoryDB(t, true)
+	repo := New(db)
+	ctx := context.Background()
+
+	// Seed a legacy summary snapshot with consecutive_exhausted=2 before window-state table exists.
+	if err := repo.UpsertQuotaSnapshot(ctx, QuotaSnapshotRecord{
+		ServerID:             "srv-1",
+		TargetKind:           "provider",
+		TargetID:             "p-oc",
+		BindingRev:           "rev-1",
+		Source:               "opencode",
+		LastSuccessJSON:      `{}`,
+		LastSuccessAtMS:      1000,
+		LastAttemptStatus:    "ok",
+		LastAttemptAtMS:      1000,
+		ConsecutiveExhausted: 2,
+		ObservationSeq:       5,
+		UpdatedAtMS:          1000,
+	}, false); err != nil {
+		t.Fatalf("UpsertQuotaSnapshot: %v", err)
+	}
+
+	// Read-only queries before table creation (even under Trial Hold) must return ErrNotFound/empty without SQL errors.
+	middleware.EngageProcessTrialHold()
+	if _, err := repo.GetQuotaWindowState(ctx, "srv-1", "provider", "p-oc", "rev-1", "opencode", "short", "*"); !errors.Is(err, ErrNotFound) {
+		middleware.ReleaseProcessTrialHold()
+		t.Fatalf("GetQuotaWindowState before table creation = %v, want ErrNotFound", err)
+	}
+	if list, err := repo.ListQuotaWindowStates(ctx, "srv-1", "provider", "p-oc", "rev-1", "opencode"); err != nil || len(list) != 0 {
+		middleware.ReleaseProcessTrialHold()
+		t.Fatalf("ListQuotaWindowStates before table creation = (%d, %v), want (0, nil)", len(list), err)
+	}
+	if err := repo.UpsertQuotaWindowState(ctx, QuotaWindowStateRecord{
+		ServerID: "srv-1", TargetKind: "provider", TargetID: "p-oc", BindingRev: "rev-1",
+		Source: "opencode", ConstraintID: "short", ModelScope: "*", ConsecutiveExhausted: 1, UpdatedAtMS: 2000,
+	}); !errors.Is(err, ErrWriteFrozen) {
+		middleware.ReleaseProcessTrialHold()
+		t.Fatalf("UpsertQuotaWindowState under trial hold = %v, want ErrWriteFrozen", err)
+	}
+	middleware.ReleaseProcessTrialHold()
+
+	// First write creates the table cleanly without copying legacy summary consecutive_exhausted=2.
+	if err := repo.UpsertQuotaWindowState(ctx, QuotaWindowStateRecord{
+		ServerID: "srv-1", TargetKind: "provider", TargetID: "p-oc", BindingRev: "rev-1",
+		Source: "opencode", ConstraintID: "window.5h", ModelScope: "gpt-4",
+		ConsecutiveExhausted: 1, ObservationSeq: 1, LastObservedAtMS: 2000,
+		LastVerdict: "exhausted", LastResetAtMS: 9000, PolicyRev: 1, UpdatedAtMS: 2000,
+	}); err != nil {
+		t.Fatalf("UpsertQuotaWindowState(gpt-4): %v", err)
+	}
+	if err := repo.UpsertQuotaWindowState(ctx, QuotaWindowStateRecord{
+		ServerID: "srv-1", TargetKind: "provider", TargetID: "p-oc", BindingRev: "rev-1",
+		Source: "opencode", ConstraintID: "window.5h", ModelScope: "claude-3",
+		ConsecutiveExhausted: 2, ObservationSeq: 2, LastObservedAtMS: 2500,
+		LastVerdict: "exhausted", LastResetAtMS: 9500, PolicyRev: 1, UpdatedAtMS: 2500,
+	}); err != nil {
+		t.Fatalf("UpsertQuotaWindowState(claude-3): %v", err)
+	}
+
+	// Verify sibling scopes are independent and untouched when resetting only one scope.
+	if err := repo.ResetQuotaWindowState(ctx, "srv-1", "provider", "p-oc", "rev-1", "opencode", "window.5h", "gpt-4", 3000); err != nil {
+		t.Fatalf("ResetQuotaWindowState: %v", err)
+	}
+	gpt4, err := repo.GetQuotaWindowState(ctx, "srv-1", "provider", "p-oc", "rev-1", "opencode", "window.5h", "gpt-4")
+	if err != nil || gpt4.ConsecutiveExhausted != 0 || gpt4.ObservationSeq != 1 {
+		t.Fatalf("gpt-4 after single reset = (%+v, %v)", gpt4, err)
+	}
+	claude3, err := repo.GetQuotaWindowState(ctx, "srv-1", "provider", "p-oc", "rev-1", "opencode", "window.5h", "claude-3")
+	if err != nil || claude3.ConsecutiveExhausted != 2 || claude3.ObservationSeq != 2 {
+		t.Fatalf("claude-3 must remain untouched after gpt-4 reset, got (%+v, %v)", claude3, err)
+	}
+
+	// Reset for target resets all windows of that target/source without touching other targets.
+	if err := repo.UpsertQuotaWindowState(ctx, QuotaWindowStateRecord{
+		ServerID: "srv-1", TargetKind: "provider", TargetID: "p-other", BindingRev: "rev-1",
+		Source: "opencode", ConstraintID: "window.5h", ModelScope: "",
+		ConsecutiveExhausted: 1, ObservationSeq: 1, LastObservedAtMS: 2000, UpdatedAtMS: 2000,
+	}); err != nil {
+		t.Fatalf("UpsertQuotaWindowState(other): %v", err)
+	}
+	if _, err := repo.ResetQuotaWindowStatesForTarget(ctx, "srv-1", "provider", "p-oc", "rev-1", "opencode", 4000); err != nil {
+		t.Fatalf("ResetQuotaWindowStatesForTarget: %v", err)
+	}
+	claude3After, _ := repo.GetQuotaWindowState(ctx, "srv-1", "provider", "p-oc", "rev-1", "opencode", "window.5h", "claude-3")
+	if claude3After.ConsecutiveExhausted != 0 {
+		t.Fatalf("expected claude-3 reset to 0, got %+v", claude3After)
+	}
+	otherAfter, _ := repo.GetQuotaWindowState(ctx, "srv-1", "provider", "p-other", "rev-1", "opencode", "window.5h", "*")
+	if otherAfter.ConsecutiveExhausted != 1 {
+		t.Fatalf("other target window must remain untouched, got %+v", otherAfter)
+	}
+}
+
+func TestRepositoryAckOutboxAndSyncSlotIfCurrentAndStaleCleanup(t *testing.T) {
+	db := openMemoryDB(t, true)
+	repo := New(db)
+	ctx := context.Background()
+
+	// Enqueue PUT rev 1 then DELETE rev 2 on the same slot.
+	_, box1, err := repo.AdvanceLeaseSlotAndEnqueueOutbox(ctx, LeaseSlotRecord{
+		ServerID: "srv-1", SlotID: "slot-1", BootID: "boot-1", TargetKind: "provider", TargetID: "p-ds",
+		BindingRev: "rev-1", Source: "deepseek", Reason: "exhausted", ConstraintID: "balance.CNY",
+		Action: "cooldown", DesiredState: LeaseStateActive, WriterEpoch: 7, PolicyDeadlineMS: 20_000, LeaseExpiresAtMS: 20_000,
+	}, OutboxOpPut, func(uint64) (string, error) { return `{"revision":1,"policy_deadline_unix_ms":20000}`, nil }, 1000)
+	if err != nil {
+		t.Fatalf("enqueue rev 1: %v", err)
+	}
+	_, box2, err := repo.AdvanceLeaseSlotAndEnqueueOutbox(ctx, LeaseSlotRecord{
+		ServerID: "srv-1", SlotID: "slot-1", BootID: "boot-1", TargetKind: "provider", TargetID: "p-ds",
+		BindingRev: "rev-1", Source: "deepseek", Reason: "exhausted", ConstraintID: "balance.CNY",
+		Action: "cooldown", DesiredState: LeaseStateRevoked, WriterEpoch: 7,
+	}, OutboxOpDelete, func(uint64) (string, error) { return `{"revision":2}`, nil }, 2000)
+	if err != nil {
+		t.Fatalf("enqueue rev 2: %v", err)
+	}
+
+	// Attempting to mark cancelled rev 1 back to pending (e.g. from late 503) must NOT resurrect it.
+	if err := repo.MarkOutboxStatus(ctx, box1.ServerID, box1.BootID, box1.SlotID, box1.WriterEpoch, box1.Revision,
+		OutboxStatusPending, "HTTP 503", 1, 3000, 0, 2500); err != nil {
+		t.Fatalf("MarkOutboxStatus(pending on cancelled): %v", err)
+	}
+	gotBox1, _ := repo.GetOutboxRecord(ctx, box1.ServerID, box1.BootID, box1.SlotID, box1.WriterEpoch, box1.Revision)
+	if gotBox1.Status != OutboxStatusCancelled {
+		t.Fatalf("cancelled rev 1 must not be resurrected to pending, got %q", gotBox1.Status)
+	}
+
+	// Ack rev 2 DELETE -> updates slot to revoked.
+	updated, err := repo.AckOutboxAndSyncSlotIfCurrent(ctx, box2, OutboxStatusAcked, "", 1, 3000, &LeaseSlotSyncUpdate{
+		ExpectedDesiredState: LeaseStateRevoked,
+		NewDesiredState:      LeaseStateRevoked,
+		LeaseExpiresAtMS:     0,
+	}, 3000)
+	if err != nil || !updated {
+		t.Fatalf("AckOutboxAndSyncSlotIfCurrent(rev 2) = (%v, %v), want (true, nil)", updated, err)
+	}
+
+	// Duplicate ack on rev 2 must be an idempotent no-op.
+	dupUpdated, err := repo.AckOutboxAndSyncSlotIfCurrent(ctx, box2, OutboxStatusAcked, "", 2, 3100, &LeaseSlotSyncUpdate{
+		ExpectedDesiredState: LeaseStateRevoked,
+		NewDesiredState:      LeaseStateRevoked,
+	}, 3100)
+	if err != nil || dupUpdated {
+		t.Fatalf("duplicate ack on rev 2 = (%v, %v), want (false, nil)", dupUpdated, err)
+	}
+
+	// Late PUT rev 1 ack records outbox history but must NOT regress rev 2 revoked slot.
+	staleUpdated, err := repo.AckOutboxAndSyncSlotIfCurrent(ctx, box1, OutboxStatusAcked, "", 1, 3200, &LeaseSlotSyncUpdate{
+		ExpectedDesiredState: LeaseStateActive,
+		NewDesiredState:      LeaseStateActive,
+		LeaseExpiresAtMS:     20_000,
+	}, 3200)
+	if err != nil || staleUpdated {
+		t.Fatalf("stale PUT rev 1 ack = (%v, %v), want (false, nil)", staleUpdated, err)
+	}
+	slot, _ := repo.GetLeaseSlot(ctx, "srv-1", "slot-1")
+	if slot.MaxRevision != 2 || slot.DesiredState != LeaseStateRevoked || slot.LeaseExpiresAtMS != 0 {
+		t.Fatalf("slot regressed after stale PUT ack: %+v", slot)
+	}
+	gotBox1After, _ := repo.GetOutboxRecord(ctx, box1.ServerID, box1.BootID, box1.SlotID, box1.WriterEpoch, box1.Revision)
+	if gotBox1After.Status != OutboxStatusAcked {
+		t.Fatalf("stale PUT outbox history should record acked, got %q", gotBox1After.Status)
+	}
+
+	// Enqueue PUT rev 3, ack it, then verify late DELETE rev 2 (even with wrong epoch/boot or old rev) cannot regress it.
+	_, box3, err := repo.AdvanceLeaseSlotAndEnqueueOutbox(ctx, LeaseSlotRecord{
+		ServerID: "srv-1", SlotID: "slot-1", BootID: "boot-1", TargetKind: "provider", TargetID: "p-ds",
+		BindingRev: "rev-1", Source: "deepseek", Reason: "exhausted", ConstraintID: "balance.CNY",
+		Action: "cooldown", DesiredState: LeaseStateActive, WriterEpoch: 7, PolicyDeadlineMS: 50_000, LeaseExpiresAtMS: 50_000,
+	}, OutboxOpPut, func(uint64) (string, error) { return `{"revision":3,"policy_deadline_unix_ms":50000}`, nil }, 4000)
+	if err != nil {
+		t.Fatalf("enqueue rev 3: %v", err)
+	}
+	if _, err := repo.AckOutboxAndSyncSlotIfCurrent(ctx, box3, OutboxStatusAcked, "", 1, 4100, &LeaseSlotSyncUpdate{
+		ExpectedDesiredState: LeaseStateActive,
+		NewDesiredState:      LeaseStateActive,
+		LeaseExpiresAtMS:     50_000,
+	}, 4100); err != nil {
+		t.Fatalf("ack rev 3: %v", err)
+	}
+	// CancelStalePendingOutboxPutIfCurrent on an already-acked PUT must not touch it.
+	if cancelled, err := repo.CancelStalePendingOutboxPutIfCurrent(ctx, box3, "expired", 60_000); err != nil || cancelled {
+		t.Fatalf("CancelStalePendingOutboxPutIfCurrent(acked) = (%v, %v), want (false, nil)", cancelled, err)
+	}
+}
+
+func TestRepositorySaveQuotaConfigAndDisableOthers(t *testing.T) {
+	db := openMemoryDB(t, true)
+	repo := New(db)
+	ctx := context.Background()
+
+	// Seed two scopes on the same target and a pending PUT for deepseek.
+	if err := repo.UpsertQuotaConfig(ctx, QuotaConfigRecord{
+		ServerID: "srv-1", TargetKind: "provider", TargetID: "p-ds", Source: "deepseek", ScopeKey: DefaultScopeKey,
+		Enabled: true, PollIntervalSec: 60, AutoAction: "cooldown", PolicyRev: 1, UpdatedAtMS: 1000,
+	}); err != nil {
+		t.Fatalf("UpsertQuotaConfig(deepseek): %v", err)
+	}
+	if err := repo.UpsertQuotaConfig(ctx, QuotaConfigRecord{
+		ServerID: "srv-1", TargetKind: "provider", TargetID: "p-ds", Source: "openrouter", ScopeKey: "scope-b",
+		Enabled: true, PollIntervalSec: 60, AutoAction: "cooldown", PolicyRev: 1, UpdatedAtMS: 1000,
+	}); err != nil {
+		t.Fatalf("UpsertQuotaConfig(scope-b): %v", err)
+	}
+	_, _, err := repo.AdvanceLeaseSlotAndEnqueueOutbox(ctx, LeaseSlotRecord{
+		ServerID: "srv-1", SlotID: "slot-ds", BootID: "boot-1", TargetKind: "provider", TargetID: "p-ds",
+		BindingRev: "rev-1", Source: "deepseek", Reason: "exhausted", ConstraintID: "balance.CNY",
+		Action: "cooldown", DesiredState: LeaseStateActive, WriterEpoch: 1, PolicyDeadlineMS: 50_000, LeaseExpiresAtMS: 50_000,
+	}, OutboxOpPut, func(uint64) (string, error) { return `{"policy_deadline_unix_ms":50000}`, nil }, 1000)
+	if err != nil {
+		t.Fatalf("enqueue deepseek put: %v", err)
+	}
+
+	disabled, cancelled, err := repo.SaveQuotaConfigAndDisableOthers(
+		ctx,
+		QuotaConfigRecord{
+			ServerID: "srv-1", TargetKind: "provider", TargetID: "p-ds", Source: "disabled", ScopeKey: DefaultScopeKey,
+			Enabled: false, PollIntervalSec: 60, AutoAction: "none", PolicyRev: 2, UpdatedAtMS: 2000,
+		},
+		[]QuotaConfigDisableKey{{TargetKind: "provider", TargetID: "p-ds", Source: "deepseek", ScopeKey: DefaultScopeKey}},
+		[]string{"deepseek"},
+		2000,
+	)
+	if err != nil {
+		t.Fatalf("SaveQuotaConfigAndDisableOthers: %v", err)
+	}
+	if len(disabled) != 1 || disabled[0].Source != "deepseek" || disabled[0].Enabled || disabled[0].AutoAction != "none" || cancelled != 1 {
+		t.Fatalf("unexpected disable result: disabled=%+v cancelled=%d", disabled, cancelled)
+	}
+
+	// Separate scope-b must remain untouched, and ListQuotaConfigsByTarget returns all 3 rows for p-ds.
+	allTargetRows, err := repo.ListQuotaConfigsByTarget(ctx, "srv-1", "provider", "p-ds")
+	if err != nil || len(allTargetRows) != 3 {
+		t.Fatalf("ListQuotaConfigsByTarget = (%d, %v), want 3", len(allTargetRows), err)
+	}
+	scopeB, err := repo.GetQuotaConfig(ctx, "srv-1", "provider", "p-ds", "openrouter", "scope-b")
+	if err != nil || !scopeB.Enabled || scopeB.AutoAction != "cooldown" {
+		t.Fatalf("independent scope-b must remain enabled, got (%+v, %v)", scopeB, err)
+	}
+	pending, _ := repo.ListPendingOutbox(ctx, "srv-1", 5000, 10)
+	if len(pending) != 0 {
+		t.Fatalf("pending deepseek PUT should have been cancelled atomically, got %+v", pending)
+	}
+}

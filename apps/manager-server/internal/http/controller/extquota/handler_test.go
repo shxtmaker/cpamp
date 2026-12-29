@@ -117,6 +117,15 @@ func TestControllerCapabilitiesFlatContractSecretsMaskingAndFullFlow(t *testing.
 				AppliedRev:        9,
 				Capabilities:      []string{cpaext.CapGroupRoutingV1, cpaext.CapRuntimeLeaseV1, cpaext.CapQuotaReadV1, cpaext.CapKeyHeadersV1},
 			})
+		case "/v8/management/routing/targets":
+			_ = json.NewEncoder(w).Encode(cpaext.RoutingTargetsDTO{
+				ServerID:   "srv-live-1",
+				BootID:     "boot-live-1",
+				AppliedRev: 9,
+				Targets: []cpaext.RoutingTargetDTO{
+					{TargetKind: "provider", TargetID: "p-ds", BindingRev: "rev-p-ds-v9", Available: true},
+				},
+			})
 		case "/v8/management/extensions/quota-read":
 			rem := "128.50"
 			_ = json.NewEncoder(w).Encode(cpaext.QuotaReadResponseDTO{
@@ -127,7 +136,7 @@ func TestControllerCapabilitiesFlatContractSecretsMaskingAndFullFlow(t *testing.
 				Source:           providerquota.SourceDeepSeek,
 				TargetKind:       "provider",
 				TargetID:         "p-ds",
-				BindingRev:       "default",
+				BindingRev:       "rev-p-ds-v9",
 				ObservedAtUnixMS: now.UnixMilli(),
 				Complete:         true,
 				Metrics: []cpaext.QuotaMetricDTO{
@@ -281,5 +290,243 @@ func TestControllerCapabilitiesFlatContractSecretsMaskingAndFullFlow(t *testing.
 		if strings.Contains(ev.DetailJSON, secretPlain) {
 			t.Fatalf("audit event leaked plaintext secret: %+v", ev)
 		}
+	}
+}
+
+func TestControllerQuotasConfigF09ReplacementMultiRowAndFencePending(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+	defer db.Close()
+	if err := sqlite.MigrateExtCPAWave1(db); err != nil {
+		t.Fatalf("MigrateExtCPAWave1: %v", err)
+	}
+
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	failFence := false
+	cpaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(cpaext.HeaderServerID, "srv-f09")
+		switch r.URL.Path {
+		case cpaext.CapabilitiesPath:
+			_ = json.NewEncoder(w).Encode(cpaext.CapabilitiesDTO{
+				ServerID: "srv-f09", IdentityPersisted: true, BootID: "boot-f09", ContractVersion: "v1",
+				Capabilities: []string{cpaext.CapQuotaReadV1, cpaext.CapRuntimeLeaseV1},
+			})
+		case "/v8/management/extensions/writer/fence":
+			if failFence {
+				http.Error(w, "upstream unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(cpaext.WriterFenceResponseDTO{
+				ServerID: "srv-f09", BootID: "boot-f09", FencedEpoch: 4, RevokedSlots: 1, FencedAtUnixMS: now.UnixMilli(),
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cpaSrv.Close()
+
+	repo := repoext.New(db)
+	vault, _ := providerquota.NewSecretVault(repo, []byte("0123456789abcdef0123456789abcdef"))
+	auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", cpaSrv.URL, "mgmt-secret", 2, cpaSrv.Client())
+	svc := providerquota.NewService(auth, repo, vault, providerquota.ServiceOptions{
+		HTTPClient: cpaSrv.Client(),
+		NowFunc:    func() time.Time { return now },
+	})
+	h := NewHandler(auth, repo, svc)
+	rt := &extmount.Router{QuotaHandler: h}
+
+	putConfig := func(body string) (int, map[string]any) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPut, "/api/v2/extensions/quotas/config", bytes.NewBufferString(body))
+		rec := httptest.NewRecorder()
+		rt.ServeSubpath(rec, req, "quotas/config", true)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+
+	// Create two legacy sources on p-ds and one config on p-other.
+	if code, _ := putConfig(`{"target_kind":"provider","target_id":"p-ds","source":"deepseek","enabled":true,"poll_interval_sec":60,"auto_action":"cooldown"}`); code != http.StatusOK {
+		t.Fatalf("PUT deepseek status = %d", code)
+	}
+	if code, _ := putConfig(`{"target_kind":"provider","target_id":"p-ds","source":"openrouter","enabled":true,"poll_interval_sec":60,"auto_action":"cooldown"}`); code != http.StatusOK {
+		t.Fatalf("PUT openrouter status = %d", code)
+	}
+	if code, _ := putConfig(`{"target_kind":"provider","target_id":"p-other","source":"moonshot","enabled":true,"poll_interval_sec":60,"auto_action":"none"}`); code != http.StatusOK {
+		t.Fatalf("PUT p-other status = %d", code)
+	}
+
+	// GET with target_kind & target_id returns ALL rows for p-ds (2 rows) and excludes p-other.
+	reqGetTarget := httptest.NewRequest(http.MethodGet, "/api/v2/extensions/quotas/config?target_kind=provider&target_id=p-ds", nil)
+	recGetTarget := httptest.NewRecorder()
+	rt.ServeSubpath(recGetTarget, reqGetTarget, "quotas/config", true)
+	if recGetTarget.Code != http.StatusOK {
+		t.Fatalf("GET /quotas/config?target = %d body=%s", recGetTarget.Code, recGetTarget.Body.String())
+	}
+	var targetResp struct {
+		Status string                              `json:"status"`
+		Items  []providerquota.ProviderQuotaConfig `json:"items"`
+	}
+	if err := json.Unmarshal(recGetTarget.Body.Bytes(), &targetResp); err != nil {
+		t.Fatalf("decode target GET: %v", err)
+	}
+	if targetResp.Status != "ok" || len(targetResp.Items) != 2 {
+		t.Fatalf("expected 2 rows for p-ds, got %+v", targetResp)
+	}
+	for _, item := range targetResp.Items {
+		if item.TargetID != "p-ds" || item.ScopeKey == "" || item.PolicyRev == 0 {
+			t.Fatalf("unexpected target config row: %+v", item)
+		}
+	}
+
+	// PUT replacing previous_source="deepseek" with source="disabled" (even with enabled=true, auto_action="cooldown"):
+	// normalizes disabled row, disables deepseek row, fences deepseek, returns fence_pending=false + disabled_configs.
+	code, resp := putConfig(`{"target_kind":"provider","target_id":"p-ds","source":"disabled","previous_source":"deepseek","previous_scope_key":"__global__","enabled":true,"poll_interval_sec":60,"auto_action":"cooldown"}`)
+	if code != http.StatusOK {
+		t.Fatalf("PUT disable replace status = %d resp=%v", code, resp)
+	}
+	cfgMap := resp["config"].(map[string]any)
+	if cfgMap["source"] != "disabled" || cfgMap["enabled"] != false || cfgMap["auto_action"] != "none" {
+		t.Fatalf("disabled config not normalized: %v", cfgMap)
+	}
+	if resp["fence_pending"] != false {
+		t.Fatalf("expected fence_pending=false when CPA fence succeeded, got %v", resp["fence_pending"])
+	}
+	disabledList, ok := resp["disabled_configs"].([]any)
+	if !ok || len(disabledList) != 1 {
+		t.Fatalf("expected 1 disabled_configs entry, got %v", resp["disabled_configs"])
+	}
+
+	// Now disable remaining openrouter row while CPA writer/fence returns 503 -> fence_pending=true.
+	failFence = true
+	code2, resp2 := putConfig(`{"target_kind":"provider","target_id":"p-ds","source":"openrouter","scope_key":"__global__","enabled":false,"poll_interval_sec":60,"auto_action":"none"}`)
+	if code2 != http.StatusOK {
+		t.Fatalf("PUT disable openrouter under 503 status = %d resp=%v", code2, resp2)
+	}
+	if resp2["fence_pending"] != true {
+		t.Fatalf("expected fence_pending=true when CPA fence returned 503, got %v", resp2)
+	}
+	fenceMap, _ := resp2["fence"].(map[string]any)
+	if fenceMap["pending_reconcile"] != true || fenceMap["reconcile_status"] != "pending_reconcile" {
+		t.Fatalf("expected fence.pending_reconcile=true, got %v", fenceMap)
+	}
+}
+
+func TestControllerStagedSecretAndF15ClearAndF10BindingUnverified(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+	defer db.Close()
+	if err := sqlite.MigrateExtCPAWave1(db); err != nil {
+		t.Fatalf("MigrateExtCPAWave1: %v", err)
+	}
+
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	cpaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(cpaext.HeaderServerID, "srv-w23")
+		switch r.URL.Path {
+		case cpaext.CapabilitiesPath:
+			_ = json.NewEncoder(w).Encode(cpaext.CapabilitiesDTO{
+				ServerID: "srv-w23", IdentityPersisted: true, BootID: "boot-w23", ContractVersion: "v1",
+				Capabilities: []string{cpaext.CapQuotaReadV1, cpaext.CapRuntimeLeaseV1},
+			})
+		case "/v8/management/routing/targets":
+			// Return empty targets list so manual refresh returns binding_unverified.
+			_ = json.NewEncoder(w).Encode(cpaext.RoutingTargetsDTO{
+				ServerID: "srv-w23", BootID: "boot-w23", AppliedRev: 1, Targets: []cpaext.RoutingTargetDTO{},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cpaSrv.Close()
+
+	repo := repoext.New(db)
+	vault, _ := providerquota.NewSecretVault(repo, []byte("0123456789abcdef0123456789abcdef"))
+	auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", cpaSrv.URL, "mgmt-secret", 2, cpaSrv.Client())
+	svc := providerquota.NewService(auth, repo, vault, providerquota.ServiceOptions{
+		HTTPClient: cpaSrv.Client(),
+		NowFunc:    func() time.Time { return now },
+	})
+	h := NewHandler(auth, repo, svc)
+	rt := &extmount.Router{QuotaHandler: h}
+
+	// 1. S08: PUT /quotas/secrets with staged=true generates a fresh sec_staged_* ref without overwriting live ref.
+	reqLive := httptest.NewRequest(http.MethodPut, "/api/v2/extensions/quotas/secrets", bytes.NewBufferString(
+		`{"target_id":"p-od","source":"opendesign","secret":"live-cookie-1"}`,
+	))
+	recLive := httptest.NewRecorder()
+	rt.ServeSubpath(recLive, reqLive, "quotas/secrets", true)
+	if recLive.Code != http.StatusOK {
+		t.Fatalf("PUT live secret = %d body=%s", recLive.Code, recLive.Body.String())
+	}
+	var liveResp map[string]any
+	_ = json.Unmarshal(recLive.Body.Bytes(), &liveResp)
+	liveRef := liveResp["secret_ref_id"].(string)
+
+	reqStaged := httptest.NewRequest(http.MethodPut, "/api/v2/extensions/quotas/secrets", bytes.NewBufferString(
+		`{"target_id":"p-od","source":"opendesign","secret":"staged-cookie-2","staged":true}`,
+	))
+	recStaged := httptest.NewRecorder()
+	rt.ServeSubpath(recStaged, reqStaged, "quotas/secrets", true)
+	if recStaged.Code != http.StatusOK || strings.Contains(recStaged.Body.String(), "staged-cookie-2") {
+		t.Fatalf("PUT staged secret failed or leaked: %d body=%s", recStaged.Code, recStaged.Body.String())
+	}
+	var stagedResp map[string]any
+	_ = json.Unmarshal(recStaged.Body.Bytes(), &stagedResp)
+	stagedRef := stagedResp["secret_ref_id"].(string)
+	if !strings.HasPrefix(stagedRef, "sec_staged_") || stagedRef == liveRef {
+		t.Fatalf("expected distinct sec_staged_* ref, got staged=%q live=%q", stagedRef, liveRef)
+	}
+	if plain, err := vault.ResolvePlaintext(context.Background(), liveRef, "srv-w23", providerquota.SourceOpenDesign); err != nil || plain != "live-cookie-1" {
+		t.Fatalf("live secret overwritten by staged secret! got (%q, %v)", plain, err)
+	}
+
+	// 2. F15: PUT /quotas/config with empty account_id clears shadow extra_config.account_id while keeping unknown keys.
+	reqSet := httptest.NewRequest(http.MethodPut, "/api/v2/extensions/quotas/config", bytes.NewBufferString(
+		`{"target_kind":"provider","target_id":"p-na","source":"newapi-user","enabled":false,"poll_interval_sec":60,"auto_action":"none","account_id":"uid-9","extra_config":{"keep":"v1"}}`,
+	))
+	recSet := httptest.NewRecorder()
+	rt.ServeSubpath(recSet, reqSet, "quotas/config", true)
+	if recSet.Code != http.StatusOK {
+		t.Fatalf("PUT set config = %d body=%s", recSet.Code, recSet.Body.String())
+	}
+	reqClear := httptest.NewRequest(http.MethodPut, "/api/v2/extensions/quotas/config", bytes.NewBufferString(
+		`{"target_kind":"provider","target_id":"p-na","source":"newapi-user","enabled":false,"poll_interval_sec":60,"auto_action":"none","account_id":"","extra_config":{"account_id":"uid-9","keep":"v1"}}`,
+	))
+	recClear := httptest.NewRecorder()
+	rt.ServeSubpath(recClear, reqClear, "quotas/config", true)
+	if recClear.Code != http.StatusOK {
+		t.Fatalf("PUT clear config = %d body=%s", recClear.Code, recClear.Body.String())
+	}
+	var clearResp struct {
+		Config providerquota.ProviderQuotaConfig `json:"config"`
+	}
+	_ = json.Unmarshal(recClear.Body.Bytes(), &clearResp)
+	if clearResp.Config.AccountID != "" || clearResp.Config.ExtraConfig["account_id"] != nil || clearResp.Config.ExtraConfig["keep"] != "v1" {
+		t.Fatalf("F15 clear response mismatch: %+v", clearResp.Config)
+	}
+
+	// 3. F10: POST /quotas/refresh for missing catalog target returns HTTP 200 with item.status="binding_unverified".
+	reqRef := httptest.NewRequest(http.MethodPost, "/api/v2/extensions/quotas/refresh", bytes.NewBufferString(
+		`{"target_kind":"provider","target_id":"p-missing","source":"deepseek"}`,
+	))
+	recRef := httptest.NewRecorder()
+	rt.ServeSubpath(recRef, reqRef, "quotas/refresh", true)
+	if recRef.Code != http.StatusOK {
+		t.Fatalf("POST /quotas/refresh(missing target) = %d body=%s", recRef.Code, recRef.Body.String())
+	}
+	var refResp struct {
+		Status string                              `json:"status"`
+		Item   providerquota.ProviderQuotaSnapshot `json:"item"`
+	}
+	_ = json.Unmarshal(recRef.Body.Bytes(), &refResp)
+	if refResp.Status != "ok" || refResp.Item.Status != providerquota.SnapshotStatusBindingUnverified || refResp.Item.ErrorCode != "binding_unverified" {
+		t.Fatalf("expected binding_unverified refresh item, got %+v", refResp)
 	}
 }

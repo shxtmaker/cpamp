@@ -55,9 +55,70 @@ func ComputeSlotID(serverID, targetKind, targetID, bindingRev, modelScope, sourc
 	return hex.EncodeToString(sum[:])
 }
 
-// ComputeLeaseTTLSeconds 严格按第 4.2 节计算有界租约 TTL（硬上限 <= 900s）：
-// 取 900s、证据剩余可信期 (2 * pollIntervalSec <= 600s)、策略剩余总时长、writer_epoch 剩余期、
-// 以及已知 reset_at 剩余时间的最小值。
+// ComputeEffectiveDeadlineMS computes the absolute expiration deadline (Unix ms)
+// for a lease PUT by taking the minimum of:
+// - now + MaxLeaseTTLSeconds (900s)
+// - now + evidence validity (min(2 * pollIntervalSec, MaxEvidenceTrustSeconds=600s))
+// - policyDeadlineMS (when > 0)
+// - writerExpiresAtMS (when > 0)
+// - resetAtMS (when non-nil and > 0)
+// Returns 0 when any upper bound has already elapsed (<= nowMS).
+func ComputeEffectiveDeadlineMS(
+	pollIntervalSec int,
+	policyDeadlineMS int64,
+	writerExpiresAtMS int64,
+	resetAtMS *int64,
+	nowMS int64,
+) int64 {
+	deadline := nowMS + int64(MaxLeaseTTLSeconds)*1000
+
+	if pollIntervalSec <= 0 {
+		pollIntervalSec = DefaultPollIntervalSec
+	}
+	evidenceTrustSec := pollIntervalSec * 2
+	if evidenceTrustSec > MaxEvidenceTrustSeconds {
+		evidenceTrustSec = MaxEvidenceTrustSeconds
+	}
+	evidenceDeadline := nowMS + int64(evidenceTrustSec)*1000
+	if evidenceDeadline < deadline {
+		deadline = evidenceDeadline
+	}
+
+	if policyDeadlineMS > 0 {
+		if policyDeadlineMS <= nowMS {
+			return 0
+		}
+		if policyDeadlineMS < deadline {
+			deadline = policyDeadlineMS
+		}
+	}
+
+	if writerExpiresAtMS > 0 {
+		if writerExpiresAtMS <= nowMS {
+			return 0
+		}
+		if writerExpiresAtMS < deadline {
+			deadline = writerExpiresAtMS
+		}
+	}
+
+	if resetAtMS != nil && *resetAtMS > 0 {
+		if *resetAtMS <= nowMS {
+			return 0
+		}
+		if *resetAtMS < deadline {
+			deadline = *resetAtMS
+		}
+	}
+
+	if deadline <= nowMS {
+		return 0
+	}
+	return deadline
+}
+
+// ComputeLeaseTTLSeconds computes the bounded lease TTL in seconds (<= 900s)
+// from ComputeEffectiveDeadlineMS. Returns 0 when remaining lifetime is < 1s.
 func ComputeLeaseTTLSeconds(
 	pollIntervalSec int,
 	policyDeadlineMS int64,
@@ -65,56 +126,30 @@ func ComputeLeaseTTLSeconds(
 	resetAtMS *int64,
 	nowMS int64,
 ) int {
-	ttl := MaxLeaseTTLSeconds
+	effectiveDeadlineMS := ComputeEffectiveDeadlineMS(pollIntervalSec, policyDeadlineMS, writerExpiresAtMS, resetAtMS, nowMS)
+	if effectiveDeadlineMS <= nowMS {
+		return 0
+	}
+	rem := int((effectiveDeadlineMS - nowMS) / 1000)
+	if rem <= 0 {
+		return 0
+	}
+	if rem > MaxLeaseTTLSeconds {
+		return MaxLeaseTTLSeconds
+	}
+	return rem
+}
 
-	if pollIntervalSec <= 0 {
-		pollIntervalSec = DefaultPollIntervalSec
+// requiresAlternativeForAction enforces F13 3-tier safety: both cooldown and
+// deprioritize MUST pass RequireAlternative=true so the last healthy eligible
+// candidate is never removed.
+func requiresAlternativeForAction(action string) bool {
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case AutoActionCooldown, AutoActionDeprioritize:
+		return true
+	default:
+		return false
 	}
-	evidenceTrust := pollIntervalSec * 2
-	if evidenceTrust > MaxEvidenceTrustSeconds {
-		evidenceTrust = MaxEvidenceTrustSeconds
-	}
-	if evidenceTrust < ttl {
-		ttl = evidenceTrust
-	}
-
-	if policyDeadlineMS > 0 {
-		rem := int((policyDeadlineMS - nowMS) / 1000)
-		if rem <= 0 {
-			return 0
-		}
-		if rem < ttl {
-			ttl = rem
-		}
-	}
-
-	if writerExpiresAtMS > 0 {
-		rem := int((writerExpiresAtMS - nowMS) / 1000)
-		if rem <= 0 {
-			return 0
-		}
-		if rem < ttl {
-			ttl = rem
-		}
-	}
-
-	if resetAtMS != nil && *resetAtMS > 0 {
-		rem := int((*resetAtMS - nowMS) / 1000)
-		if rem <= 0 {
-			return 0
-		}
-		if rem < ttl {
-			ttl = rem
-		}
-	}
-
-	if ttl > MaxLeaseTTLSeconds {
-		ttl = MaxLeaseTTLSeconds
-	}
-	if ttl < 1 {
-		return 1
-	}
-	return ttl
 }
 
 // LeasePutInput 描述入队一条运行时租约创建/续期请求的参数。
@@ -191,9 +226,10 @@ type LeaseOutboxWorker struct {
 	nowFunc   func() time.Time
 	tickEvery time.Duration
 
-	mu           sync.Mutex
-	fencedAll    bool
-	fencedScopes map[string]bool
+	mu                 sync.Mutex
+	fencedAll          bool
+	fencedScopes       map[string]bool
+	startupCleanupDone bool
 
 	wg     sync.WaitGroup
 	stopCh chan struct{}
@@ -216,14 +252,87 @@ func NewLeaseOutboxWorker(authority cpaext.GatewayExtensionAuthority, repo *extq
 	}
 }
 
-// Start 启动后台 Outbox 投递与 TTL/2 续期循环；在 60s Trial Hold 写冻结或表未建时自动挂起不执行写入。
+// Start launches the background outbox delivery and TTL/2 renewal loop.
+// Writes are skipped while 60s Trial Hold / startup write freeze is active or
+// before Wave 1 tables are ready. On first eligible run, stale pending PUTs
+// with missing or expired effective deadlines are cancelled while DELETEs remain intact.
 func (w *LeaseOutboxWorker) Start(ctx context.Context, freshChecker FreshEvidenceChecker) {
 	if w == nil {
 		return
 	}
+	runCycle := func() {
+		if middleware.IsProcessTrialHoldActive() || middleware.IsProcessStartupWriteFreezeActive() {
+			return
+		}
+		if w.repo == nil {
+			return
+		}
+		ready, err := w.repo.SchemaReady(ctx)
+		if err != nil || !ready {
+			return
+		}
+		done, blocked := middleware.BeginBackgroundMutation()
+		if blocked {
+			return
+		}
+		defer done()
+
+		var serverID, bootID string
+		var snap cpaext.AuthoritySnapshot
+		var snapOK bool
+		if w.authority != nil {
+			if s, sErr := w.authority.Snapshot(ctx); sErr == nil {
+				snap = s
+				serverID = s.ServerID
+				bootID = s.BootID
+				snapOK = s.Writable && s.IdentityPersisted && s.ServerID != ""
+			}
+		}
+
+		w.mu.Lock()
+		needStartupCleanup := !w.startupCleanupDone
+		w.mu.Unlock()
+		if needStartupCleanup {
+			if _, cErr := w.CleanupStalePendingPuts(ctx, serverID, bootID); cErr == nil {
+				w.mu.Lock()
+				w.startupCleanupDone = true
+				w.mu.Unlock()
+			}
+		}
+
+		if !snapOK {
+			return
+		}
+		if freshChecker != nil {
+			_, _ = w.RenewDueLeases(ctx, snap, freshChecker)
+		}
+		_, _ = w.FlushOutbox(ctx, snap.ServerID, snap.BootID)
+	}
+
 	w.wg.Add(1)
 	go func() {
 		defer w.wg.Done()
+		// Run startup stale-PUT cleanup immediately when writes are allowed.
+		if !middleware.IsProcessTrialHoldActive() && !middleware.IsProcessStartupWriteFreezeActive() && w.repo != nil {
+			if ready, err := w.repo.SchemaReady(ctx); err == nil && ready {
+				if done, blocked := middleware.BeginBackgroundMutation(); !blocked {
+					var serverID, bootID string
+					if w.authority != nil {
+						if s, sErr := w.authority.Snapshot(ctx); sErr == nil {
+							serverID = s.ServerID
+							bootID = s.BootID
+						}
+					}
+					if _, cErr := w.CleanupStalePendingPuts(ctx, serverID, bootID); cErr == nil {
+						w.mu.Lock()
+						w.startupCleanupDone = true
+						w.mu.Unlock()
+					}
+					done()
+				}
+			}
+		}
+
 		interval := w.tickEvery
 		if interval <= 0 {
 			interval = 5 * time.Second
@@ -237,37 +346,63 @@ func (w *LeaseOutboxWorker) Start(ctx context.Context, freshChecker FreshEvidenc
 			case <-w.stopCh:
 				return
 			case <-ticker.C:
-				if middleware.IsProcessTrialHoldActive() || middleware.IsProcessStartupWriteFreezeActive() {
-					continue
-				}
-				if w.repo == nil {
-					continue
-				}
-				ready, err := w.repo.SchemaReady(ctx)
-				if err != nil || !ready {
-					continue
-				}
-				done, blocked := middleware.BeginBackgroundMutation()
-				if blocked {
-					continue
-				}
-				func() {
-					defer done()
-					if w.authority == nil {
-						return
-					}
-					snap, sErr := w.authority.Snapshot(ctx)
-					if sErr != nil || !snap.Writable || !snap.IdentityPersisted || snap.ServerID == "" {
-						return
-					}
-					if freshChecker != nil {
-						_, _ = w.RenewDueLeases(ctx, snap, freshChecker)
-					}
-					_, _ = w.FlushOutbox(ctx, snap.ServerID, snap.BootID)
-				}()
+				runCycle()
 			}
 		}
 	}()
+}
+
+// CleanupStalePendingPuts cancels pending PUT outbox rows whose effective
+// deadline is missing (<= 0), already expired (nowMS >= deadlineMS), whose
+// binding_rev is empty or legacy "default", whose payload cannot be decoded, or
+// whose boot_id no longer matches currentBootID.
+// Pending DELETE revocations are NEVER cancelled.
+func (w *LeaseOutboxWorker) CleanupStalePendingPuts(ctx context.Context, serverID, currentBootID string) (int64, error) {
+	if w == nil || w.repo == nil {
+		return 0, nil
+	}
+	nowMS := w.nowFunc().UTC().UnixMilli()
+	puts, err := w.repo.ListPendingOutboxPuts(ctx, serverID)
+	if err != nil {
+		return 0, err
+	}
+	var cancelledCount int64
+	for _, item := range puts {
+		if ctx.Err() != nil {
+			return cancelledCount, ctx.Err()
+		}
+		var reason string
+		if currentBootID != "" && item.BootID != "" && item.BootID != currentBootID {
+			reason = "startup_cleanup_stale_boot_id"
+		} else {
+			var wire cpaext.RuntimeOverridePutRequestDTO
+			if uErr := json.Unmarshal([]byte(item.PayloadJSON), &wire); uErr != nil {
+				reason = "startup_cleanup_invalid_put_payload"
+			} else if isLegacyOrEmptyBindingRev(wire.BindingRev) {
+				reason = "startup_cleanup_legacy_or_empty_binding_rev"
+			} else if wire.PolicyDeadlineUnixMS <= 0 {
+				reason = "startup_cleanup_missing_effective_deadline"
+			} else if nowMS >= wire.PolicyDeadlineUnixMS {
+				reason = "startup_cleanup_expired_effective_deadline"
+			}
+		}
+		if reason == "" {
+			continue
+		}
+		ok, cErr := w.repo.CancelStalePendingOutboxPutIfCurrent(ctx, item, reason, nowMS)
+		if cErr != nil {
+			return cancelledCount, cErr
+		}
+		if ok {
+			cancelledCount++
+		}
+	}
+	return cancelledCount, nil
+}
+
+func isLegacyOrEmptyBindingRev(rev string) bool {
+	trimmed := strings.TrimSpace(rev)
+	return trimmed == "" || strings.EqualFold(trimmed, "default")
 }
 
 // Stop 停止后台 Outbox 续撤循环并等待退出。
@@ -279,7 +414,22 @@ func (w *LeaseOutboxWorker) Stop() {
 	w.wg.Wait()
 }
 
-// UnfenceScope 解除本地作用域封存（例如管理员重新启用该目标的自动处置时调用）。
+// FenceScopeLocal immediately blocks local enqueueing for the specified scope
+// before persisting config updates or dispatching external writer/fence calls.
+func (w *LeaseOutboxWorker) FenceScopeLocal(source, targetKind, targetID string) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if source == "" && targetKind == "" && targetID == "" {
+		w.fencedAll = true
+		return
+	}
+	w.fencedScopes[scopeFenceKey(source, targetKind, targetID)] = true
+}
+
+// UnfenceScope clears a local scope fence (e.g. when re-enabling auto action).
 func (w *LeaseOutboxWorker) UnfenceScope(source, targetKind, targetID string) {
 	if w == nil {
 		return
@@ -408,25 +558,43 @@ func (w *LeaseOutboxWorker) EnsureWriterClaim(ctx context.Context, snap cpaext.A
 	return next, nil
 }
 
-// EnqueuePut 在本地原子递增槽位单调 revision 并将 PUT 租约请求写入 ext_cpa_lease_outbox。
+// EnqueuePut atomically advances the slot's monotonic revision and persists a
+// PUT outbox item whose wire PolicyDeadlineUnixMS and LeaseSlotRecord.PolicyDeadlineMS
+// are pinned to ComputeEffectiveDeadlineMS so retries carry the exact same payload
+// and cannot extend past reset_at or other upper bounds.
 func (w *LeaseOutboxWorker) EnqueuePut(ctx context.Context, snap cpaext.AuthoritySnapshot, in LeasePutInput) (extquota.LeaseSlotRecord, extquota.LeaseOutboxRecord, error) {
 	if w.isScopeFenced(in.Source, in.TargetKind, in.TargetID) {
 		return extquota.LeaseSlotRecord{}, extquota.LeaseOutboxRecord{}, ErrScopeFenced
+	}
+	if isLegacyOrEmptyBindingRev(in.BindingRev) && in.Source != "codex_degradation" {
+		return extquota.LeaseSlotRecord{}, extquota.LeaseOutboxRecord{}, ErrBindingUnverified
 	}
 	epoch, err := w.EnsureWriterClaim(ctx, snap)
 	if err != nil {
 		return extquota.LeaseSlotRecord{}, extquota.LeaseOutboxRecord{}, err
 	}
 	nowMS := w.nowFunc().UTC().UnixMilli()
-	ttlSec := ComputeLeaseTTLSeconds(in.PollIntervalSec, in.PolicyDeadlineMS, epoch.WriterExpiresAtMS, in.ResetAtMS, nowMS)
+	effectiveDeadlineMS := ComputeEffectiveDeadlineMS(in.PollIntervalSec, in.PolicyDeadlineMS, epoch.WriterExpiresAtMS, in.ResetAtMS, nowMS)
+	if effectiveDeadlineMS <= nowMS {
+		return extquota.LeaseSlotRecord{}, extquota.LeaseOutboxRecord{}, ErrLeaseTTLNonPositive
+	}
+	ttlSec := int((effectiveDeadlineMS - nowMS) / 1000)
 	if ttlSec <= 0 {
 		return extquota.LeaseSlotRecord{}, extquota.LeaseOutboxRecord{}, ErrLeaseTTLNonPositive
+	}
+	if ttlSec > MaxLeaseTTLSeconds {
+		ttlSec = MaxLeaseTTLSeconds
 	}
 	normScope := normalizeModelScope(in.ModelScope)
 	slotID := ComputeSlotID(
 		snap.ServerID, in.TargetKind, in.TargetID, in.BindingRev,
 		normScope, in.Source, in.Reason, in.ConstraintID,
 	)
+
+	leaseExpiresAtMS := nowMS + int64(ttlSec)*1000
+	if leaseExpiresAtMS > effectiveDeadlineMS {
+		leaseExpiresAtMS = effectiveDeadlineMS
+	}
 
 	slotRec := extquota.LeaseSlotRecord{
 		ServerID:         snap.ServerID,
@@ -443,8 +611,8 @@ func (w *LeaseOutboxWorker) EnqueuePut(ctx context.Context, snap cpaext.Authorit
 		DesiredState:     extquota.LeaseStateActive,
 		WriterEpoch:      epoch.WriterEpoch,
 		PolicyRev:        in.PolicyRev,
-		PolicyDeadlineMS: in.PolicyDeadlineMS,
-		LeaseExpiresAtMS: nowMS + int64(ttlSec)*1000,
+		PolicyDeadlineMS: effectiveDeadlineMS,
+		LeaseExpiresAtMS: leaseExpiresAtMS,
 		UpdatedAtMS:      nowMS,
 	}
 
@@ -461,7 +629,7 @@ func (w *LeaseOutboxWorker) EnqueuePut(ctx context.Context, snap cpaext.Authorit
 			WriterEpoch:          epoch.WriterEpoch,
 			Revision:             rev,
 			TTLSeconds:           ttlSec,
-			PolicyDeadlineUnixMS: in.PolicyDeadlineMS,
+			PolicyDeadlineUnixMS: effectiveDeadlineMS,
 			RequireAlternative:   in.RequireAlternative,
 		}
 		b, mErr := json.Marshal(wire)
@@ -514,13 +682,19 @@ func (w *LeaseOutboxWorker) EnqueueDelete(ctx context.Context, snap cpaext.Autho
 	}, nowMS)
 }
 
-// FlushOutbox 按 (writer_epoch, revision) 顺序投递所有到期 pending Outbox 条目。
+// FlushOutbox dispatches pending outbox entries ordered by (writer_epoch, revision).
+// For PUT entries, any entry whose effective policy deadline is missing or has already
+// elapsed (nowMS >= PolicyDeadlineUnixMS) is terminated locally as dead/expired without
+// making a network call. Pending DELETE entries are never blocked by PUT deadlines.
+// All terminal acknowledgements update outbox history and ext_cpa_lease_slots inside one
+// conditional transaction (AckOutboxAndSyncSlotIfCurrent) so late or reordered acks can
+// never regress a higher-revision or fenced slot state.
 func (w *LeaseOutboxWorker) FlushOutbox(ctx context.Context, serverID, currentBootID string) (int, error) {
 	if w == nil || w.authority == nil || w.repo == nil {
 		return 0, cpaext.ErrAuthorityNotConfigured
 	}
-	nowMS := w.nowFunc().UTC().UnixMilli()
-	items, err := w.repo.ListPendingOutbox(ctx, serverID, nowMS, 64)
+	listNowMS := w.nowFunc().UTC().UnixMilli()
+	items, err := w.repo.ListPendingOutbox(ctx, serverID, listNowMS, 64)
 	if err != nil {
 		return 0, err
 	}
@@ -529,10 +703,24 @@ func (w *LeaseOutboxWorker) FlushOutbox(ctx context.Context, serverID, currentBo
 		if ctx.Err() != nil {
 			return ackedCount, ctx.Err()
 		}
-		// 若 CPA 已重启（boot_id 变化），旧 boot_id 的内存租约已自然失效，标记为 dead 不重放防 R05 碰撞。
+		dispatchNowMS := w.nowFunc().UTC().UnixMilli()
+
+		// If CPA restarted (boot_id changed), old boot leases no longer exist in CPA memory.
 		if currentBootID != "" && item.BootID != "" && item.BootID != currentBootID {
-			_ = w.repo.MarkOutboxStatus(ctx, item.ServerID, item.BootID, item.SlotID, item.WriterEpoch, item.Revision,
-				extquota.OutboxStatusDead, "boot_id changed on CPA restart", item.Attempts+1, 0, 0, nowMS)
+			var syncUpdate *extquota.LeaseSlotSyncUpdate
+			if item.Op == extquota.OutboxOpPut {
+				syncUpdate = &extquota.LeaseSlotSyncUpdate{
+					ExpectedDesiredState: extquota.LeaseStateActive,
+					NewDesiredState:      extquota.LeaseStateExpired,
+					LeaseExpiresAtMS:     0,
+				}
+			}
+			if _, ackErr := w.repo.AckOutboxAndSyncSlotIfCurrent(
+				ctx, item, extquota.OutboxStatusDead, "boot_id changed on CPA restart",
+				item.Attempts+1, 0, syncUpdate, dispatchNowMS,
+			); ackErr != nil && !errors.Is(ackErr, extquota.ErrNotFound) {
+				return ackedCount, ackErr
+			}
 			continue
 		}
 
@@ -541,9 +729,55 @@ func (w *LeaseOutboxWorker) FlushOutbox(ctx context.Context, serverID, currentBo
 			hdr.Set(cpaext.BootIDHeader, item.BootID)
 		}
 		var req cpaext.ManagementRequest
+		var putDeadlineMS int64
 		slotPath := cpaRuntimeOverridesBasePath + "/" + url.PathEscape(item.SlotID)
 		switch item.Op {
 		case extquota.OutboxOpPut:
+			var wire cpaext.RuntimeOverridePutRequestDTO
+			if uErr := json.Unmarshal([]byte(item.PayloadJSON), &wire); uErr != nil {
+				if _, ackErr := w.repo.AckOutboxAndSyncSlotIfCurrent(
+					ctx, item, extquota.OutboxStatusDead, "invalid PUT outbox payload",
+					item.Attempts+1, 0, &extquota.LeaseSlotSyncUpdate{
+						ExpectedDesiredState: extquota.LeaseStateActive,
+						NewDesiredState:      extquota.LeaseStateExpired,
+						LeaseExpiresAtMS:     0,
+					}, dispatchNowMS,
+				); ackErr != nil && !errors.Is(ackErr, extquota.ErrNotFound) {
+					return ackedCount, ackErr
+				}
+				continue
+			}
+			putDeadlineMS = wire.PolicyDeadlineUnixMS
+			if isLegacyOrEmptyBindingRev(wire.BindingRev) && !strings.EqualFold(strings.TrimSpace(wire.Source), "codex_degradation") {
+				if _, ackErr := w.repo.AckOutboxAndSyncSlotIfCurrent(
+					ctx, item, extquota.OutboxStatusCancelled, "legacy or empty binding_rev",
+					item.Attempts+1, 0, &extquota.LeaseSlotSyncUpdate{
+						ExpectedDesiredState: extquota.LeaseStateActive,
+						NewDesiredState:      extquota.LeaseStateExpired,
+						LeaseExpiresAtMS:     0,
+					}, dispatchNowMS,
+				); ackErr != nil && !errors.Is(ackErr, extquota.ErrNotFound) {
+					return ackedCount, ackErr
+				}
+				continue
+			}
+			if putDeadlineMS <= 0 || dispatchNowMS >= putDeadlineMS {
+				reason := "effective policy deadline expired before dispatch"
+				if putDeadlineMS <= 0 {
+					reason = "missing effective policy deadline"
+				}
+				if _, ackErr := w.repo.AckOutboxAndSyncSlotIfCurrent(
+					ctx, item, extquota.OutboxStatusDead, reason,
+					item.Attempts+1, 0, &extquota.LeaseSlotSyncUpdate{
+						ExpectedDesiredState: extquota.LeaseStateActive,
+						NewDesiredState:      extquota.LeaseStateExpired,
+						LeaseExpiresAtMS:     0,
+					}, dispatchNowMS,
+				); ackErr != nil && !errors.Is(ackErr, extquota.ErrNotFound) {
+					return ackedCount, ackErr
+				}
+				continue
+			}
 			req = cpaext.ManagementRequest{
 				Method:  http.MethodPut,
 				Path:    slotPath,
@@ -557,68 +791,108 @@ func (w *LeaseOutboxWorker) FlushOutbox(ctx context.Context, serverID, currentBo
 				Method:  http.MethodDelete,
 				Path:    slotPath,
 				Headers: hdr,
-				Body:    nil, // 严禁在 DELETE 中依赖请求体。
+				Body:    nil, // Never rely on request body for DELETE.
 			}
 		default:
-			_ = w.repo.MarkOutboxStatus(ctx, item.ServerID, item.BootID, item.SlotID, item.WriterEpoch, item.Revision,
-				extquota.OutboxStatusDead, "unknown outbox op: "+item.Op, item.Attempts+1, 0, 0, nowMS)
+			if _, ackErr := w.repo.AckOutboxAndSyncSlotIfCurrent(
+				ctx, item, extquota.OutboxStatusDead, "unknown outbox op: "+item.Op,
+				item.Attempts+1, 0, nil, dispatchNowMS,
+			); ackErr != nil && !errors.Is(ackErr, extquota.ErrNotFound) {
+				return ackedCount, ackErr
+			}
 			continue
 		}
 
 		resp, doErr := w.authority.Do(ctx, req)
+		ackNowMS := w.nowFunc().UTC().UnixMilli()
 		if doErr != nil {
 			retryDelay := backoffMillis(item.Attempts + 1)
-			_ = w.repo.MarkOutboxStatus(ctx, item.ServerID, item.BootID, item.SlotID, item.WriterEpoch, item.Revision,
-				extquota.OutboxStatusPending, doErr.Error(), item.Attempts+1, nowMS+retryDelay, 0, nowMS)
+			if err := w.repo.MarkOutboxStatus(ctx, item.ServerID, item.BootID, item.SlotID, item.WriterEpoch, item.Revision,
+				extquota.OutboxStatusPending, doErr.Error(), item.Attempts+1, ackNowMS+retryDelay, 0, ackNowMS); err != nil {
+				return ackedCount, err
+			}
 			continue
 		}
 
 		switch {
 		case resp.StatusCode >= 200 && resp.StatusCode < 300:
-			_ = w.repo.MarkOutboxStatus(ctx, item.ServerID, item.BootID, item.SlotID, item.WriterEpoch, item.Revision,
-				extquota.OutboxStatusAcked, "", item.Attempts+1, 0, nowMS, nowMS)
+			var syncUpdate *extquota.LeaseSlotSyncUpdate
 			if item.Op == extquota.OutboxOpPut && len(resp.Body) > 0 {
 				var slotDTO cpaext.RuntimeOverrideSlotDTO
-				if err := json.Unmarshal(resp.Body, &slotDTO); err == nil {
+				if uErr := json.Unmarshal(resp.Body, &slotDTO); uErr == nil {
 					exp := slotDTO.ExpiresAtUnixMS
 					if exp == 0 && slotDTO.TTLSeconds > 0 {
-						exp = nowMS + int64(slotDTO.TTLSeconds)*1000
+						exp = ackNowMS + int64(slotDTO.TTLSeconds)*1000
 					}
-					_ = w.repo.UpdateLeaseSlotSync(ctx, item.ServerID, item.SlotID, extquota.LeaseStateActive,
-						exp, slotDTO.Suppressed, slotDTO.SuppressedReason, nowMS)
+					if putDeadlineMS > 0 && (exp == 0 || exp > putDeadlineMS) {
+						exp = putDeadlineMS
+					}
+					syncUpdate = &extquota.LeaseSlotSyncUpdate{
+						ExpectedDesiredState: extquota.LeaseStateActive,
+						NewDesiredState:      extquota.LeaseStateActive,
+						LeaseExpiresAtMS:     exp,
+						Suppressed:           slotDTO.Suppressed,
+						SuppressedReason:     slotDTO.SuppressedReason,
+					}
 				}
 			} else if item.Op == extquota.OutboxOpDelete {
-				_ = w.repo.UpdateLeaseSlotSync(ctx, item.ServerID, item.SlotID, extquota.LeaseStateRevoked,
-					0, false, "", nowMS)
+				syncUpdate = &extquota.LeaseSlotSyncUpdate{
+					ExpectedDesiredState: extquota.LeaseStateRevoked,
+					NewDesiredState:      extquota.LeaseStateRevoked,
+					LeaseExpiresAtMS:     0,
+					Suppressed:           false,
+					SuppressedReason:     "",
+				}
+			}
+			if _, ackErr := w.repo.AckOutboxAndSyncSlotIfCurrent(
+				ctx, item, extquota.OutboxStatusAcked, "",
+				item.Attempts+1, ackNowMS, syncUpdate, ackNowMS,
+			); ackErr != nil && !errors.Is(ackErr, extquota.ErrNotFound) {
+				return ackedCount, ackErr
 			}
 			ackedCount++
 
 		case item.Op == extquota.OutboxOpDelete && resp.StatusCode == http.StatusNotFound:
-			// DELETE 目标槽位已不存在视为幂等撤销成功。
-			_ = w.repo.MarkOutboxStatus(ctx, item.ServerID, item.BootID, item.SlotID, item.WriterEpoch, item.Revision,
-				extquota.OutboxStatusAcked, "", item.Attempts+1, 0, nowMS, nowMS)
-			_ = w.repo.UpdateLeaseSlotSync(ctx, item.ServerID, item.SlotID, extquota.LeaseStateRevoked,
-				0, false, "", nowMS)
+			// DELETE 404 is treated as idempotent revocation while guarding against stale acks.
+			syncUpdate := &extquota.LeaseSlotSyncUpdate{
+				ExpectedDesiredState: extquota.LeaseStateRevoked,
+				NewDesiredState:      extquota.LeaseStateRevoked,
+				LeaseExpiresAtMS:     0,
+				Suppressed:           false,
+				SuppressedReason:     "",
+			}
+			if _, ackErr := w.repo.AckOutboxAndSyncSlotIfCurrent(
+				ctx, item, extquota.OutboxStatusAcked, "",
+				item.Attempts+1, ackNowMS, syncUpdate, ackNowMS,
+			); ackErr != nil && !errors.Is(ackErr, extquota.ErrNotFound) {
+				return ackedCount, ackErr
+			}
 			ackedCount++
 
 		case resp.StatusCode == http.StatusConflict:
-			// 409 Conflict：低版本、已被封存或 boot_id 冲突，终止该旧条目不再重试。
-			_ = w.repo.MarkOutboxStatus(ctx, item.ServerID, item.BootID, item.SlotID, item.WriterEpoch, item.Revision,
-				extquota.OutboxStatusDead, fmt.Sprintf("HTTP 409 conflict: %s", truncateOutboxErr(resp.Body)),
-				item.Attempts+1, 0, 0, nowMS)
+			// 409 Conflict (stale revision, fenced epoch, boot mismatch, or deadline_expired):
+			// archive outbox entry as dead without touching higher-revision slot state.
+			if _, ackErr := w.repo.AckOutboxAndSyncSlotIfCurrent(
+				ctx, item, extquota.OutboxStatusDead, fmt.Sprintf("HTTP 409 conflict: %s", truncateOutboxErr(resp.Body)),
+				item.Attempts+1, 0, nil, ackNowMS,
+			); ackErr != nil && !errors.Is(ackErr, extquota.ErrNotFound) {
+				return ackedCount, ackErr
+			}
 
 		default:
 			retryDelay := backoffMillis(item.Attempts + 1)
-			_ = w.repo.MarkOutboxStatus(ctx, item.ServerID, item.BootID, item.SlotID, item.WriterEpoch, item.Revision,
+			if err := w.repo.MarkOutboxStatus(ctx, item.ServerID, item.BootID, item.SlotID, item.WriterEpoch, item.Revision,
 				extquota.OutboxStatusPending, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, truncateOutboxErr(resp.Body)),
-				item.Attempts+1, nowMS+retryDelay, 0, nowMS)
+				item.Attempts+1, ackNowMS+retryDelay, 0, ackNowMS); err != nil {
+				return ackedCount, err
+			}
 		}
 	}
 	return ackedCount, nil
 }
 
-// RenewDueLeases 扫描已到达 TTL/2 的活跃租约槽位：仅当 freshChecker 确认存在更新的合格耗尽证据时才入队续期 PUT；
-// 若无新证据则绝不盲目续期，让租约在 CPA 侧自然到期退出。
+// RenewDueLeases scans active lease slots past TTL/2 and enqueues a renewal PUT
+// only when freshChecker confirms newer valid exhausted evidence.
 func (w *LeaseOutboxWorker) RenewDueLeases(ctx context.Context, snap cpaext.AuthoritySnapshot, freshChecker FreshEvidenceChecker) (int, error) {
 	if w == nil || w.repo == nil || freshChecker == nil {
 		return 0, nil
@@ -637,15 +911,15 @@ func (w *LeaseOutboxWorker) RenewDueLeases(ctx context.Context, snap cpaext.Auth
 			continue
 		}
 		if slot.BootID != "" && snap.BootID != "" && slot.BootID != snap.BootID {
-			// CPA 重启后旧 boot 租约已失效，同步标记本地过期。
-			_ = w.repo.UpdateLeaseSlotSync(ctx, slot.ServerID, slot.SlotID, extquota.LeaseStateExpired, 0, false, "", nowMS)
+			// Old boot leases are expired on CPA restart; conditionally expire local row.
+			_, _ = w.repo.ExpireLeaseSlotIfCurrent(ctx, slot.ServerID, slot.SlotID, slot.BootID, slot.WriterEpoch, slot.MaxRevision, nowMS)
 			continue
 		}
 		if nowMS >= slot.LeaseExpiresAtMS {
-			_ = w.repo.UpdateLeaseSlotSync(ctx, slot.ServerID, slot.SlotID, extquota.LeaseStateExpired, 0, false, "", nowMS)
+			_, _ = w.repo.ExpireLeaseSlotIfCurrent(ctx, slot.ServerID, slot.SlotID, slot.BootID, slot.WriterEpoch, slot.MaxRevision, nowMS)
 			continue
 		}
-		// 判断是否到达 TTL / 2 续期窗口。
+		// Check whether the slot has entered the TTL/2 renewal window.
 		halfPointMS := slot.UpdatedAtMS + (slot.LeaseExpiresAtMS-slot.UpdatedAtMS)/2
 		if nowMS < halfPointMS {
 			continue
@@ -654,29 +928,32 @@ func (w *LeaseOutboxWorker) RenewDueLeases(ctx context.Context, snap cpaext.Auth
 			continue
 		}
 
-		// 关键安全不变量：必须凭更新后的合格耗尽证据才允许续期。
+		// Require fresh exhausted evidence before renewing.
 		stillExhausted, pollSec, resetAtMS, checkErr := freshChecker(ctx, slot)
 		if checkErr != nil || !stillExhausted {
 			continue
 		}
+		// Pass PolicyDeadlineMS=0 on fresh-evidence renewal so the renewed lease recomputes
+		// a new effective deadline bounded by fresh resetAtMS, evidence validity, writer_epoch, and 900s.
 		_, _, enqErr := w.EnqueuePut(ctx, snap, LeasePutInput{
-			InstallationID:   snap.InstallationID,
-			ConnectionID:     snap.ConnectionID,
-			ServerID:         snap.ServerID,
-			BootID:           snap.BootID,
-			ConnectionEpoch:  snap.ConnectionEpoch,
-			PolicyRev:        slot.PolicyRev,
-			TargetKind:       slot.TargetKind,
-			TargetID:         slot.TargetID,
-			BindingRev:       slot.BindingRev,
-			ModelScope:       slot.ModelScope,
-			Source:           slot.Source,
-			Reason:           slot.Reason,
-			ConstraintID:     slot.ConstraintID,
-			Action:           slot.Action,
-			PollIntervalSec:  pollSec,
-			PolicyDeadlineMS: slot.PolicyDeadlineMS,
-			ResetAtMS:        resetAtMS,
+			InstallationID:     snap.InstallationID,
+			ConnectionID:       snap.ConnectionID,
+			ServerID:           snap.ServerID,
+			BootID:             snap.BootID,
+			ConnectionEpoch:    snap.ConnectionEpoch,
+			PolicyRev:          slot.PolicyRev,
+			TargetKind:         slot.TargetKind,
+			TargetID:           slot.TargetID,
+			BindingRev:         slot.BindingRev,
+			ModelScope:         slot.ModelScope,
+			Source:             slot.Source,
+			Reason:             slot.Reason,
+			ConstraintID:       slot.ConstraintID,
+			Action:             slot.Action,
+			PollIntervalSec:    pollSec,
+			PolicyDeadlineMS:   0,
+			ResetAtMS:          resetAtMS,
+			RequireAlternative: requiresAlternativeForAction(slot.Action),
 		})
 		if enqErr == nil {
 			renewed++

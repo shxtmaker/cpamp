@@ -23,6 +23,7 @@ const (
 	PoolPaid    = "paid"
 	PoolShared  = "shared"
 	PoolKey     = "key"
+	PoolTool    = "tool"
 
 	MetricStatusNormal    = "normal"
 	MetricStatusWarning   = "warning"
@@ -33,6 +34,7 @@ const (
 	SnapshotStatusOK                     = "ok"
 	SnapshotStatusStale                  = "stale"
 	SnapshotStatusError                  = "error"
+	SnapshotStatusBindingUnverified      = "binding_unverified"
 	SnapshotStatusUnconfigured           = "unconfigured"
 	SnapshotStatusUnsupported            = "unsupported"
 	SnapshotStatusTrialHoldUninitialized = "trial_hold_uninitialized"
@@ -69,6 +71,7 @@ var (
 	ErrInvalidConfig     = errors.New("providerquota: invalid quota configuration")
 	ErrUnsupportedSource = errors.New("providerquota: unsupported quota source")
 	ErrSchemaMismatch    = errors.New("providerquota: upstream quota schema mismatch")
+	ErrBindingUnverified = errors.New("providerquota: target binding_rev unverified or missing")
 )
 
 // QuotaMetricItem 为归一化多维额度/积分指标，与 apps/web/src/types/extensions.ts 对齐。
@@ -146,23 +149,36 @@ type ThresholdConfig struct {
 	Currency                   string   `json:"currency,omitempty"`
 }
 
-// ProviderQuotaConfig 为面向 API 与服务层的额度配置 DTO（严禁携带明文凭据）。
+// ProviderQuotaConfig is the quota configuration DTO exposed by the API and service layer
+// (never carries plaintext credentials).
 type ProviderQuotaConfig struct {
-	TargetKind      string           `json:"target_kind"`
-	TargetID        string           `json:"target_id"`
-	Source          string           `json:"source"`
-	ScopeKey        string           `json:"scope_key,omitempty"`
-	Enabled         bool             `json:"enabled"`
-	PollIntervalSec int              `json:"poll_interval_sec"`
-	AutoAction      string           `json:"auto_action"`
-	Threshold       *ThresholdConfig `json:"threshold,omitempty"`
-	HasSecret       bool             `json:"has_secret,omitempty"`
-	SecretUpdatedAt int64            `json:"secret_updated_at_ms,omitempty"`
-	SecretRefID     string           `json:"secret_ref_id,omitempty"`
-	CustomEndpoint  string           `json:"custom_endpoint,omitempty"`
-	AccountID       string           `json:"account_id,omitempty"`
-	WorkspaceID     string           `json:"workspace_id,omitempty"`
-	ExtraConfig     map[string]any   `json:"extra_config,omitempty"`
+	TargetKind       string           `json:"target_kind"`
+	TargetID         string           `json:"target_id"`
+	Source           string           `json:"source"`
+	ScopeKey         string           `json:"scope_key,omitempty"`
+	Enabled          bool             `json:"enabled"`
+	PollIntervalSec  int              `json:"poll_interval_sec"`
+	AutoAction       string           `json:"auto_action"`
+	Threshold        *ThresholdConfig `json:"threshold,omitempty"`
+	HasSecret        bool             `json:"has_secret,omitempty"`
+	SecretUpdatedAt  int64            `json:"secret_updated_at_ms,omitempty"`
+	SecretRefID      string           `json:"secret_ref_id,omitempty"`
+	CustomEndpoint   string           `json:"custom_endpoint,omitempty"`
+	AccountID        string           `json:"account_id,omitempty"`
+	WorkspaceID      string           `json:"workspace_id,omitempty"`
+	ExtraConfig      map[string]any   `json:"extra_config,omitempty"`
+	PolicyRev        uint64           `json:"policy_rev,omitempty"`
+	PreviousSource   string           `json:"previous_source,omitempty"`
+	PreviousScopeKey string           `json:"previous_scope_key,omitempty"`
+}
+
+// SaveConfigResult captures the persisted config together with any source-replacement
+// disable and fencing outcomes.
+type SaveConfigResult struct {
+	Config          ProviderQuotaConfig   `json:"config"`
+	Fence           *FenceResult          `json:"fence,omitempty"`
+	FencePending    bool                  `json:"fence_pending"`
+	DisabledConfigs []ProviderQuotaConfig `json:"disabled_configs,omitempty"`
 }
 
 // SecretMetadata 仅回显独立查账凭据的配置状态与更新时间，绝不输出明文。
@@ -202,6 +218,8 @@ func ValidateConfig(cfg *ProviderQuotaConfig) error {
 	cfg.TargetID = strings.TrimSpace(cfg.TargetID)
 	cfg.Source = strings.ToLower(strings.TrimSpace(cfg.Source))
 	cfg.AutoAction = strings.ToLower(strings.TrimSpace(cfg.AutoAction))
+	cfg.PreviousSource = strings.ToLower(strings.TrimSpace(cfg.PreviousSource))
+	cfg.PreviousScopeKey = strings.TrimSpace(cfg.PreviousScopeKey)
 	if cfg.TargetKind == "" {
 		cfg.TargetKind = "provider"
 	}
@@ -218,6 +236,11 @@ func ValidateConfig(cfg *ProviderQuotaConfig) error {
 	}
 	if !IsKnownSource(cfg.Source) {
 		return fmt.Errorf("%w: %q", ErrUnsupportedSource, cfg.Source)
+	}
+	// Disabled source always normalizes polling off and auto_action to none.
+	if cfg.Source == SourceDisabled {
+		cfg.Enabled = false
+		cfg.AutoAction = AutoActionNone
 	}
 	if cfg.PollIntervalSec == 0 {
 		cfg.PollIntervalSec = DefaultPollIntervalSec
@@ -288,6 +311,16 @@ func IsKnownSource(source string) bool {
 		_, ok := LookupSubscriptionProvider(source)
 		return ok
 	}
+}
+
+// IsPollableSource reports whether source is a valid active polling adapter
+// (strictly excluding "disabled", empty, and unrecognized source identifiers).
+func IsPollableSource(source string) bool {
+	norm := strings.ToLower(strings.TrimSpace(source))
+	if norm == "" || norm == SourceDisabled {
+		return false
+	}
+	return IsKnownSource(norm)
 }
 
 // IsSharedWalletSource 判断来源是否属于同账户多 Key 共享钱包（汇总时禁止重复相加）。

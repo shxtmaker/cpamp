@@ -4,6 +4,7 @@ import type { ProviderQuotaSnapshot } from '@/types';
 import { buildProviderRows } from '../ProviderTable/rowData';
 import type { ProviderRecentUsageMap } from '../utils';
 import { ProviderQuotaOverviewCard } from './ProviderQuotaOverviewCard';
+import { resolveCompactQuotaSummary } from './quotaFormatters';
 
 const mocks = vi.hoisted(() => ({
   queryQuotas: vi.fn(),
@@ -321,6 +322,69 @@ describe('ProviderQuotaOverviewCard', () => {
       expect.stringContaining('source and non-empty secret are required'),
       'error'
     );
+
+    act(() => renderer.unmount());
+  });
+
+  it('F10: manual refresh omits hardcoded default binding_rev and surfaces binding_unverified status clearly', async () => {
+    const row = buildSampleRow();
+    const initial = buildSnapshot();
+    const unverifiedSnapshot: ProviderQuotaSnapshot = {
+      target_kind: 'provider',
+      target_id: 'p_openrouter_main',
+      source: 'deepseek',
+      status: 'binding_unverified',
+      stale: false,
+      error_code: 'binding_rev_mismatch',
+      error_message: 'catalog binding_rev changed during collection',
+      metrics: [],
+      lease_badge: null,
+    };
+    mocks.refreshQuota.mockResolvedValueOnce(unverifiedSnapshot);
+
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <ProviderQuotaOverviewCard
+          row={row}
+          managerServiceAvailable
+          managerServiceBase="https://panel.example/api/v2/cpamp"
+          initialSnapshot={initial}
+          writable
+        />
+      );
+    });
+
+    const refreshBtn = renderer.root.findByProps({ 'data-testid': 'quota-manual-refresh-btn' });
+    await act(async () => {
+      await refreshBtn.props.onClick();
+    });
+
+    // Manual refresh must NOT pass a hardcoded "default" binding_rev.
+    expect(mocks.refreshQuota).toHaveBeenCalledTimes(1);
+    const sentRefreshPayload = mocks.refreshQuota.mock.calls[0][2] as Record<string, unknown>;
+    expect(sentRefreshPayload).toEqual({
+      target_kind: 'provider',
+      target_id: 'p_openrouter_main',
+    });
+    expect(sentRefreshPayload.binding_rev).toBeUndefined();
+
+    // Card displays clear "待核对" badge & detail banner (never swallowing as ok or unconfigured).
+    const badge = renderer.root.findByProps({ 'data-testid': 'quota-binding-unverified-badge' });
+    expect(extractText(badge)).toContain('待核对');
+    const banner = renderer.root.findByProps({ 'data-testid': 'quota-binding-unverified-banner' });
+    expect(extractText(banner)).toContain('catalog binding_rev changed during collection');
+    expect(renderer.root.findAllByProps({ 'data-testid': 'quota-lease-badge' })).toHaveLength(0);
+
+    // Compact summary formatter also surfaces "待核对" warning pill even when metrics are empty.
+    const compact = resolveCompactQuotaSummary(
+      unverifiedSnapshot,
+      (_key, options) => String(options?.defaultValue ?? _key)
+    );
+    expect(compact).toMatchObject({
+      text: '待核对',
+      tone: 'warn',
+    });
 
     act(() => renderer.unmount());
   });

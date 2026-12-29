@@ -1,0 +1,562 @@
+{
+  "schema_version": 1,
+  "description": "Shared F07 high-risk group-policy preview transition vectors consumed by both Manager Go tests (extrouting) and Web Vitest tests (providerGroupsPolicy).",
+  "http_428_preview_required_contract": {
+    "status": 428,
+    "error": "preview_confirmation_required",
+    "code": "preview_confirmation_required",
+    "preview_required": true
+  },
+  "vectors": [
+    {
+      "id": "disabled_deny_to_enabled_deny",
+      "description": "Re-enabling group routing while unbound-policy is already deny activates unbound rejection and requires preview.",
+      "initial": {
+        "provider-groups": [
+          {
+            "id": "default1",
+            "enabled": true,
+            "members": [
+              {
+                "kind": "provider",
+                "id": "p_primary",
+                "weight": 1
+              }
+            ]
+          }
+        ],
+        "group-routing": {
+          "enabled": false,
+          "default-group": "default1",
+          "unbound-policy": "deny"
+        }
+      },
+      "draft": {
+        "provider-groups": [
+          {
+            "id": "default1",
+            "enabled": true,
+            "members": [
+              {
+                "kind": "provider",
+                "id": "p_primary",
+                "weight": 1
+              }
+            ]
+          }
+        ],
+        "group-routing": {
+          "enabled": true,
+          "default-group": "default1",
+          "unbound-policy": "deny"
+        }
+      },
+      "preview_required": true
+    },
+    {
+      "id": "enabled_default_to_enabled_deny",
+      "description": "Switching unbound-policy from default to deny while routing is enabled requires preview.",
+      "initial": {
+        "provider-groups": [
+          {
+            "id": "default1",
+            "enabled": true,
+            "members": [
+              {
+                "kind": "provider",
+                "id": "p_primary",
+                "weight": 1
+              }
+            ]
+          }
+        ],
+        "group-routing": {
+          "enabled": true,
+          "default-group": "default1",
+          "unbound-policy": "default"
+        }
+      },
+      "draft": {
+        "provider-groups": [
+          {
+            "id": "default1",
+            "enabled": true,
+            "members": [
+              {
+                "kind": "provider",
+                "id": "p_primary",
+                "weight": 1
+              }
+            ]
+          }
+        ],
+        "group-routing": {
+          "enabled": true,
+          "default-group": "default1",
+          "unbound-policy": "deny"
+        }
+      },
+      "preview_required": true
+    },
+    {
+      "id": "disabled_default_to_enabled_deny",
+      "description": "Simultaneously enabling routing and switching unbound-policy from default to deny requires preview.",
+      "initial": {
+        "provider-groups": [
+          {
+            "id": "default1",
+            "enabled": true,
+            "members": [
+              {
+                "kind": "provider",
+                "id": "p_primary",
+                "weight": 1
+              }
+            ]
+          }
+        ],
+        "group-routing": {
+          "enabled": false,
+          "default-group": "default1",
+          "unbound-policy": "default"
+        }
+      },
+      "draft": {
+        "provider-groups": [
+          {
+            "id": "default1",
+            "enabled": true,
+            "members": [
+              {
+                "kind": "provider",
+                "id": "p_primary",
+                "weight": 1
+              }
+            ]
+          }
+        ],
+        "group-routing": {
+          "enabled": true,
+          "default-group": "default1",
+          "unbound-policy": "deny"
+        }
+      },
+      "preview_required": true
+    },
+    {
+      "id": "disabled_empty_unbound_to_enabled_deny",
+      "description": "Empty initial unbound-policy normalizes to default; enabling routing with deny requires preview.",
+      "initial": {
+        "provider-groups": [
+          {
+            "id": "default1",
+            "enabled": true,
+            "members": [
+              {
+                "kind": "provider",
+                "id": "p_primary",
+                "weight": 1
+              }
+            ]
+          }
+        ],
+        "group-routing": {
+          "enabled": false,
+          "default-group": "default1",
+          "unbound-policy": ""
+        }
+      },
+      "draft": {
+        "provider-groups": [
+          {
+            "id": "default1",
+            "enabled": true,
+            "members": [
+              {
+                "kind": "provider",
+                "id": "p_primary",
+                "weight": 1
+              }
+            ]
+          }
+        ],
+        "group-routing": {
+          "enabled": true,
+          "default-group": "default1",
+          "unbound-policy": "deny"
+        }
+      },
+      "preview_required": true
+    },
+    {
+      "id": "enabled_empty_unbound_to_enabled_deny",
+      "description": "Empty initial unbound-policy normalizes to default; switching to deny while enabled requires preview.",
+      "initial": {
+        "provider-groups": [
+          {
+            "id": "default1",
+            "enabled": true,
+            "members": [
+              {
+                "kind": "provider",
+                "id": "p_primary",
+                "weight": 1
+              }
+            ]
+          }
+        ],
+        "group-routing": {
+          "enabled": true,
+          "default-group": "default1"
+        }
+      },
+      "draft": {
+        "provider-groups": [
+          {
+            "id": "default1",
+            "enabled": true,
+            "members": [
+              {
+                "kind": "provider",
+                "id": "p_primary",
+                "weight": 1
+              }
+            ]
+          }
+        ],
+        "group-routing": {
+          "enabled": true,
+          "default-group": "default1",
+          "unbound-policy": "deny"
+        }
+      },
+      "preview_required": true
+    },
+    {
+      "id": "null_initial_to_enabled_deny",
+      "description": "Creating an enabled deny policy without a prior snapshot requires preview.",
+      "initial": null,
+      "draft": {
+        "provider-groups": [
+          {
+            "id": "default1",
+            "enabled": true,
+            "members": [
+              {
+                "kind": "provider",
+                "id": "p_primary",
+                "weight": 1
+              }
+            ]
+          }
+        ],
+        "group-routing": {
+          "enabled": true,
+          "default-group": "default1",
+          "unbound-policy": "deny"
+        }
+      },
+      "preview_required": true
+    },
+    {
+      "id": "null_initial_to_disabled_deny",
+      "description": "Creating a disabled deny policy without a prior snapshot does not activate rejection yet.",
+      "initial": null,
+      "draft": {
+        "provider-groups": [
+          {
+            "id": "default1",
+            "enabled": true,
+            "members": [
+              {
+                "kind": "provider",
+                "id": "p_primary",
+                "weight": 1
+              }
+            ]
+          }
+        ],
+        "group-routing": {
+          "enabled": false,
+          "default-group": "default1",
+          "unbound-policy": "deny"
+        }
+      },
+      "preview_required": false
+    },
+    {
+      "id": "disabled_default_to_disabled_deny",
+      "description": "Changing unbound-policy from default to deny while routing remains disabled does not activate rejection yet.",
+      "initial": {
+        "provider-groups": [
+          {
+            "id": "default1",
+            "enabled": true,
+            "members": [
+              {
+                "kind": "provider",
+                "id": "p_primary",
+                "weight": 1
+              }
+            ]
+          }
+        ],
+        "group-routing": {
+          "enabled": false,
+          "default-group": "default1",
+          "unbound-policy": "default"
+        }
+      },
+      "draft": {
+        "provider-groups": [
+          {
+            "id": "default1",
+            "enabled": true,
+            "members": [
+              {
+                "kind": "provider",
+                "id": "p_primary",
+                "weight": 1
+              }
+            ]
+          }
+        ],
+        "group-routing": {
+          "enabled": false,
+          "default-group": "default1",
+          "unbound-policy": "deny"
+        }
+      },
+      "preview_required": false
+    },
+    {
+      "id": "enabled_deny_normal_edit",
+      "description": "Routine edit while routing is already enabled with deny does not require high-risk preview.",
+      "initial": {
+        "provider-groups": [
+          {
+            "id": "default1",
+            "enabled": true,
+            "members": [
+              {
+                "kind": "provider",
+                "id": "p_primary",
+                "weight": 1
+              }
+            ]
+          }
+        ],
+        "group-routing": {
+          "enabled": true,
+          "max-attempts": 3,
+          "default-group": "default1",
+          "unbound-policy": "deny"
+        }
+      },
+      "draft": {
+        "provider-groups": [
+          {
+            "id": "default1",
+            "enabled": true,
+            "members": [
+              {
+                "kind": "provider",
+                "id": "p_primary",
+                "weight": 1
+              }
+            ]
+          }
+        ],
+        "group-routing": {
+          "enabled": true,
+          "max-attempts": 4,
+          "default-group": "default1",
+          "unbound-policy": "deny"
+        }
+      },
+      "preview_required": false
+    },
+    {
+      "id": "enabled_deny_to_disabled_deny",
+      "description": "Disabling group routing while unbound-policy is deny relaxes isolation and does not require preview.",
+      "initial": {
+        "provider-groups": [
+          {
+            "id": "default1",
+            "enabled": true,
+            "members": [
+              {
+                "kind": "provider",
+                "id": "p_primary",
+                "weight": 1
+              }
+            ]
+          }
+        ],
+        "group-routing": {
+          "enabled": true,
+          "default-group": "default1",
+          "unbound-policy": "deny"
+        }
+      },
+      "draft": {
+        "provider-groups": [
+          {
+            "id": "default1",
+            "enabled": true,
+            "members": [
+              {
+                "kind": "provider",
+                "id": "p_primary",
+                "weight": 1
+              }
+            ]
+          }
+        ],
+        "group-routing": {
+          "enabled": false,
+          "default-group": "default1",
+          "unbound-policy": "deny"
+        }
+      },
+      "preview_required": false
+    },
+    {
+      "id": "enabled_deny_to_enabled_default",
+      "description": "Relaxing unbound-policy from deny back to default does not require preview.",
+      "initial": {
+        "provider-groups": [
+          {
+            "id": "default1",
+            "enabled": true,
+            "members": [
+              {
+                "kind": "provider",
+                "id": "p_primary",
+                "weight": 1
+              }
+            ]
+          }
+        ],
+        "group-routing": {
+          "enabled": true,
+          "default-group": "default1",
+          "unbound-policy": "deny"
+        }
+      },
+      "draft": {
+        "provider-groups": [
+          {
+            "id": "default1",
+            "enabled": true,
+            "members": [
+              {
+                "kind": "provider",
+                "id": "p_primary",
+                "weight": 1
+              }
+            ]
+          }
+        ],
+        "group-routing": {
+          "enabled": true,
+          "default-group": "default1",
+          "unbound-policy": "default"
+        }
+      },
+      "preview_required": false
+    },
+    {
+      "id": "disabled_default_to_enabled_default",
+      "description": "Enabling group routing with unbound-policy default does not require high-risk preview.",
+      "initial": {
+        "provider-groups": [
+          {
+            "id": "default1",
+            "enabled": true,
+            "members": [
+              {
+                "kind": "provider",
+                "id": "p_primary",
+                "weight": 1
+              }
+            ]
+          }
+        ],
+        "group-routing": {
+          "enabled": false,
+          "default-group": "default1",
+          "unbound-policy": "default"
+        }
+      },
+      "draft": {
+        "provider-groups": [
+          {
+            "id": "default1",
+            "enabled": true,
+            "members": [
+              {
+                "kind": "provider",
+                "id": "p_primary",
+                "weight": 1
+              }
+            ]
+          }
+        ],
+        "group-routing": {
+          "enabled": true,
+          "default-group": "default1",
+          "unbound-policy": "default"
+        }
+      },
+      "preview_required": false
+    },
+    {
+      "id": "enabled_default_normal_edit",
+      "description": "Routine edit while routing is enabled with default does not require preview.",
+      "initial": {
+        "provider-groups": [
+          {
+            "id": "default1",
+            "enabled": true,
+            "members": [
+              {
+                "kind": "provider",
+                "id": "p_primary",
+                "weight": 1
+              }
+            ]
+          }
+        ],
+        "group-routing": {
+          "enabled": true,
+          "max-attempts": 3,
+          "default-group": "default1",
+          "unbound-policy": "default"
+        }
+      },
+      "draft": {
+        "provider-groups": [
+          {
+            "id": "default1",
+            "enabled": true,
+            "members": [
+              {
+                "kind": "provider",
+                "id": "p_primary",
+                "weight": 1
+              }
+            ]
+          }
+        ],
+        "group-routing": {
+          "enabled": true,
+          "max-attempts": 4,
+          "default-group": "default1",
+          "unbound-policy": "default"
+        }
+      },
+      "preview_required": false
+    }
+  ]
+}

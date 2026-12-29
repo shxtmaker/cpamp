@@ -285,6 +285,7 @@ func (s *Service) Preview(ctx context.Context, clientSession string, req Routing
 	resp := RoutingPreviewResponse{
 		Status:          StatusOK,
 		Valid:           analysis.Valid,
+		PreviewRequired: analysis.HighRiskSwitch,
 		Warnings:        analysis.Warnings,
 		Errors:          analysis.Errors,
 		AffectedClients: analysis.AffectedClients,
@@ -744,11 +745,26 @@ func (s *Service) issuePreview(snap cpaext.AuthoritySnapshot, clientSession, pol
 }
 
 func (s *Service) verifyPreview(snap cpaext.AuthoritySnapshot, clientSession, previewID, policyDigest string, highRisk bool) error {
-	if highRisk && clientSession == "" {
-		return newServiceError(ErrClientSessionRequired, http.StatusBadRequest, "client_session_required", "X-CPAMP-Client-Session header is required for high-risk routing confirmation")
-	}
 	if previewID == "" {
-		return newServiceError(ErrPreviewRequired, http.StatusPreconditionRequired, "preview_confirmation_required", "high-risk routing transition requires preview confirmation")
+		if highRisk {
+			return newPreviewServiceError(
+				ErrPreviewRequired,
+				http.StatusPreconditionRequired,
+				"preview_confirmation_required",
+				"high-risk routing transition requires preview confirmation",
+				true,
+			)
+		}
+		return nil
+	}
+	if highRisk && clientSession == "" {
+		return newPreviewServiceError(
+			ErrClientSessionRequired,
+			http.StatusBadRequest,
+			"client_session_required",
+			"X-CPAMP-Client-Session header is required for high-risk routing confirmation",
+			true,
+		)
 	}
 	now := s.nowFn().UTC()
 
@@ -757,25 +773,64 @@ func (s *Service) verifyPreview(snap cpaext.AuthoritySnapshot, clientSession, pr
 	if exists && !now.Before(rec.ExpiresAt) {
 		delete(s.previews, previewID)
 		s.mu.Unlock()
-		return newServiceError(ErrPreviewExpired, http.StatusConflict, "preview_expired", "routing preview_id has expired; run preview again")
+		return newPreviewServiceError(
+			ErrPreviewExpired,
+			http.StatusConflict,
+			"preview_expired",
+			"routing preview_id has expired; run preview again",
+			highRisk,
+		)
 	}
 	s.mu.Unlock()
 
 	if !exists {
-		return newServiceError(ErrPreviewInvalid, http.StatusConflict, "preview_invalid", "routing preview_id is invalid or already consumed")
+		return newPreviewServiceError(
+			ErrPreviewInvalid,
+			http.StatusConflict,
+			"preview_invalid",
+			"routing preview_id is invalid or already consumed",
+			highRisk,
+		)
 	}
 	if rec.InstallationID != snap.InstallationID ||
 		rec.ConnectionID != snap.ConnectionID ||
 		rec.ConnectionEpoch != snap.ConnectionEpoch ||
 		rec.ServerID != snap.ServerID ||
 		rec.BootID != snap.BootID {
-		return newServiceError(ErrGenerationMismatch, http.StatusConflict, "generation_mismatch", "gateway generation changed since preview_id was issued")
+		return newPreviewServiceError(
+			ErrGenerationMismatch,
+			http.StatusConflict,
+			"generation_mismatch",
+			"gateway generation changed since preview_id was issued",
+			highRisk,
+		)
 	}
 	if rec.ClientSession != clientSession {
-		return newServiceError(ErrPreviewSessionMismatch, http.StatusConflict, "preview_session_mismatch", "routing preview_id belongs to a different browser session")
+		return newPreviewServiceError(
+			ErrPreviewSessionMismatch,
+			http.StatusConflict,
+			"preview_session_mismatch",
+			"routing preview_id belongs to a different browser session",
+			highRisk,
+		)
 	}
 	if rec.PolicyDigest != policyDigest {
-		return newServiceError(ErrPreviewDigestMismatch, http.StatusConflict, "preview_digest_mismatch", "routing policy differs from the previewed payload")
+		return newPreviewServiceError(
+			ErrPreviewDigestMismatch,
+			http.StatusConflict,
+			"preview_digest_mismatch",
+			"routing policy differs from the previewed payload",
+			highRisk,
+		)
+	}
+	if highRisk && !rec.HighRisk {
+		return newPreviewServiceError(
+			ErrPreviewRequired,
+			http.StatusPreconditionRequired,
+			"preview_confirmation_required",
+			"high-risk routing transition requires preview confirmation",
+			true,
+		)
 	}
 	return nil
 }

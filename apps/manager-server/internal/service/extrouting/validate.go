@@ -373,7 +373,7 @@ func ValidateAndAnalyze(
 	// 4. High-risk transition analysis (default -> deny or enabling deny isolation).
 	res.HighRiskSwitch = IsHighRiskPolicyTransition(current, routing)
 	if res.HighRiskSwitch {
-		addWarn("HIGH_RISK: switching unbound-policy from default to deny will reject (HTTP 403) all unbound clients")
+		addWarn("HIGH_RISK: activating unbound-policy=deny will reject (HTTP 403) all unbound clients")
 	}
 	if routing.Enabled && effUnbound == unboundPolicyDeny && len(routing.ClientKeyBindings) == 0 {
 		addWarn("HIGH_RISK: unbound-policy is deny while client-key-bindings is empty; all clients will receive HTTP 403")

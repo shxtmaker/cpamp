@@ -52,7 +52,12 @@ import type { ModelInfo } from '@/utils/models';
 import { parseProviderIndexParam } from '@/features/aiProviders/model/routeParams';
 import { useExtensionCapabilities } from '@/components/providers/hooks/useExtensionCapabilities';
 import { ProviderGroupBindingField } from './ProviderGroupBindingField';
-import { ensureProviderStaticId, useProviderGroupBinding } from './providerGroupBinding';
+import { useProviderGroupBinding } from './providerGroupBinding';
+import {
+  formatProviderSavedGroupBindingFailedNotice,
+  resolveSavedProviderIndex,
+  useStagedProviderSave,
+} from './providerStagedSave';
 import layoutStyles from './AiProvidersEditLayout.module.scss';
 import styles from './AiProvidersPage.module.scss';
 
@@ -179,6 +184,8 @@ export function AiProvidersCodexEditPage() {
   const hasIndexParam = typeof params.index === 'string';
   const editIndex = useMemo(() => parseProviderIndexParam(params.index), [params.index]);
   const invalidIndexParam = hasIndexParam && editIndex === null;
+  const sessionKey = hasIndexParam ? `codex:${params.index ?? ''}` : 'codex:new';
+  const formInitializedSessionRef = useRef<string | null>(null);
 
   const initialData = useMemo(() => {
     if (editIndex === null) return undefined;
@@ -186,6 +193,7 @@ export function AiProvidersCodexEditPage() {
   }, [configs, editIndex]);
 
   const extensionCaps = useExtensionCapabilities();
+  const stagedSave = useStagedProviderSave(`${sessionKey}\u001f${extensionCaps.managerServiceBase}`);
   const groupBindingEnabled =
     extensionCaps.managerServiceAvailable &&
     extensionCaps.hasGroupRoutingV1 &&
@@ -195,6 +203,8 @@ export function AiProvidersCodexEditPage() {
     managerServiceBase: extensionCaps.managerServiceBase,
     staticId: initialData?.id,
     fallbackName: initialData?.name,
+    sessionKey,
+    preserveDraft: stagedSave.lockedState !== null || stagedSave.hasPendingGroupRetry,
   });
 
   const invalidIndex = editIndex !== null && !initialData;
@@ -261,6 +271,8 @@ export function AiProvidersCodexEditPage() {
   }, [fetchConfig]);
   useEffect(() => {
     if (loading) return;
+    if (formInitializedSessionRef.current === sessionKey) return;
+    formInitializedSessionRef.current = sessionKey;
 
     if (initialData) {
       const nextForm: ProviderFormState = {
@@ -279,7 +291,7 @@ export function AiProvidersCodexEditPage() {
     const nextForm = buildEmptyForm();
     setForm(nextForm);
     setBaseline(buildCodexBaseline(nextForm));
-  }, [initialData, loading]);
+  }, [initialData, loading, sessionKey]);
 
   const normalizedHeaders = useMemo(() => normalizeHeaderEntries(form.headers), [form.headers]);
   const normalizedModels = useMemo(
@@ -326,7 +338,7 @@ export function AiProvidersCodexEditPage() {
     () => !areStringArraysEqual(baseline.excludedModels, normalizedExcludedModels),
     [baseline.excludedModels, normalizedExcludedModels]
   );
-  const isDirty =
+  const isProviderDirty =
     baseline.name !== String(form.name ?? '').trim() ||
     baseline.apiKey !== form.apiKey.trim() ||
     baseline.authIndex !== (normalizeAuthIndex(form.authIndex) ?? '') ||
@@ -339,8 +351,9 @@ export function AiProvidersCodexEditPage() {
     baseline.proxyUrl !== String(form.proxyUrl ?? '').trim() ||
     isHeadersDirty ||
     isModelsDirty ||
-    isExcludedModelsDirty ||
-    groupBinding.isDirty;
+    isExcludedModelsDirty;
+  const isDirty = isProviderDirty || groupBinding.isDirty;
+  const isRetryingGroupOnly = stagedSave.hasPendingGroupRetry && !isProviderDirty;
   const canGuard = !loading && !saving && !invalidIndexParam && !invalidIndex;
 
   const { allowNextNavigation, blocker: unsavedChangesBlocker } = useUnsavedChangesGuard({
@@ -365,7 +378,7 @@ export function AiProvidersCodexEditPage() {
     !invalidIndexParam &&
     !invalidIndex &&
     !isTesting &&
-    !getCredentialWeightError(form.weight);
+    (isRetryingGroupOnly || !getCredentialWeightError(form.weight));
 
   const discoveredModelsFiltered = useMemo(() => {
     const filter = modelDiscoverySearch.trim().toLowerCase();
@@ -709,12 +722,30 @@ export function AiProvidersCodexEditPage() {
     setModelDiscoveryOpen(false);
   };
 
+  const handleReloadLatestGroups = useCallback(async () => {
+    try {
+      await groupBinding.reloadLatestPolicy({
+        preserveDraft: true,
+        extraIdentities: [
+          stagedSave.lockedState?.staticId,
+          stagedSave.pendingGroupRetry?.staticId,
+          form.name?.trim(),
+        ],
+      });
+      stagedSave.clearPendingConflictNotice();
+      setError('');
+    } catch (err: unknown) {
+      const message = getErrorMessage(err);
+      showNotification(`${t('notification.refresh_failed')}: ${message}`, 'error');
+    }
+  }, [form.name, groupBinding, showNotification, stagedSave, t]);
+
   const handleSave = useCallback(async () => {
     if (!canSave) return;
 
     const trimmedBaseUrl = (form.baseUrl ?? '').trim();
     const baseUrl = trimmedBaseUrl || undefined;
-    if (!baseUrl) {
+    if (!isRetryingGroupOnly && !baseUrl) {
       showNotification(t('notification.codex_base_url_required'), 'error');
       return;
     }
@@ -722,57 +753,107 @@ export function AiProvidersCodexEditPage() {
     setSaving(true);
     setError('');
     try {
-      const existingConfig = editIndex !== null ? configs[editIndex] : undefined;
-      const v8Source = existingConfig?.v8Source ?? form.v8Source;
-      const staticId = groupBinding.isDirty
-        ? ensureProviderStaticId(existingConfig?.id, 'codex', form.name)
-        : existingConfig?.id;
-      const payload: ProviderKeyConfig = {
-        ...(v8Source ? { v8Source } : {}),
-        ...(staticId ? { id: staticId } : {}),
-        name: form.name?.trim() || undefined,
-        apiKey: form.apiKey.trim(),
-        priority: form.priority !== undefined ? Math.trunc(form.priority) : undefined,
-        weight: normalizeCredentialWeight(form.weight),
-        prefix: form.prefix?.trim() || undefined,
-        baseUrl,
-        websockets: Boolean(form.websockets),
-        proxyUrl: form.proxyUrl?.trim() || undefined,
-        headers: buildHeaderObject(form.headers),
-        models: entriesToModels(form.modelEntries),
-        excludedModels: parseExcludedModels(form.excludedText),
-        authIndex: normalizeAuthIndex(form.authIndex) ?? undefined,
-        disableCooling: coolingPolicyToOverride(form.disableCooling),
-      };
+      const canCommitGroupBinding = Boolean(
+        groupBindingEnabled && extensionCaps.writable && groupBinding.policy
+      );
+      const result = await stagedSave.runStagedSave({
+        providerKind: 'codex',
+        routeEditIndex: editIndex,
+        isProviderDirty,
+        canCommitGroupBinding,
+        isGroupBindingDirty: groupBinding.isDirty,
+        existingStaticId: initialData?.id,
+        providerName: form.name?.trim() || undefined,
+        authIndex: normalizeAuthIndex(form.authIndex) ?? initialData?.authIndex,
+        groupBinding,
+        saveProviderStep: async ({ effectiveEditIndex: stepEditIndex, staticId }) => {
+          const existingConfig = stepEditIndex !== null ? configs[stepEditIndex] : undefined;
+          const v8Source = existingConfig?.v8Source ?? form.v8Source;
+          const payload: ProviderKeyConfig = {
+            ...(v8Source ? { v8Source } : {}),
+            ...(staticId ? { id: staticId } : {}),
+            name: form.name?.trim() || undefined,
+            apiKey: form.apiKey.trim(),
+            priority: form.priority !== undefined ? Math.trunc(form.priority) : undefined,
+            weight: normalizeCredentialWeight(form.weight),
+            prefix: form.prefix?.trim() || undefined,
+            baseUrl,
+            websockets: Boolean(form.websockets),
+            proxyUrl: form.proxyUrl?.trim() || undefined,
+            headers: buildHeaderObject(form.headers),
+            models: entriesToModels(form.modelEntries),
+            excludedModels: parseExcludedModels(form.excludedText),
+            authIndex: normalizeAuthIndex(form.authIndex) ?? undefined,
+            disableCooling: coolingPolicyToOverride(form.disableCooling),
+          };
 
-      if (editIndex !== null) {
-        await providersApi.updateCodexConfig(configs[editIndex], payload);
+          if (stepEditIndex !== null) {
+            await providersApi.updateCodexConfig(configs[stepEditIndex], payload);
+          } else {
+            await providersApi.createCodexConfig(payload);
+          }
+
+          const syncedList = await providersApi.getCodexConfigs().catch(() =>
+            stepEditIndex !== null
+              ? configs.map((item, index) => (index === stepEditIndex ? payload : item))
+              : [...configs, payload]
+          );
+          const savedEditIndex = resolveSavedProviderIndex(syncedList, {
+            previousEditIndex: stepEditIndex,
+            staticId,
+            matchFallback: (item) =>
+              item.apiKey === payload.apiKey && (item.baseUrl ?? '') === (payload.baseUrl ?? ''),
+          });
+          setConfigs(syncedList);
+          updateConfigValue('codex-api-key', syncedList);
+          clearCache('codex-api-key');
+          setBaseline(buildCodexBaseline(form));
+
+          const syncedTarget = savedEditIndex !== null ? syncedList[savedEditIndex] : undefined;
+          return {
+            savedEditIndex,
+            staticId: syncedTarget?.id ?? staticId,
+            providerName: payload.name,
+            authIndex: syncedTarget?.authIndex ?? payload.authIndex,
+            notification: {
+              message:
+                stepEditIndex !== null
+                  ? t('notification.codex_config_updated')
+                  : t('notification.codex_config_added'),
+              type: 'success',
+            },
+          };
+        },
+      });
+
+      if (result.outcome === 'aborted') {
+        return;
+      }
+
+      if (result.outcome === 'step2_failed') {
+        const notice = formatProviderSavedGroupBindingFailedNotice(t, result.reason);
+        setError(notice);
+        showNotification(notice, 'warning');
+        return;
+      }
+
+      if (result.outcome === 'completed_group_only') {
+        showNotification(
+          t('ai_providers.provider_group_binding_updated', {
+            defaultValue: '供应商分组绑定已更新',
+          }),
+          'success'
+        );
       } else {
-        await providersApi.createCodexConfig(payload);
+        showNotification(
+          result.notification?.message ??
+            t('ai_providers.provider_group_binding_updated', {
+              defaultValue: '供应商分组绑定已更新',
+            }),
+          result.notification?.type ?? 'success'
+        );
       }
-
-      if (groupBindingEnabled && groupBinding.isDirty && extensionCaps.writable && staticId) {
-        await groupBinding.commitBindings({
-          staticId,
-          providerName: payload.name,
-          authIndex: payload.authIndex,
-        });
-      }
-      const syncedList = await providersApi.getCodexConfigs().catch(() =>
-        editIndex !== null
-          ? configs.map((item, index) => (index === editIndex ? payload : item))
-          : [...configs, payload]
-      );
-      updateConfigValue('codex-api-key', syncedList);
-      clearCache('codex-api-key');
-      showNotification(
-        editIndex !== null
-          ? t('notification.codex_config_updated')
-          : t('notification.codex_config_added'),
-        'success'
-      );
       allowNextNavigation();
-      setBaseline(buildCodexBaseline(form));
       handleBack();
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : '';
@@ -792,10 +873,19 @@ export function AiProvidersCodexEditPage() {
     groupBinding,
     groupBindingEnabled,
     handleBack,
+    initialData?.authIndex,
+    initialData?.id,
+    isProviderDirty,
+    isRetryingGroupOnly,
     showNotification,
+    stagedSave,
     t,
     updateConfigValue,
   ]);
+
+  const pendingRetryNotice = stagedSave.pendingGroupRetry
+    ? formatProviderSavedGroupBindingFailedNotice(t, stagedSave.pendingGroupRetry.reason)
+    : undefined;
 
   const canOpenModelDiscovery =
     !disableControls &&
@@ -836,7 +926,9 @@ export function AiProvidersCodexEditPage() {
             disabled={!canSave}
             className={layoutStyles.floatingSaveButton}
           >
-            {t('common.save')}
+            {isRetryingGroupOnly
+              ? t('ai_providers.retry_group_binding_save', { defaultValue: '仅重试分组绑定' })
+              : t('common.save')}
           </Button>
         </div>
       }
@@ -1040,6 +1132,12 @@ export function AiProvidersCodexEditPage() {
               onChange={groupBinding.setSelectedGroupIds}
               loading={groupBinding.loading}
               disabled={disableControls || saving || !extensionCaps.writable}
+              pendingRetryNotice={pendingRetryNotice}
+              isConflict={stagedSave.pendingGroupRetry?.isConflict}
+              onReloadLatestGroups={
+                stagedSave.pendingGroupRetry ? () => void handleReloadLatestGroups() : undefined
+              }
+              reloading={groupBinding.reloading}
             />
           </div>
 

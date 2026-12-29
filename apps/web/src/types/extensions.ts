@@ -147,7 +147,14 @@ export interface ProviderQuotaSnapshot {
   target_id: string;
   binding_rev?: string;
   source: ProviderQuotaSource | string;
-  status: 'ok' | 'stale' | 'error' | 'unconfigured' | 'unsupported' | 'trial_hold_uninitialized';
+  status:
+    | 'ok'
+    | 'stale'
+    | 'error'
+    | 'unconfigured'
+    | 'unsupported'
+    | 'trial_hold_uninitialized'
+    | 'binding_unverified';
   stale: boolean;
   can_sum_keys?: boolean;
   checked_at_ms?: number;

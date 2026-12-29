@@ -92,6 +92,7 @@ export function AiProvidersOpenAIEditPage() {
     handleSave,
     supportsKeyHeaders = false,
     groupBindingSlot,
+    pendingGroupRetry = false,
   } = useOutletContext<OpenAIEditOutletContext>();
 
   const title = hasIndexParam
@@ -136,8 +137,7 @@ export function AiProvidersOpenAIEditPage() {
     !invalidIndexParam &&
     !invalidIndex &&
     !isTestingKeys &&
-    !hasInvalidWeight &&
-    !hasInvalidThinkingLevels(form.modelEntries);
+    (pendingGroupRetry || (!hasInvalidWeight && !hasInvalidThinkingLevels(form.modelEntries)));
   const hasConfiguredModels = form.modelEntries.some((entry) => entry.name.trim());
   const hasTestableKeys = form.apiKeyEntries.length > 0;
   const modelSelectOptions = useMemo(() => {
@@ -641,7 +641,9 @@ export function AiProvidersOpenAIEditPage() {
             disabled={!canSave}
             className={layoutStyles.floatingSaveButton}
           >
-            {t('common.save')}
+            {pendingGroupRetry
+              ? t('ai_providers.retry_group_binding_save', { defaultValue: '仅重试分组绑定' })
+              : t('common.save')}
           </Button>
         </div>
       }

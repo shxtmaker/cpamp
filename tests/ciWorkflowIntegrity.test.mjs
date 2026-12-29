@@ -1044,8 +1044,9 @@ describe('GitHub Actions workflow integrity', () => {
     expect(packageJson.scripts.test).toContain('test:web');
     expect(packageJson.scripts.test).toContain('test:repo');
     expect(packageJson.scripts['test:repo']).toBe(
-      'vitest run tests/*.test.mjs --exclude tests/nativeControlScripts.test.mjs'
+      'vitest run --dir tests --exclude nativeControlScripts.test.mjs'
     );
+    expect(packageJson.scripts['test:repo']).not.toContain('tests/*.test.mjs');
   });
 
   it('runs the Upgrade harness unit tests on every run, without Docker', () => {

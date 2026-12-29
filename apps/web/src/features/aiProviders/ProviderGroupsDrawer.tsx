@@ -34,7 +34,12 @@ import type {
   RoutingTargetItem,
   UnboundGroupPolicy,
 } from '@/types';
-import { isHighRiskPolicyTransition } from './providerGroupsPolicy';
+import {
+  computePolicyDraftDigestKey,
+  isHighRiskPolicyTransition,
+  isPreviewConfirmationRequiredError,
+  isRetryablePreviewTokenError,
+} from './providerGroupsPolicy';
 import styles from './ProviderGroupsDrawer.module.scss';
 
 export interface ProviderGroupsDrawerProps {
@@ -57,6 +62,8 @@ const DEFAULT_GROUP_ROUTING: GroupRoutingConfig = {
   'model-rules': [],
   'client-key-bindings': [],
 };
+const EMPTY_GROUPS: ProviderGroupConfig[] = [];
+const EMPTY_TARGETS: RoutingTargetItem[] = [];
 
 const cloneGroup = (group: ProviderGroupConfig): ProviderGroupConfig => ({
   ...group,
@@ -90,10 +97,17 @@ export function ProviderGroupsDrawer({
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [previewing, setPreviewing] = useState(false);
-  const [loadError, setLoadError] = useState('');
-  const [conflictError, setConflictError] = useState('');
+  const [loadErrorState, setLoadErrorState] = useState<{ scopeKey: string; message: string }>({
+    scopeKey: '',
+    message: '',
+  });
+  const [conflictErrorState, setConflictErrorState] = useState<{ scopeKey: string; message: string }>({
+    scopeKey: '',
+    message: '',
+  });
   const [trialHoldUninitialized, setTrialHoldUninitialized] = useState(trialHold);
 
+  const [loadedScopeKey, setLoadedScopeKey] = useState('');
   const [policyMeta, setPolicyMeta] = useState<{
     etag: string;
     appliedRev: number;
@@ -117,26 +131,79 @@ export function ProviderGroupsDrawer({
   const [previewResult, setPreviewResult] = useState<RoutingPreviewResponse | null>(null);
   const [riskModalOpen, setRiskModalOpen] = useState(false);
   const [riskPreview, setRiskPreview] = useState<RoutingPreviewResponse | null>(null);
+  const [riskNotice, setRiskNotice] = useState('');
 
   const abortControllerRef = useRef<AbortController | null>(null);
+  const drawerGenerationRef = useRef(0);
+  const drawerScopeKey = `${managerServiceBase}\u001f${managementKey}`;
+  const inScope = loadedScopeKey === drawerScopeKey;
+  const activeInitialSnapshot = inScope ? initialSnapshot : null;
+  const activeGroups = inScope ? groups : EMPTY_GROUPS;
+  const activeRouting = inScope ? routing : DEFAULT_GROUP_ROUTING;
+  const activeTargets = inScope ? targets : EMPTY_TARGETS;
+  const activePolicyMeta = inScope
+    ? policyMeta
+    : { etag: '', appliedRev: 0, serverId: '' };
+  const activePreviewResult = inScope ? previewResult : null;
+  const activeRiskModalOpen = open && inScope && riskModalOpen;
+  const activeRiskPreview = inScope ? riskPreview : null;
+  const activeRiskNotice = inScope ? riskNotice : '';
+  const activeLoadError =
+    loadErrorState.scopeKey === drawerScopeKey ? loadErrorState.message : '';
+  const activeConflictError =
+    conflictErrorState.scopeKey === drawerScopeKey ? conflictErrorState.message : '';
+
+  const currentPolicyDigest = useMemo(
+    () => computePolicyDraftDigestKey(activeGroups, activeRouting),
+    [activeGroups, activeRouting]
+  );
+  const latestPolicyDigestRef = useRef(currentPolicyDigest);
+  const latestScopeKeyRef = useRef(drawerScopeKey);
+
+  useEffect(() => {
+    latestPolicyDigestRef.current = currentPolicyDigest;
+    latestScopeKeyRef.current = drawerScopeKey;
+  }, [currentPolicyDigest, drawerScopeKey]);
+
+  const invalidateStalePreviews = useCallback(() => {
+    setPreviewResult(null);
+    setRiskPreview(null);
+    setRiskNotice('');
+  }, []);
+
+  const applyGroupsDraft = useCallback(
+    (updater: (prev: ProviderGroupConfig[]) => ProviderGroupConfig[]) => {
+      setGroups((prev) => updater(prev));
+      invalidateStalePreviews();
+    },
+    [invalidateStalePreviews]
+  );
+
+  const applyRoutingDraft = useCallback(
+    (updater: (prev: GroupRoutingConfig) => GroupRoutingConfig) => {
+      setRouting((prev) => updater(prev));
+      invalidateStalePreviews();
+    },
+    [invalidateStalePreviews]
+  );
 
   const loadPolicyAndTargets = useCallback(async () => {
     if (!managerServiceAvailable || !managerServiceBase || !managementKey) return;
     abortControllerRef.current?.abort();
     const controller = new AbortController();
     abortControllerRef.current = controller;
+    const generation = (drawerGenerationRef.current += 1);
 
     setLoading(true);
-    setLoadError('');
-    setConflictError('');
-    setPreviewResult(null);
+    setLoadErrorState({ scopeKey: drawerScopeKey, message: '' });
+    setConflictErrorState({ scopeKey: drawerScopeKey, message: '' });
 
     try {
       const [policyRes, targetsRes] = await Promise.all([
         extensionsApi.getGroupPolicy(managerServiceBase, managementKey, controller.signal),
         extensionsApi.getRoutingTargets(managerServiceBase, managementKey, controller.signal),
       ]);
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || drawerGenerationRef.current !== generation) return;
 
       const isTrial =
         trialHold ||
@@ -146,6 +213,7 @@ export function ProviderGroupsDrawer({
 
       const loadedGroups = (policyRes['provider-groups'] ?? []).map(cloneGroup);
       const loadedRouting = cloneRouting(policyRes['group-routing'] ?? DEFAULT_GROUP_ROUTING);
+      setLoadedScopeKey(drawerScopeKey);
       setPolicyMeta({
         etag: policyRes.etag ?? '',
         appliedRev: policyRes.applied_rev ?? 0,
@@ -158,42 +226,54 @@ export function ProviderGroupsDrawer({
       setGroups(loadedGroups);
       setRouting(loadedRouting);
       setTargets(targetsRes.targets ?? []);
+      setPreviewResult(null);
+      setRiskPreview(null);
+      setRiskModalOpen(false);
+      setRiskNotice('');
     } catch (err: unknown) {
-      if (controller.signal.aborted) return;
-      setLoadError(err instanceof Error ? err.message : String(err ?? ''));
+      if (controller.signal.aborted || drawerGenerationRef.current !== generation) return;
+      setLoadErrorState({
+        scopeKey: drawerScopeKey,
+        message: err instanceof Error ? err.message : String(err ?? ''),
+      });
     } finally {
-      if (!controller.signal.aborted) {
+      if (!controller.signal.aborted && drawerGenerationRef.current === generation) {
         setLoading(false);
       }
     }
-  }, [managementKey, managerServiceAvailable, managerServiceBase, trialHold]);
+  }, [drawerScopeKey, managementKey, managerServiceAvailable, managerServiceBase, trialHold]);
 
   useEffect(() => {
-    if (!open || !managerServiceAvailable) return;
+    if (!open || !managerServiceAvailable) {
+      drawerGenerationRef.current += 1;
+      return;
+    }
     void loadPolicyAndTargets();
     return () => {
+      drawerGenerationRef.current += 1;
       abortControllerRef.current?.abort();
     };
   }, [loadPolicyAndTargets, managerServiceAvailable, open]);
 
   const targetById = useMemo(() => {
     const map = new Map<string, RoutingTargetItem>();
-    targets.forEach((item) => {
+    activeTargets.forEach((item) => {
       map.set(item.target_id, item);
       if (item.static_id) map.set(item.static_id, item);
     });
     return map;
-  }, [targets]);
+  }, [activeTargets]);
 
-  const controlsDisabled = loading || saving || !writable || trialHoldUninitialized;
+  const controlsDisabled =
+    loading || saving || previewing || !writable || trialHoldUninitialized || !activeInitialSnapshot;
 
   const handleAddGroup = () => {
-    let idx = groups.length + 1;
-    const existingIds = new Set(groups.map((g) => g.id));
+    let idx = activeGroups.length + 1;
+    const existingIds = new Set(activeGroups.map((g) => g.id));
     while (existingIds.has(`group-${idx}`)) {
       idx += 1;
     }
-    setGroups((prev) => [
+    applyGroupsDraft((prev) => [
       ...prev,
       {
         id: `group-${idx}`,
@@ -207,12 +287,12 @@ export function ProviderGroupsDrawer({
   };
 
   const updateGroup = (groupIdx: number, updater: (group: ProviderGroupConfig) => ProviderGroupConfig) => {
-    setGroups((prev) => prev.map((item, idx) => (idx === groupIdx ? updater(item) : item)));
+    applyGroupsDraft((prev) => prev.map((item, idx) => (idx === groupIdx ? updater(item) : item)));
   };
 
   const removeGroup = (groupIdx: number) => {
-    const targetId = groups[groupIdx]?.id;
-    setGroups((prev) =>
+    const targetId = activeGroups[groupIdx]?.id;
+    applyGroupsDraft((prev) =>
       prev
         .filter((_, idx) => idx !== groupIdx)
         .map((group) => ({
@@ -220,17 +300,17 @@ export function ProviderGroupsDrawer({
           'fallback-groups': (group['fallback-groups'] ?? []).filter((fb) => fb !== targetId),
         }))
     );
-    if (targetId && routing['default-group'] === targetId) {
-      setRouting((prev) => ({ ...prev, 'default-group': '' }));
+    if (targetId && activeRouting['default-group'] === targetId) {
+      applyRoutingDraft((prev) => ({ ...prev, 'default-group': '' }));
     }
   };
 
   const handleAddMember = (groupIdx: number) => {
-    const group = groups[groupIdx];
+    const group = activeGroups[groupIdx];
     if (!group) return;
     const selectedTargetKey = pendingMemberByGroup[group.id];
     if (!selectedTargetKey) return;
-    const target = targets.find((tItem) => `${tItem.target_kind}:${tItem.target_id}` === selectedTargetKey);
+    const target = activeTargets.find((tItem) => `${tItem.target_kind}:${tItem.target_id}` === selectedTargetKey);
     if (!target) return;
     const memberId = target.static_id || target.target_id;
     updateGroup(groupIdx, (current) => {
@@ -261,43 +341,111 @@ export function ProviderGroupsDrawer({
   };
 
   const handleRunPreview = async () => {
-    if (!managerServiceBase || !managementKey) return;
+    if (!managerServiceBase || !managementKey || !activeInitialSnapshot) return;
+    const generation = drawerGenerationRef.current;
+    const requestScope = drawerScopeKey;
+    const requestDigest = currentPolicyDigest;
     setPreviewing(true);
-    setConflictError('');
+    setConflictErrorState({ scopeKey: requestScope, message: '' });
     try {
       const res = await extensionsApi.previewGroupPolicy(managerServiceBase, managementKey, {
-        'provider-groups': groups,
-        'group-routing': routing,
+        'provider-groups': activeGroups,
+        'group-routing': activeRouting,
         ...(sampleModel.trim() ? { sample_model: sampleModel.trim() } : {}),
         ...(sampleClientId.trim() ? { sample_client_id: sampleClientId.trim() } : {}),
       });
+      if (
+        drawerGenerationRef.current !== generation ||
+        latestScopeKeyRef.current !== requestScope ||
+        latestPolicyDigestRef.current !== requestDigest
+      ) {
+        return;
+      }
       setPreviewResult(res);
     } catch (err: unknown) {
+      if (
+        drawerGenerationRef.current !== generation ||
+        latestScopeKeyRef.current !== requestScope
+      ) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err ?? '');
       showNotification(msg, 'error');
     } finally {
-      setPreviewing(false);
+      if (drawerGenerationRef.current === generation) {
+        setPreviewing(false);
+      }
+    }
+  };
+
+  const openHighRiskPreviewModal = async (options?: { notice?: string }) => {
+    if (!managerServiceBase || !managementKey || !activeInitialSnapshot) return;
+    const generation = drawerGenerationRef.current;
+    const requestScope = drawerScopeKey;
+    const requestDigest = currentPolicyDigest;
+    setPreviewing(true);
+    setConflictErrorState({ scopeKey: requestScope, message: '' });
+    try {
+      const preview = await extensionsApi.previewGroupPolicy(managerServiceBase, managementKey, {
+        'provider-groups': activeGroups,
+        'group-routing': activeRouting,
+        ...(sampleModel.trim() ? { sample_model: sampleModel.trim() } : {}),
+        ...(sampleClientId.trim() ? { sample_client_id: sampleClientId.trim() } : {}),
+      });
+      if (
+        drawerGenerationRef.current !== generation ||
+        latestScopeKeyRef.current !== requestScope ||
+        latestPolicyDigestRef.current !== requestDigest
+      ) {
+        return;
+      }
+      setRiskPreview(preview);
+      setRiskNotice(options?.notice ?? '');
+      setRiskModalOpen(true);
+    } catch (err: unknown) {
+      if (
+        drawerGenerationRef.current !== generation ||
+        latestScopeKeyRef.current !== requestScope
+      ) {
+        return;
+      }
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      showNotification(msg, 'error');
+    } finally {
+      if (drawerGenerationRef.current === generation) {
+        setPreviewing(false);
+      }
     }
   };
 
   const commitPolicySave = async (previewId?: string) => {
-    if (!managerServiceBase || !managementKey || saving) return;
+    if (!managerServiceBase || !managementKey || saving || !activeInitialSnapshot) return;
+    const generation = drawerGenerationRef.current;
+    const requestScope = drawerScopeKey;
+    const requestDigest = currentPolicyDigest;
     setSaving(true);
-    setConflictError('');
+    setConflictErrorState({ scopeKey: requestScope, message: '' });
+    let recoveryOptions: { notice?: string } | null = null;
     try {
       const saved = await extensionsApi.saveGroupPolicy(managerServiceBase, managementKey, {
-        etag: policyMeta.etag,
-        expected_applied_rev: policyMeta.appliedRev,
+        etag: activePolicyMeta.etag,
+        expected_applied_rev: activePolicyMeta.appliedRev,
         ...(previewId ? { preview_id: previewId } : {}),
-        'provider-groups': groups,
-        'group-routing': routing,
+        'provider-groups': activeGroups,
+        'group-routing': activeRouting,
       });
+      if (
+        drawerGenerationRef.current !== generation ||
+        latestScopeKeyRef.current !== requestScope
+      ) {
+        return;
+      }
       const savedGroups = (saved['provider-groups'] ?? []).map(cloneGroup);
-      const savedRouting = cloneRouting(saved['group-routing'] ?? routing);
+      const savedRouting = cloneRouting(saved['group-routing'] ?? activeRouting);
       setPolicyMeta({
         etag: saved.etag ?? '',
-        appliedRev: saved.applied_rev ?? policyMeta.appliedRev + 1,
-        serverId: saved.server_id ?? policyMeta.serverId,
+        appliedRev: saved.applied_rev ?? activePolicyMeta.appliedRev + 1,
+        serverId: saved.server_id ?? activePolicyMeta.serverId,
       });
       setInitialSnapshot({
         groups: savedGroups.map(cloneGroup),
@@ -305,21 +453,38 @@ export function ProviderGroupsDrawer({
       });
       setGroups(savedGroups);
       setRouting(savedRouting);
+      setPreviewResult(null);
       setRiskModalOpen(false);
       setRiskPreview(null);
+      setRiskNotice('');
       showNotification(
         t('ai_providers.groups_save_success', { defaultValue: '供应商分组策略已无停顿发布' }),
         'success'
       );
       onSaved?.(saved);
     } catch (err: unknown) {
+      if (
+        drawerGenerationRef.current !== generation ||
+        latestScopeKeyRef.current !== requestScope
+      ) {
+        return;
+      }
       const apiErr = err as ExtensionsApiError;
-      if (apiErr?.status === 412) {
-        setConflictError(
-          t('ai_providers.groups_etag_conflict', {
+      if (isPreviewConfirmationRequiredError(apiErr)) {
+        recoveryOptions = { notice: '' };
+      } else if (isRetryablePreviewTokenError(apiErr)) {
+        recoveryOptions = {
+          notice: t('ai_providers.groups_preview_expired_refreshing', {
+            defaultValue: '预览确认已过期或草稿已变更，已重新生成最新影响预览，请再次确认提交。',
+          }),
+        };
+      } else if (apiErr?.status === 412) {
+        setConflictErrorState({
+          scopeKey: requestScope,
+          message: t('ai_providers.groups_etag_conflict', {
             defaultValue: '配置版本已变更（HTTP 412），请点击「重新加载」获取最新 ETag 后再保存。',
-          })
-        );
+          }),
+        });
       } else {
         showNotification(
           `${t('notification.update_failed', { defaultValue: '更新失败' })}: ${
@@ -329,36 +494,35 @@ export function ProviderGroupsDrawer({
         );
       }
     } finally {
-      setSaving(false);
+      if (drawerGenerationRef.current === generation) {
+        setSaving(false);
+      }
+    }
+
+    if (
+      recoveryOptions !== null &&
+      drawerGenerationRef.current === generation &&
+      latestScopeKeyRef.current === requestScope &&
+      latestPolicyDigestRef.current === requestDigest
+    ) {
+      await openHighRiskPreviewModal(recoveryOptions);
     }
   };
 
   const handleRequestSave = async () => {
     if (controlsDisabled) return;
-    const highRisk = isHighRiskPolicyTransition(initialSnapshot, { groups, routing });
+    const highRisk = isHighRiskPolicyTransition(activeInitialSnapshot, {
+      groups: activeGroups,
+      routing: activeRouting,
+    });
     if (!highRisk) {
-      await commitPolicySave(previewResult?.preview_id || undefined);
+      // Normal saves never attach a stale or unrelated historical preview_id.
+      await commitPolicySave(undefined);
       return;
     }
 
     // High-risk transition: call /routing/preview and open confirmation modal carrying preview_id.
-    setPreviewing(true);
-    setConflictError('');
-    try {
-      const preview = await extensionsApi.previewGroupPolicy(managerServiceBase, managementKey, {
-        'provider-groups': groups,
-        'group-routing': routing,
-        ...(sampleModel.trim() ? { sample_model: sampleModel.trim() } : {}),
-        ...(sampleClientId.trim() ? { sample_client_id: sampleClientId.trim() } : {}),
-      });
-      setRiskPreview(preview);
-      setRiskModalOpen(true);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err ?? '');
-      showNotification(msg, 'error');
-    } finally {
-      setPreviewing(false);
-    }
+    await openHighRiskPreviewModal();
   };
 
   if (!open || !managerServiceAvailable) {
@@ -367,13 +531,13 @@ export function ProviderGroupsDrawer({
 
   const groupIdOptions = [
     { value: '', label: t('ai_providers.groups_default_none', { defaultValue: '未指定（回退原生池）' }) },
-    ...groups
+    ...activeGroups
       .filter((g) => g.id.trim())
       .map((g) => ({ value: g.id, label: g.name ? `${g.name} (${g.id})` : g.id })),
   ];
 
-  const modelRules: GroupModelRule[] = routing['model-rules'] ?? [];
-  const clientBindings: ClientKeyBinding[] = routing['client-key-bindings'] ?? [];
+  const modelRules: GroupModelRule[] = activeRouting['model-rules'] ?? [];
+  const clientBindings: ClientKeyBinding[] = activeRouting['client-key-bindings'] ?? [];
 
   return (
     <>
@@ -411,7 +575,7 @@ export function ProviderGroupsDrawer({
                   size="sm"
                   onClick={() => void handleRunPreview()}
                   loading={previewing}
-                  disabled={loading || saving || trialHoldUninitialized}
+                  disabled={loading || saving || trialHoldUninitialized || !activeInitialSnapshot}
                   data-testid="groups-preview-btn"
                 >
                   {t('ai_providers.groups_preview_button', { defaultValue: '影响预览' })}
@@ -444,15 +608,15 @@ export function ProviderGroupsDrawer({
             </div>
           )}
 
-          {loadError && (
-            <div className={styles.noticeDanger} role="alert">
-              {loadError}
+          {activeLoadError && (
+            <div className={styles.noticeDanger} role="alert" data-testid="groups-load-error-banner">
+              {activeLoadError}
             </div>
           )}
 
-          {conflictError && (
+          {activeConflictError && (
             <div className={styles.noticeDanger} role="alert" data-testid="groups-conflict-banner">
-              <span>{conflictError}</span>
+              <span>{activeConflictError}</span>
             </div>
           )}
 
@@ -465,11 +629,11 @@ export function ProviderGroupsDrawer({
               </h4>
               <ToggleSwitch
                 size="sm"
-                checked={routing.enabled}
-                onChange={(enabled) => setRouting((prev) => ({ ...prev, enabled }))}
+                checked={activeRouting.enabled}
+                onChange={(enabled) => applyRoutingDraft((prev) => ({ ...prev, enabled }))}
                 disabled={controlsDisabled}
                 label={
-                  routing.enabled
+                  activeRouting.enabled
                     ? t('common.enabled', { defaultValue: '已开启' })
                     : t('common.disabled', { defaultValue: '未开启' })
                 }
@@ -480,9 +644,9 @@ export function ProviderGroupsDrawer({
               <div className="form-group">
                 <label>{t('ai_providers.groups_default_group_label', { defaultValue: '默认起始分组' })}</label>
                 <Select
-                  value={routing['default-group'] ?? ''}
+                  value={activeRouting['default-group'] ?? ''}
                   options={groupIdOptions}
-                  onChange={(value) => setRouting((prev) => ({ ...prev, 'default-group': value }))}
+                  onChange={(value) => applyRoutingDraft((prev) => ({ ...prev, 'default-group': value }))}
                   disabled={controlsDisabled}
                   ariaLabel={t('ai_providers.groups_default_group_label', { defaultValue: '默认起始分组' })}
                 />
@@ -491,7 +655,7 @@ export function ProviderGroupsDrawer({
               <div className="form-group">
                 <label>{t('ai_providers.groups_unbound_policy_label', { defaultValue: '未绑定客户端策略' })}</label>
                 <Select
-                  value={routing['unbound-policy'] ?? 'default'}
+                  value={activeRouting['unbound-policy'] ?? 'default'}
                   options={[
                     {
                       value: 'default',
@@ -507,7 +671,7 @@ export function ProviderGroupsDrawer({
                     },
                   ]}
                   onChange={(value) =>
-                    setRouting((prev) => ({
+                    applyRoutingDraft((prev) => ({
                       ...prev,
                       'unbound-policy': value as UnboundGroupPolicy,
                     }))
@@ -528,10 +692,10 @@ export function ProviderGroupsDrawer({
                 type="number"
                 min={1}
                 max={10}
-                value={routing['max-attempts'] ?? 3}
+                value={activeRouting['max-attempts'] ?? 3}
                 onChange={(e) => {
                   const parsed = Number(e.target.value);
-                  setRouting((prev) => ({
+                  applyRoutingDraft((prev) => ({
                     ...prev,
                     'max-attempts': Number.isFinite(parsed) && parsed >= 1 ? Math.trunc(parsed) : 3,
                   }));
@@ -554,9 +718,9 @@ export function ProviderGroupsDrawer({
                 </div>
                 <ToggleSwitch
                   size="sm"
-                  checked={routing['reserve-backup-attempt'] !== false}
+                  checked={activeRouting['reserve-backup-attempt'] !== false}
                   onChange={(checked) =>
-                    setRouting((prev) => ({ ...prev, 'reserve-backup-attempt': checked }))
+                    applyRoutingDraft((prev) => ({ ...prev, 'reserve-backup-attempt': checked }))
                   }
                   disabled={controlsDisabled}
                 />
@@ -578,9 +742,9 @@ export function ProviderGroupsDrawer({
               </div>
               <ToggleSwitch
                 size="sm"
-                checked={routing['allow-group-prefix'] !== false}
+                checked={activeRouting['allow-group-prefix'] !== false}
                 onChange={(checked) =>
-                  setRouting((prev) => ({ ...prev, 'allow-group-prefix': checked }))
+                  applyRoutingDraft((prev) => ({ ...prev, 'allow-group-prefix': checked }))
                 }
                 disabled={controlsDisabled}
               />
@@ -592,8 +756,8 @@ export function ProviderGroupsDrawer({
             <div className={styles.sectionHeader}>
               <h4 className={styles.sectionTitle}>
                 {t('ai_providers.groups_list_title', {
-                  count: groups.length,
-                  defaultValue: `供应商分组 (${groups.length})`,
+                  count: activeGroups.length,
+                  defaultValue: `供应商分组 (${activeGroups.length})`,
                 })}
               </h4>
               <Button
@@ -609,24 +773,24 @@ export function ProviderGroupsDrawer({
               </Button>
             </div>
 
-            {groups.length === 0 ? (
+            {activeGroups.length === 0 ? (
               <p className={styles.emptyHint}>
                 {t('ai_providers.groups_empty_hint', {
                   defaultValue: '尚未配置供应商分组；点击右上角新建主力/备用组并编排成员与故障回退链。',
                 })}
               </p>
             ) : (
-              groups.map((group, groupIdx) => {
+              activeGroups.map((group, groupIdx) => {
                 const members = group.members ?? [];
                 const fallbacks = group['fallback-groups'] ?? [];
-                const fallbackCandidates = groups
+                const fallbackCandidates = activeGroups
                   .filter((other) => other.id && other.id !== group.id && !fallbacks.includes(other.id))
                   .map((other) => ({
                     value: other.id,
                     label: other.name ? `${other.name} (${other.id})` : other.id,
                   }));
 
-                const memberTargetOptions = targets.map((item) => ({
+                const memberTargetOptions = activeTargets.map((item) => ({
                   value: `${item.target_kind}:${item.target_id}`,
                   label: `[${item.target_kind}] ${item.display_name || item.target_id}${
                     item.disabled ? ' (disabled)' : ''
@@ -927,11 +1091,11 @@ export function ProviderGroupsDrawer({
                 variant="secondary"
                 size="xs"
                 onClick={() =>
-                  setRouting((prev) => ({
+                  applyRoutingDraft((prev) => ({
                     ...prev,
                     'model-rules': [
                       ...(prev['model-rules'] ?? []),
-                      { match: '', group: groups[0]?.id ?? '' },
+                      { match: '', group: activeGroups[0]?.id ?? '' },
                     ],
                   }))
                 }
@@ -955,7 +1119,7 @@ export function ProviderGroupsDrawer({
                     placeholder="deepseek-*"
                     value={rule.match}
                     onChange={(e) =>
-                      setRouting((prev) => ({
+                      applyRoutingDraft((prev) => ({
                         ...prev,
                         'model-rules': (prev['model-rules'] ?? []).map((item, idx) =>
                           idx === rIdx ? { ...item, match: e.target.value } : item
@@ -968,7 +1132,7 @@ export function ProviderGroupsDrawer({
                     value={rule.group}
                     options={groupIdOptions}
                     onChange={(value) =>
-                      setRouting((prev) => ({
+                      applyRoutingDraft((prev) => ({
                         ...prev,
                         'model-rules': (prev['model-rules'] ?? []).map((item, idx) =>
                           idx === rIdx ? { ...item, group: value } : item
@@ -983,7 +1147,7 @@ export function ProviderGroupsDrawer({
                     variant="ghost"
                     size="xs"
                     onClick={() =>
-                      setRouting((prev) => ({
+                      applyRoutingDraft((prev) => ({
                         ...prev,
                         'model-rules': (prev['model-rules'] ?? []).filter((_, idx) => idx !== rIdx),
                       }))
@@ -1009,14 +1173,14 @@ export function ProviderGroupsDrawer({
                   variant="secondary"
                   size="xs"
                   onClick={() =>
-                    setRouting((prev) => ({
+                    applyRoutingDraft((prev) => ({
                       ...prev,
                       'client-key-bindings': [
                         ...(prev['client-key-bindings'] ?? []),
                         {
                           'client-id': '',
-                          group: groups[0]?.id ?? '',
-                          'allowed-groups': groups[0]?.id ? [groups[0].id] : [],
+                          group: activeGroups[0]?.id ?? '',
+                          'allowed-groups': activeGroups[0]?.id ? [activeGroups[0].id] : [],
                         },
                       ],
                     }))
@@ -1034,7 +1198,7 @@ export function ProviderGroupsDrawer({
                     placeholder="client-id"
                     value={binding['client-id']}
                     onChange={(e) =>
-                      setRouting((prev) => ({
+                      applyRoutingDraft((prev) => ({
                         ...prev,
                         'client-key-bindings': (prev['client-key-bindings'] ?? []).map((item, idx) =>
                           idx === bIdx ? { ...item, 'client-id': e.target.value } : item
@@ -1047,7 +1211,7 @@ export function ProviderGroupsDrawer({
                     value={binding.group}
                     options={groupIdOptions}
                     onChange={(value) =>
-                      setRouting((prev) => ({
+                      applyRoutingDraft((prev) => ({
                         ...prev,
                         'client-key-bindings': (prev['client-key-bindings'] ?? []).map((item, idx) =>
                           idx === bIdx ? { ...item, group: value } : item
@@ -1065,7 +1229,7 @@ export function ProviderGroupsDrawer({
                         .split(',')
                         .map((item) => item.trim())
                         .filter(Boolean);
-                      setRouting((prev) => ({
+                      applyRoutingDraft((prev) => ({
                         ...prev,
                         'client-key-bindings': (prev['client-key-bindings'] ?? []).map((item, idx) =>
                           idx === bIdx ? { ...item, 'allowed-groups': allowed } : item
@@ -1079,7 +1243,7 @@ export function ProviderGroupsDrawer({
                     variant="ghost"
                     size="xs"
                     onClick={() =>
-                      setRouting((prev) => ({
+                      applyRoutingDraft((prev) => ({
                         ...prev,
                         'client-key-bindings': (prev['client-key-bindings'] ?? []).filter(
                           (_, idx) => idx !== bIdx
@@ -1120,34 +1284,34 @@ export function ProviderGroupsDrawer({
               />
             </div>
 
-            {previewResult && (
+            {activePreviewResult && (
               <div className={styles.previewBox} data-testid="groups-preview-result">
-                {previewResult.errors.length > 0 && (
+                {activePreviewResult.errors.length > 0 && (
                   <div className={styles.noticeDanger}>
                     <strong>{t('ai_providers.groups_preview_errors', { defaultValue: '校验错误' })}</strong>
                     <ul className={styles.previewList}>
-                      {previewResult.errors.map((err, i) => (
+                      {activePreviewResult.errors.map((err, i) => (
                         <li key={i}>{err}</li>
                       ))}
                     </ul>
                   </div>
                 )}
-                {previewResult.warnings.length > 0 && (
+                {activePreviewResult.warnings.length > 0 && (
                   <div className={styles.noticeWarn}>
                     <strong>{t('ai_providers.groups_preview_warnings', { defaultValue: '影响告警' })}</strong>
                     <ul className={styles.previewList}>
-                      {previewResult.warnings.map((warn, i) => (
+                      {activePreviewResult.warnings.map((warn, i) => (
                         <li key={i}>{warn}</li>
                       ))}
                     </ul>
                   </div>
                 )}
-                {(previewResult.resolved_chain?.length ?? 0) > 0 && (
+                {(activePreviewResult.resolved_chain?.length ?? 0) > 0 && (
                   <div className={styles.chainPills}>
                     <span className={styles.subBlockTitle}>
                       {t('ai_providers.groups_resolved_chain_label', { defaultValue: '解析分组链：' })}
                     </span>
-                    {previewResult.resolved_chain?.map((gId) => (
+                    {activePreviewResult.resolved_chain?.map((gId) => (
                       <span key={gId} className={styles.chainPill}>
                         {gId}
                       </span>
@@ -1162,7 +1326,7 @@ export function ProviderGroupsDrawer({
 
       {/* 高危切换（如 default -> deny）影响范围确认框，携带 preview_id 提交，无需重输 Admin Key */}
       <Modal
-        open={riskModalOpen}
+        open={activeRiskModalOpen}
         onClose={() => {
           if (!saving) setRiskModalOpen(false);
         }}
@@ -1186,8 +1350,8 @@ export function ProviderGroupsDrawer({
               variant="danger"
               size="sm"
               loading={saving}
-              disabled={!riskPreview?.valid || (riskPreview?.errors?.length ?? 0) > 0}
-              onClick={() => void commitPolicySave(riskPreview?.preview_id)}
+              disabled={!activeRiskPreview?.valid || (activeRiskPreview?.errors?.length ?? 0) > 0}
+              onClick={() => void commitPolicySave(activeRiskPreview?.preview_id)}
               data-testid="groups-high-risk-confirm-btn"
             >
               {t('ai_providers.groups_high_risk_confirm_action', {
@@ -1205,38 +1369,45 @@ export function ProviderGroupsDrawer({
             })}
           </p>
 
-          {(riskPreview?.errors?.length ?? 0) > 0 && (
+          {activeRiskNotice && (
+            <div className={styles.noticeInfo} role="status" data-testid="groups-high-risk-notice">
+              <IconInfo size={15} />
+              <span>{activeRiskNotice}</span>
+            </div>
+          )}
+
+          {(activeRiskPreview?.errors?.length ?? 0) > 0 && (
             <div className={styles.noticeDanger} role="alert">
               <strong>{t('ai_providers.groups_preview_errors', { defaultValue: '校验错误' })}</strong>
               <ul className={styles.previewList}>
-                {riskPreview?.errors.map((err, i) => (
+                {activeRiskPreview?.errors.map((err, i) => (
                   <li key={i}>{err}</li>
                 ))}
               </ul>
             </div>
           )}
 
-          {(riskPreview?.warnings?.length ?? 0) > 0 && (
+          {(activeRiskPreview?.warnings?.length ?? 0) > 0 && (
             <div className={styles.noticeWarn}>
               <strong>{t('ai_providers.groups_preview_warnings', { defaultValue: '影响告警' })}</strong>
               <ul className={styles.previewList}>
-                {riskPreview?.warnings.map((warn, i) => (
+                {activeRiskPreview?.warnings.map((warn, i) => (
                   <li key={i}>{warn}</li>
                 ))}
               </ul>
             </div>
           )}
 
-          {(riskPreview?.affected_clients?.length ?? 0) > 0 && (
+          {(activeRiskPreview?.affected_clients?.length ?? 0) > 0 && (
             <div className={styles.previewBox}>
               <strong className={styles.subBlockTitle}>
                 {t('ai_providers.groups_affected_clients_label', {
-                  count: riskPreview?.affected_clients?.length ?? 0,
-                  defaultValue: `受影响客户端 (${riskPreview?.affected_clients?.length ?? 0})`,
+                  count: activeRiskPreview?.affected_clients?.length ?? 0,
+                  defaultValue: `受影响客户端 (${activeRiskPreview?.affected_clients?.length ?? 0})`,
                 })}
               </strong>
               <div className={styles.chainPills}>
-                {riskPreview?.affected_clients?.map((clientId) => (
+                {activeRiskPreview?.affected_clients?.map((clientId) => (
                   <span key={clientId} className={styles.chainPill}>
                     {clientId}
                   </span>

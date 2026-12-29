@@ -1,4 +1,5 @@
 import { useTranslation } from 'react-i18next';
+import { Button } from '@/components/ui/Button';
 import { SelectionCheckbox } from '@/components/ui/SelectionCheckbox';
 import { IconModelCluster } from '@/components/ui/icons';
 import type { ProviderGroupConfig } from '@/types';
@@ -11,6 +12,10 @@ export interface ProviderGroupBindingFieldProps {
   onChange: (nextGroupIds: string[]) => void;
   loading?: boolean;
   disabled?: boolean;
+  pendingRetryNotice?: string;
+  isConflict?: boolean;
+  onReloadLatestGroups?: () => void;
+  reloading?: boolean;
 }
 
 export function ProviderGroupBindingField({
@@ -20,6 +25,10 @@ export function ProviderGroupBindingField({
   onChange,
   loading = false,
   disabled = false,
+  pendingRetryNotice,
+  isConflict = false,
+  onReloadLatestGroups,
+  reloading = false,
 }: ProviderGroupBindingFieldProps) {
   const { t } = useTranslation();
 
@@ -51,6 +60,31 @@ export function ProviderGroupBindingField({
           defaultValue: '选择该提供商所属的供应商分组；保存时将携带静态 ID 单事务原子提交绑定。',
         })}
       </p>
+
+      {pendingRetryNotice && (
+        <div
+          className={isConflict ? styles.noticeDanger : styles.noticeWarn}
+          role="alert"
+          data-testid="provider-group-binding-retry-notice"
+        >
+          <span>{pendingRetryNotice}</span>
+          {onReloadLatestGroups && (
+            <div className={styles.noticeActions}>
+              <Button
+                type="button"
+                variant="secondary"
+                size="xs"
+                loading={reloading}
+                disabled={disabled || reloading}
+                onClick={onReloadLatestGroups}
+                data-testid="provider-group-binding-reload-btn"
+              >
+                {t('ai_providers.reload_latest_groups', { defaultValue: '加载最新分组' })}
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
 
       {loading ? (
         <p className={styles.emptyHint}>{t('common.loading')}</p>

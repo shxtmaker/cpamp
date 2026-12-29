@@ -307,6 +307,10 @@ export function ProviderQuotaOverviewCard({
     trialHold ||
     (hasScopedOverride && overrideState.trialHoldUninitialized) ||
     currentSnapshot?.status === 'trial_hold_uninitialized';
+  const isBindingUnverified =
+    currentSnapshot?.status === 'binding_unverified' ||
+    currentSnapshot?.error_code === 'binding_unverified' ||
+    currentSnapshot?.error_code === 'binding_rev_mismatch';
   const isStale =
     Boolean(refreshError) ||
     Boolean(currentSnapshot?.stale) ||
@@ -346,6 +350,16 @@ export function ProviderQuotaOverviewCard({
             {currentSnapshot && !isTrialHold && (
               <span className={`${styles.pill} ${styles.pillNeutral}`}>
                 {formatQuotaSourceLabel(currentSnapshot.source)}
+              </span>
+            )}
+            {isBindingUnverified && currentSnapshot && !isTrialHold && (
+              <span
+                className={`${styles.pill} ${styles.pillWarning}`}
+                data-testid="quota-binding-unverified-badge"
+              >
+                {t('ai_providers.quota_binding_unverified_badge', {
+                  defaultValue: '待核对',
+                })}
               </span>
             )}
             {isStale && currentSnapshot && (
@@ -443,7 +457,27 @@ export function ProviderQuotaOverviewCard({
         </div>
       ) : (
         <>
-          {isStale && (refreshError || currentSnapshot.error_message) && (
+          {isBindingUnverified && (
+            <div
+              className={styles.staleBanner}
+              role="status"
+              data-testid="quota-binding-unverified-banner"
+            >
+              <span>
+                {currentSnapshot.error_message
+                  ? t('ai_providers.quota_binding_unverified_detail', {
+                      error: currentSnapshot.error_message,
+                      defaultValue: `目标绑定版本待核对，当前已暂停自动处置（${currentSnapshot.error_message}）`,
+                    })
+                  : t('ai_providers.quota_binding_unverified_notice', {
+                      defaultValue:
+                        '目标绑定版本待核对（网关目录版本缺失或已漂移），当前已暂停自动处置。',
+                    })}
+              </span>
+            </div>
+          )}
+
+          {isStale && !isBindingUnverified && (refreshError || currentSnapshot.error_message) && (
             <div className={styles.staleBanner} role="status">
               <span>
                 {t('ai_providers.quota_stale_detail', {

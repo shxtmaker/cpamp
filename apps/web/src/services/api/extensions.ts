@@ -33,6 +33,7 @@ import type {
   ProviderQuotaQueryRequest,
   ProviderQuotaQueryResponse,
   ProviderQuotaSnapshot,
+  ProviderQuotaSource,
   RoutingPreviewRequest,
   RoutingPreviewResponse,
   RoutingTargetsResponse,
@@ -236,8 +237,32 @@ const makeAxiosConfig = (
     headers: buildExtensionHeaders(managementKey, options?.extraHeaders),
   };
 
+export interface ProviderQuotaConfigItem extends ProviderQuotaConfig {
+  secret_ref_id?: string;
+  policy_rev?: number;
+}
+
 export interface QuotaConfigSavePayload extends ProviderQuotaConfig {
   secret_ref_id?: string;
+  previous_source?: ProviderQuotaSource | string;
+  previous_scope_key?: string;
+}
+
+export interface QuotaFenceResult {
+  status?: string;
+  reconcile_status?: string;
+  fenced_epoch?: number;
+  revoked_slots?: number;
+  cancelled_outbox?: number;
+  pending_reconcile?: boolean;
+  fenced_at_ms?: number;
+  error_message?: string;
+}
+
+export interface QuotaConfigSaveResponse extends ProviderQuotaConfigItem {
+  fence?: QuotaFenceResult;
+  fence_pending?: boolean;
+  disabled_configs?: ProviderQuotaConfigItem[];
 }
 
 export interface QuotaSecretSavePayload {
@@ -245,6 +270,7 @@ export interface QuotaSecretSavePayload {
   source: string;
   secret: string;
   secret_ref_id?: string;
+  staged?: boolean;
 }
 
 export interface QuotaSecretSaveResponse {
@@ -337,12 +363,12 @@ export const extensionsApi = {
     });
   },
 
-  getQuotaConfig: async (
+  getQuotaConfigs: async (
     managerServiceBase: string,
     managementKey: string | undefined,
     target: { target_kind: 'provider' | 'key' | 'oauth_pool' | 'auth'; target_id: string },
     signal?: AbortSignal
-  ): Promise<ProviderQuotaConfig | null> => {
+  ): Promise<ProviderQuotaConfigItem[]> => {
     const params = new URLSearchParams({
       target_kind: target.target_kind,
       target_id: target.target_id,
@@ -350,55 +376,122 @@ export const extensionsApi = {
     const url = buildExtensionUrl(managerServiceBase, `/quotas/config?${params.toString()}`);
     try {
       const response = await axios.get<
-        | ProviderQuotaConfig
-        | { status?: ExtensionReadStatus; items?: ProviderQuotaConfig[] }
-        | { config?: ProviderQuotaConfig | null }
+        | ProviderQuotaConfigItem
+        | { status?: ExtensionReadStatus; items?: ProviderQuotaConfigItem[] }
+        | { config?: ProviderQuotaConfigItem | null }
       >(url, makeAxiosConfig(url, managementKey, { signal }));
       const data = response.data;
-      if (!data) return null;
+      if (!data) return [];
       if (isRecord(data)) {
         if ('status' in data && data.status === 'trial_hold_uninitialized') {
-          return null;
+          return [];
         }
         if ('items' in data && Array.isArray(data.items)) {
-          const items = data.items as ProviderQuotaConfig[];
-          const exactMatch = items.find(
+          const items = data.items as ProviderQuotaConfigItem[];
+          const exactMatches = items.filter(
             (item) =>
               item.target_kind === target.target_kind && item.target_id === target.target_id
           );
-          if (exactMatch) return exactMatch;
-          const idFallback = items.find((item) => item.target_id === target.target_id);
-          return idFallback ?? null;
+          if (exactMatches.length > 0) return exactMatches;
+          return items.filter((item) => item.target_id === target.target_id);
         }
         if ('config' in data) {
-          return (data.config as ProviderQuotaConfig | null) ?? null;
+          return data.config ? [data.config as ProviderQuotaConfigItem] : [];
         }
       }
-      return data as ProviderQuotaConfig;
+      return [data as ProviderQuotaConfigItem];
     } catch (error) {
       const normalized = toExtensionsApiError(error);
       if (normalized.status === 404) {
-        return null;
+        return [];
       }
       throw normalized;
     }
+  },
+
+  getQuotaConfig: async (
+    managerServiceBase: string,
+    managementKey: string | undefined,
+    target: { target_kind: 'provider' | 'key' | 'oauth_pool' | 'auth'; target_id: string },
+    signal?: AbortSignal
+  ): Promise<ProviderQuotaConfigItem | null> => {
+    const items = await extensionsApi.getQuotaConfigs(
+      managerServiceBase,
+      managementKey,
+      target,
+      signal
+    );
+    if (items.length === 0) return null;
+    const normSource = (item: ProviderQuotaConfigItem) =>
+      String(item.source || '').trim().toLowerCase();
+    return (
+      items.find(
+        (item) => normSource(item) !== 'disabled' && item.enabled && item.auto_action !== 'none'
+      ) ??
+      items.find((item) => normSource(item) !== 'disabled' && item.enabled) ??
+      items.find((item) => normSource(item) !== 'disabled' && item.auto_action !== 'none') ??
+      items.find((item) => item.enabled || item.auto_action !== 'none') ??
+      items.find((item) => normSource(item) !== 'disabled') ??
+      items[0]
+    );
   },
 
   saveQuotaConfig: async (
     managerServiceBase: string,
     managementKey: string | undefined,
     payload: QuotaConfigSavePayload
-  ): Promise<ProviderQuotaConfig> => {
+  ): Promise<QuotaConfigSaveResponse> => {
     const url = buildExtensionUrl(managerServiceBase, '/quotas/config');
     return runRequest(async () => {
       const response = await axios.put<
-        ProviderQuotaConfig | { status?: string; config?: ProviderQuotaConfig }
+        | QuotaConfigSaveResponse
+        | {
+            status?: string;
+            config?: ProviderQuotaConfigItem;
+            fence?: QuotaFenceResult;
+            fence_pending?: boolean;
+            disabled_configs?: ProviderQuotaConfigItem[];
+          }
       >(url, payload, makeAxiosConfig(url, managementKey));
       const data = response.data;
       if (isRecord(data) && 'config' in data && isRecord(data.config)) {
-        return data.config as unknown as ProviderQuotaConfig;
+        const config = data.config as unknown as ProviderQuotaConfigItem;
+        const fence = isRecord(data.fence) ? (data.fence as unknown as QuotaFenceResult) : undefined;
+        const fencePending =
+          typeof data.fence_pending === 'boolean'
+            ? data.fence_pending
+            : Boolean(fence?.pending_reconcile || fence?.reconcile_status === 'pending_reconcile');
+        const disabledConfigs = Array.isArray(data.disabled_configs)
+          ? (data.disabled_configs as ProviderQuotaConfigItem[])
+          : undefined;
+        return {
+          ...config,
+          ...(fence ? { fence } : {}),
+          ...(fencePending || typeof data.fence_pending === 'boolean'
+            ? { fence_pending: fencePending }
+            : {}),
+          ...(disabledConfigs ? { disabled_configs: disabledConfigs } : {}),
+        };
       }
-      return data as ProviderQuotaConfig;
+      if (isRecord(data)) {
+        const fence = isRecord(data.fence) ? (data.fence as unknown as QuotaFenceResult) : undefined;
+        const fencePending =
+          typeof data.fence_pending === 'boolean'
+            ? data.fence_pending
+            : Boolean(fence?.pending_reconcile || fence?.reconcile_status === 'pending_reconcile');
+        const disabledConfigs = Array.isArray(data.disabled_configs)
+          ? (data.disabled_configs as ProviderQuotaConfigItem[])
+          : undefined;
+        return {
+          ...(data as unknown as ProviderQuotaConfigItem),
+          ...(fence ? { fence } : {}),
+          ...(fencePending || typeof data.fence_pending === 'boolean'
+            ? { fence_pending: fencePending }
+            : {}),
+          ...(disabledConfigs ? { disabled_configs: disabledConfigs } : {}),
+        };
+      }
+      return data as QuotaConfigSaveResponse;
     });
   },
 
@@ -416,6 +509,7 @@ export const extensionsApi = {
           source: payload.source,
           secret: payload.secret,
           ...(payload.secret_ref_id ? { secret_ref_id: payload.secret_ref_id } : {}),
+          ...(payload.staged ? { staged: true } : {}),
         },
         makeAxiosConfig(url, managementKey)
       );

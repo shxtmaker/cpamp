@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -833,4 +835,243 @@ func containsSubstr(items []string, sub string) bool {
 		}
 	}
 	return false
+}
+
+type sharedPreviewVectorDoc struct {
+	SchemaVersion                  int `json:"schema_version"`
+	HTTP428PreviewRequiredContract struct {
+		Status          int    `json:"status"`
+		Error           string `json:"error"`
+		Code            string `json:"code"`
+		PreviewRequired bool   `json:"preview_required"`
+	} `json:"http_428_preview_required_contract"`
+	Vectors []sharedPreviewVector `json:"vectors"`
+}
+
+type sharedPreviewVector struct {
+	ID              string                   `json:"id"`
+	Description     string                   `json:"description"`
+	Initial         *sharedPreviewPolicyPair `json:"initial"`
+	Draft           sharedPreviewPolicyPair  `json:"draft"`
+	PreviewRequired bool                     `json:"preview_required"`
+}
+
+type sharedPreviewPolicyPair struct {
+	ProviderGroups []cpaext.ProviderGroupDTO `json:"provider-groups"`
+	GroupRouting   cpaext.GroupRoutingDTO    `json:"group-routing"`
+}
+
+func loadSharedPreviewVectors(t *testing.T) sharedPreviewVectorDoc {
+	t.Helper()
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("failed to resolve current test file path")
+	}
+	fixturePath := filepath.Join(filepath.Dir(thisFile), "..", "..", "..", "..", "..", "tests", "fixtures", "group-policy-preview-vectors.json")
+	raw, err := os.ReadFile(fixturePath)
+	if err != nil {
+		t.Fatalf("read shared preview vectors fixture %s: %v", fixturePath, err)
+	}
+	var doc sharedPreviewVectorDoc
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal shared preview vectors fixture: %v", err)
+	}
+	if len(doc.Vectors) == 0 {
+		t.Fatal("shared preview vectors fixture contains no vectors")
+	}
+	return doc
+}
+
+// TestSharedGroupPolicyPreviewVectors migrates evidence/preview_test.go (F07) and
+// verifies Manager high-risk transition detection against the shared JSON fixture
+// consumed by both Go and Web Vitest suites.
+func TestSharedGroupPolicyPreviewVectors(t *testing.T) {
+	doc := loadSharedPreviewVectors(t)
+	targets := []cpaext.RoutingTargetDTO{
+		{TargetID: "p_primary", TargetKind: "provider", StaticID: "p_primary", Available: true},
+	}
+
+	sawReenableDeny := false
+	for _, vec := range doc.Vectors {
+		vec := vec
+		if vec.ID == "disabled_deny_to_enabled_deny" {
+			sawReenableDeny = true
+		}
+		t.Run(vec.ID, func(t *testing.T) {
+			var cur *cpaext.GroupPolicyDTO
+			if vec.Initial != nil {
+				cur = &cpaext.GroupPolicyDTO{
+					ProviderGroups: vec.Initial.ProviderGroups,
+					GroupRouting:   vec.Initial.GroupRouting,
+				}
+			}
+			got := IsHighRiskPolicyTransition(cur, vec.Draft.GroupRouting)
+			if got != vec.PreviewRequired {
+				t.Fatalf("IsHighRiskPolicyTransition(%s) = %v, want %v (%s)", vec.ID, got, vec.PreviewRequired, vec.Description)
+			}
+			analysis := ValidateAndAnalyze(cur, vec.Draft.ProviderGroups, vec.Draft.GroupRouting, targets, true, nil, "", "")
+			if !analysis.Valid {
+				t.Fatalf("ValidateAndAnalyze(%s) invalid: %v", vec.ID, analysis.Errors)
+			}
+			if analysis.HighRiskSwitch != vec.PreviewRequired {
+				t.Fatalf("ValidateAndAnalyze(%s).HighRiskSwitch = %v, want %v", vec.ID, analysis.HighRiskSwitch, vec.PreviewRequired)
+			}
+		})
+	}
+	if !sawReenableDeny {
+		t.Fatal("shared preview vectors must include disabled_deny_to_enabled_deny")
+	}
+}
+
+func TestDisabledDenyToEnabledDenyAndStalePreviewHandling(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 28, 14, 0, 0, 0, time.UTC)
+
+	t.Run("ReEnablingDenyPolicyRequiresPreviewAndReturnsStructured428", func(t *testing.T) {
+		auth := newHealthyAuthority()
+		auth.policy.GroupRouting.Enabled = false
+		auth.policy.GroupRouting.UnboundPolicy = unboundPolicyDeny
+		svc := New(auth, Options{Clock: func() time.Time { return now }, PreviewTTL: 2 * time.Minute})
+
+		nextRouting := auth.policy.GroupRouting
+		nextRouting.Enabled = true
+
+		// Direct save without preview_id must return HTTP 428 with PreviewRequired=true.
+		_, err := svc.SaveGroupPolicy(ctx, "tab-f07", `"rev-1"`, GroupPolicySaveRequest{
+			ETag:           `"rev-1"`,
+			ProviderGroups: auth.policy.ProviderGroups,
+			GroupRouting:   nextRouting,
+		})
+		var se *ServiceError
+		if !errors.Is(err, ErrPreviewRequired) || !errors.As(err, &se) ||
+			se.HTTPStatus != http.StatusPreconditionRequired ||
+			se.Code != "preview_confirmation_required" ||
+			!se.PreviewRequired {
+			t.Fatalf("expected structured 428 preview_confirmation_required with PreviewRequired=true, got err=%v se=%#v", err, se)
+		}
+
+		// Preview reports PreviewRequired=true and issues a valid preview_id.
+		prev, err := svc.Preview(ctx, "tab-f07", RoutingPreviewRequest{
+			ProviderGroups: auth.policy.ProviderGroups,
+			GroupRouting:   nextRouting,
+		})
+		if err != nil || !prev.Valid || !prev.PreviewRequired || prev.PreviewID == "" {
+			t.Fatalf("Preview = (%#v, %v), want valid preview with PreviewRequired=true", prev, err)
+		}
+
+		// Expired preview_id fails cleanly with 409 preview_expired and PreviewRequired=true.
+		now = now.Add(3 * time.Minute)
+		_, err = svc.SaveGroupPolicy(ctx, "tab-f07", `"rev-1"`, GroupPolicySaveRequest{
+			ETag:           `"rev-1"`,
+			PreviewID:      prev.PreviewID,
+			ProviderGroups: auth.policy.ProviderGroups,
+			GroupRouting:   nextRouting,
+		})
+		se = nil
+		if !errors.Is(err, ErrPreviewExpired) || !errors.As(err, &se) ||
+			se.HTTPStatus != http.StatusConflict ||
+			se.Code != "preview_expired" ||
+			!se.PreviewRequired {
+			t.Fatalf("expired high-risk preview = (%v, %#v), want 409 preview_expired with PreviewRequired=true", err, se)
+		}
+
+		// Fresh preview + save succeeds.
+		prev2, err := svc.Preview(ctx, "tab-f07", RoutingPreviewRequest{
+			ProviderGroups: auth.policy.ProviderGroups,
+			GroupRouting:   nextRouting,
+		})
+		if err != nil || !prev2.Valid || !prev2.PreviewRequired {
+			t.Fatalf("re-preview failed: (%#v, %v)", prev2, err)
+		}
+		saved, err := svc.SaveGroupPolicy(ctx, "tab-f07", `"rev-1"`, GroupPolicySaveRequest{
+			ETag:           `"rev-1"`,
+			PreviewID:      prev2.PreviewID,
+			ProviderGroups: auth.policy.ProviderGroups,
+			GroupRouting:   nextRouting,
+		})
+		if err != nil || saved.AppliedRev != 2 || !saved.GroupRouting.Enabled {
+			t.Fatalf("SaveGroupPolicy with fresh preview_id = (%#v, %v)", saved, err)
+		}
+	})
+
+	t.Run("NormalEditAfterPreviewRejectsStalePreviewIDAndSucceedsWithoutPreviewID", func(t *testing.T) {
+		auth := newHealthyAuthority()
+		svc := New(auth, Options{Clock: func() time.Time { return now }, PreviewTTL: 2 * time.Minute})
+
+		// User previews a routine non-high-risk edit.
+		routingV1 := auth.policy.GroupRouting
+		routingV1.MaxAttempts = 4
+		prev, err := svc.Preview(ctx, "tab-normal", RoutingPreviewRequest{
+			ProviderGroups: auth.policy.ProviderGroups,
+			GroupRouting:   routingV1,
+		})
+		if err != nil || !prev.Valid || prev.PreviewRequired || prev.PreviewID == "" {
+			t.Fatalf("routine preview = (%#v, %v), want Valid=true PreviewRequired=false", prev, err)
+		}
+
+		// User edits draft further (MaxAttempts=5); passing the stale preview_id is rejected
+		// with 409 preview_digest_mismatch (PreviewRequired=false).
+		routingV2 := auth.policy.GroupRouting
+		routingV2.MaxAttempts = 5
+		_, err = svc.SaveGroupPolicy(ctx, "tab-normal", `"rev-1"`, GroupPolicySaveRequest{
+			ETag:           `"rev-1"`,
+			PreviewID:      prev.PreviewID,
+			ProviderGroups: auth.policy.ProviderGroups,
+			GroupRouting:   routingV2,
+		})
+		var se *ServiceError
+		if !errors.Is(err, ErrPreviewDigestMismatch) || !errors.As(err, &se) ||
+			se.HTTPStatus != http.StatusConflict ||
+			se.Code != "preview_digest_mismatch" ||
+			se.PreviewRequired {
+			t.Fatalf("stale preview on routine edit = (%v, %#v), want 409 preview_digest_mismatch PreviewRequired=false", err, se)
+		}
+
+		// Omitting the stale preview_id on a routine non-high-risk save succeeds cleanly.
+		saved, err := svc.SaveGroupPolicy(ctx, "tab-normal", `"rev-1"`, GroupPolicySaveRequest{
+			ETag:           `"rev-1"`,
+			ProviderGroups: auth.policy.ProviderGroups,
+			GroupRouting:   routingV2,
+		})
+		if err != nil || saved.AppliedRev != 2 || saved.GroupRouting.MaxAttempts != 5 {
+			t.Fatalf("routine save without stale preview_id = (%#v, %v)", saved, err)
+		}
+	})
+
+	t.Run("NonHighRiskPreviewCannotBypassLaterHighRiskTransition", func(t *testing.T) {
+		auth := newHealthyAuthority()
+		// Start already enabled+deny so preview is non-high-risk.
+		auth.policy.GroupRouting.Enabled = true
+		auth.policy.GroupRouting.UnboundPolicy = unboundPolicyDeny
+		svc := New(auth, Options{Clock: func() time.Time { return now }, PreviewTTL: 2 * time.Minute})
+
+		targetRouting := auth.policy.GroupRouting
+		targetRouting.MaxAttempts = 4
+		prev, err := svc.Preview(ctx, "tab-drift", RoutingPreviewRequest{
+			ProviderGroups: auth.policy.ProviderGroups,
+			GroupRouting:   targetRouting,
+		})
+		if err != nil || !prev.Valid || prev.PreviewRequired {
+			t.Fatalf("initial non-high-risk preview = (%#v, %v)", prev, err)
+		}
+
+		// Server policy transitions to disabled+deny; re-enabling deny is now high-risk,
+		// so reusing the earlier non-high-risk preview must be rejected with 428.
+		auth.mu.Lock()
+		auth.policy.GroupRouting.Enabled = false
+		auth.mu.Unlock()
+
+		_, err = svc.SaveGroupPolicy(ctx, "tab-drift", `"rev-1"`, GroupPolicySaveRequest{
+			ETag:           `"rev-1"`,
+			PreviewID:      prev.PreviewID,
+			ProviderGroups: auth.policy.ProviderGroups,
+			GroupRouting:   targetRouting,
+		})
+		var se *ServiceError
+		if !errors.Is(err, ErrPreviewRequired) || !errors.As(err, &se) ||
+			se.HTTPStatus != http.StatusPreconditionRequired ||
+			!se.PreviewRequired {
+			t.Fatalf("reusing non-high-risk preview on high-risk transition = (%v, %#v), want 428 PreviewRequired=true", err, se)
+		}
+	})
 }

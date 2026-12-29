@@ -391,6 +391,16 @@ func (f *AdapterFetcher) fetchViaCPAQuotaRead(ctx context.Context, serverID, bin
 		res.ErrorMessage = "当前 CPA 实例不支持 /v8/management/extensions/quota-read"
 		return res, errors.New(res.ErrorMessage)
 	}
+	if resp.StatusCode == http.StatusConflict {
+		var dto cpaext.QuotaReadResponseDTO
+		if errDec := json.Unmarshal(resp.Body, &dto); errDec == nil &&
+			(strings.EqualFold(dto.ErrorCode, "binding_rev_mismatch") || strings.EqualFold(dto.Status, "binding_rev_mismatch")) {
+			res.BindingRev = strings.TrimSpace(dto.BindingRev)
+			res.ErrorCode = "binding_rev_mismatch"
+			res.ErrorMessage = firstNonEmptyStr(dto.ErrorMessage, "target binding_rev mismatch")
+			return res, fmt.Errorf("%w: expected=%q got=%q", cpaext.ErrBindingRevMismatch, bindingRev, dto.BindingRev)
+		}
+	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
 		res.ErrorCode = fmt.Sprintf("cpa_http_%d", resp.StatusCode)
 		res.ErrorMessage = fmt.Sprintf("CPA quota-read 返回 HTTP %d", resp.StatusCode)
@@ -437,12 +447,23 @@ func (f *AdapterFetcher) fetchViaCPAQuotaRead(ctx context.Context, serverID, bin
 		}
 	}
 
-	// 校验实例与绑定代次，防止异步结果串用。
+	// Verify instance and binding revision, rejecting explicit binding_rev_mismatch or drift.
+	if strings.EqualFold(dto.Status, "binding_rev_mismatch") || strings.EqualFold(dto.ErrorCode, "binding_rev_mismatch") {
+		res.BindingRev = strings.TrimSpace(dto.BindingRev)
+		res.ErrorCode = "binding_rev_mismatch"
+		res.ErrorMessage = firstNonEmptyStr(dto.ErrorMessage, "target binding_rev mismatch")
+		return res, fmt.Errorf("%w: expected=%q got=%q", cpaext.ErrBindingRevMismatch, bindingRev, dto.BindingRev)
+	}
 	if serverID != "" && dto.ServerID != "" && dto.ServerID != serverID {
 		return res, fmt.Errorf("%w: expected=%q got=%q", cpaext.ErrServerIDMismatch, serverID, dto.ServerID)
 	}
 	if bindingRev != "" && dto.BindingRev != "" && dto.BindingRev != bindingRev {
+		res.ErrorCode = "binding_rev_mismatch"
+		res.ErrorMessage = fmt.Sprintf("binding_rev drifted from %q to %q", bindingRev, dto.BindingRev)
 		return res, fmt.Errorf("%w: expected=%q got=%q", cpaext.ErrBindingRevMismatch, bindingRev, dto.BindingRev)
+	}
+	if dto.BindingRev != "" {
+		res.BindingRev = strings.TrimSpace(dto.BindingRev)
 	}
 
 	if dto.ObservedAtUnixMS > 0 {
@@ -1371,7 +1392,7 @@ func BuildCompactSummary(metrics []QuotaMetricItem) string {
 		}
 	}
 	for _, m := range metrics {
-		if m.Kind == KindCredits && m.Remaining != nil {
+		if m.Kind == KindCredits && m.Pool != PoolTool && m.Remaining != nil {
 			if m.Currency != "" {
 				return formatCurrencyShort(m.Currency, *m.Remaining)
 			}
@@ -1393,6 +1414,9 @@ func BuildCompactSummary(metrics []QuotaMetricItem) string {
 	for _, m := range metrics {
 		if m.Kind == KindBalance && m.Remaining != nil {
 			return formatCurrencyShort(m.Currency, *m.Remaining)
+		}
+		if m.Kind == KindCredits && m.Pool == PoolTool && m.Remaining != nil {
+			return fmt.Sprintf("%s %s", *m.Remaining, firstNonEmptyStr(m.Unit, "calls"))
 		}
 		if m.Kind == KindCost && m.Used != nil {
 			return "已消费 " + formatCurrencyShort(m.Currency, *m.Used)

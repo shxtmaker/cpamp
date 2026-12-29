@@ -243,10 +243,20 @@ func (v *SecretVault) DeleteSecret(ctx context.Context, secretRefID string) erro
 	return v.repo.DeleteSecretRef(ctx, strings.TrimSpace(secretRefID))
 }
 
-// CanonicalSecretRefID 生成稳定的凭据引用 ID（不含任何明文秘密）。
+// CanonicalSecretRefID generates a stable secret reference ID (containing no plaintext).
 func CanonicalSecretRefID(serverID, targetID, source string) string {
 	sum := sha256.Sum256([]byte(serverID + "\x00" + targetID + "\x00" + strings.ToLower(strings.TrimSpace(source))))
 	return fmt.Sprintf("sec_%x", sum[:12])
+}
+
+// StagedSecretRefID generates a unique versioned secret reference ID for staged
+// credential writes so a failed config update never overwrites a live secret.
+func StagedSecretRefID() (string, error) {
+	buf := make([]byte, 12)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("sec_staged_%x", buf), nil
 }
 
 // RedactSecrets 对错误消息或日志进行兜底脱敏，杜绝任何独立凭据泄露。

@@ -1217,7 +1217,7 @@ describe('pluginStoreApi CPAMP store source control', () => {
     ).toBe('');
   });
 
-  it('returns null without a network request when the apiBase is not the canonical namespace', async () => {
+  it('returns unsupported without a network request when the apiBase is not the canonical namespace', async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
 
@@ -1227,7 +1227,7 @@ describe('pluginStoreApi CPAMP store source control', () => {
         { apiBase: 'https://cpa.test', managementKey: 'key' },
         { sessionMode: 'manager_embedded' }
       )
-    ).resolves.toBeNull();
+    ).resolves.toEqual({ kind: 'unsupported' });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -1238,9 +1238,13 @@ describe('pluginStoreApi CPAMP store source control', () => {
     const scope = { apiBase: '/console/api/v2/cpamp', managementKey: 'secret' };
     await expect(
       pluginStoreApi.getCpampSourceStatus(scope, { sessionMode: 'external_panel' })
-    ).resolves.toBeNull();
-    await expect(pluginStoreApi.getCpampSourceStatus(scope, { sessionMode: '' })).resolves.toBeNull();
-    await expect(pluginStoreApi.getCpampSourceStatus(scope)).resolves.toBeNull();
+    ).resolves.toEqual({ kind: 'unsupported' });
+    await expect(pluginStoreApi.getCpampSourceStatus(scope, { sessionMode: '' })).resolves.toEqual({
+      kind: 'unsupported',
+    });
+    await expect(pluginStoreApi.getCpampSourceStatus(scope)).resolves.toEqual({
+      kind: 'unsupported',
+    });
     expect(fetchMock).not.toHaveBeenCalled();
 
     await expect(
@@ -1253,7 +1257,7 @@ describe('pluginStoreApi CPAMP store source control', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('fetches the status with bearer auth and no-store cache and treats 404/405 as null', async () => {
+  it('distinguishes ok, unsupported (404/405), unauthorized (401/403), and transient errors (503/network)', async () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(
@@ -1272,18 +1276,30 @@ describe('pluginStoreApi CPAMP store source control', () => {
         )
       )
       .mockResolvedValueOnce(new Response('', { status: 404 }))
-      .mockResolvedValueOnce(new Response('', { status: 405 }));
+      .mockResolvedValueOnce(new Response('', { status: 405 }))
+      .mockResolvedValueOnce(new Response('', { status: 401 }))
+      .mockResolvedValueOnce(new Response('', { status: 403 }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ message: 'upstream unavailable' }), {
+          status: 503,
+          headers: { 'content-type': 'application/json' },
+        })
+      )
+      .mockRejectedValueOnce(new Error('network offline'));
     vi.stubGlobal('fetch', fetchMock);
 
     const scope = { apiBase: '/console/api/v2/cpamp', managementKey: 'secret' };
-    const status = await pluginStoreApi.getCpampSourceStatus(scope, {
+    const result = await pluginStoreApi.getCpampSourceStatus(scope, {
       sessionMode: 'manager_embedded',
     });
-    expect(status).toMatchObject({
-      mode: 'managed',
-      managed: true,
-      editable: true,
-      configured: true,
+    expect(result).toMatchObject({
+      kind: 'ok',
+      status: {
+        mode: 'managed',
+        managed: true,
+        editable: true,
+        configured: true,
+      },
     });
     expect(fetchMock.mock.calls[0]?.[0]).toBe('/console/api/v2/plugins/store-source');
     expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({
@@ -1297,10 +1313,29 @@ describe('pluginStoreApi CPAMP store source control', () => {
     });
     await expect(
       pluginStoreApi.getCpampSourceStatus(scope, { sessionMode: 'manager_embedded' })
-    ).resolves.toBeNull();
+    ).resolves.toEqual({ kind: 'unsupported' });
     await expect(
       pluginStoreApi.getCpampSourceStatus(scope, { sessionMode: 'manager_embedded' })
-    ).resolves.toBeNull();
+    ).resolves.toEqual({ kind: 'unsupported' });
+    await expect(
+      pluginStoreApi.getCpampSourceStatus(scope, { sessionMode: 'manager_embedded' })
+    ).resolves.toEqual({ kind: 'unauthorized' });
+    await expect(
+      pluginStoreApi.getCpampSourceStatus(scope, { sessionMode: 'manager_embedded' })
+    ).resolves.toEqual({ kind: 'unauthorized' });
+    await expect(
+      pluginStoreApi.getCpampSourceStatus(scope, { sessionMode: 'manager_embedded' })
+    ).resolves.toEqual({
+      kind: 'transient_error',
+      message: 'upstream unavailable',
+      status: 503,
+    });
+    await expect(
+      pluginStoreApi.getCpampSourceStatus(scope, { sessionMode: 'manager_embedded' })
+    ).resolves.toEqual({
+      kind: 'transient_error',
+      message: 'network offline',
+    });
   });
 
   it('PUTs an exact enabled boolean body and returns the updated status', async () => {

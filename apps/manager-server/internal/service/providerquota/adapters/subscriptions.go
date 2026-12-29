@@ -166,6 +166,19 @@ func (a *cpaSubscriptionAdapter) FetchSubscriptionQuota(
 		res.ErrorMessage = "当前 CPA 实例不支持订阅积分查账接口"
 		return res, errors.New(res.ErrorMessage)
 	}
+	if resp.StatusCode == http.StatusConflict {
+		var dto cpaext.QuotaReadResponseDTO
+		if errDec := json.Unmarshal(resp.Body, &dto); errDec == nil &&
+			(strings.EqualFold(dto.ErrorCode, "binding_rev_mismatch") || strings.EqualFold(dto.Status, "binding_rev_mismatch")) {
+			res.BindingRev = strings.TrimSpace(dto.BindingRev)
+			res.ErrorCode = "binding_rev_mismatch"
+			res.ErrorMessage = dto.ErrorMessage
+			if res.ErrorMessage == "" {
+				res.ErrorMessage = "target binding_rev mismatch"
+			}
+			return res, fmt.Errorf("%w: expected=%q got=%q", cpaext.ErrBindingRevMismatch, req.BindingRev, dto.BindingRev)
+		}
+	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
 		res.ErrorCode = fmt.Sprintf("cpa_http_%d", resp.StatusCode)
 		res.ErrorMessage = fmt.Sprintf("CPA 订阅查账返回 HTTP %d", resp.StatusCode)
@@ -218,6 +231,25 @@ func (a *cpaSubscriptionAdapter) FetchSubscriptionQuota(
 		}
 	}
 
+	if strings.EqualFold(dto.Status, "binding_rev_mismatch") || strings.EqualFold(dto.ErrorCode, "binding_rev_mismatch") {
+		res.BindingRev = strings.TrimSpace(dto.BindingRev)
+		res.ErrorCode = "binding_rev_mismatch"
+		res.ErrorMessage = dto.ErrorMessage
+		if res.ErrorMessage == "" {
+			res.ErrorMessage = "target binding_rev mismatch"
+		}
+		return res, fmt.Errorf("%w: expected=%q got=%q", cpaext.ErrBindingRevMismatch, req.BindingRev, dto.BindingRev)
+	}
+	if strings.TrimSpace(req.BindingRev) != "" && strings.TrimSpace(dto.BindingRev) != "" && strings.TrimSpace(dto.BindingRev) != strings.TrimSpace(req.BindingRev) {
+		res.BindingRev = strings.TrimSpace(dto.BindingRev)
+		res.ErrorCode = "binding_rev_mismatch"
+		res.ErrorMessage = fmt.Sprintf("binding_rev drifted from %q to %q", req.BindingRev, dto.BindingRev)
+		return res, fmt.Errorf("%w: expected=%q got=%q", cpaext.ErrBindingRevMismatch, req.BindingRev, dto.BindingRev)
+	}
+	if strings.TrimSpace(dto.BindingRev) != "" {
+		res.BindingRev = strings.TrimSpace(dto.BindingRev)
+	}
+
 	if dto.ObservedAtUnixMS > 0 {
 		res.ObservedAtMS = dto.ObservedAtUnixMS
 	}
@@ -255,18 +287,37 @@ func (a *cpaSubscriptionAdapter) FetchSubscriptionQuota(
 }
 
 // normalizeSubscriptionMetrics maps CPA wire metrics into providerquota.QuotaMetricItem,
-// preserving primary monthly Credits (PoolPrimary), Add-on Packs (PoolAddon + ExpiresAtMS),
-// and rolling windows (KindWindow + ResetAtMS).
+// keeping primary inference Credits (PoolPrimary), shareable Add-on Packs (PoolAddon + ExpiresAtMS),
+// independent tool/MCP call quotas (PoolTool + ModelScope + ResetAtMS), and rolling windows
+// (KindWindow + ResetAtMS) strictly separated.
 func normalizeSubscriptionMetrics(channelID string, raw []cpaext.QuotaMetricDTO) []providerquota.QuotaMetricItem {
 	out := make([]providerquota.QuotaMetricItem, 0, len(raw))
 	for _, m := range raw {
 		kind := strings.ToLower(strings.TrimSpace(m.Kind))
 		pool := strings.ToLower(strings.TrimSpace(m.Pool))
 		key := strings.TrimSpace(m.Key)
+		unit := strings.TrimSpace(m.Unit)
+		modelScope := strings.TrimSpace(m.ModelScope)
 		if kind == "" {
 			kind = providerquota.KindCredits
 		}
-		if kind == providerquota.KindCredits && (pool == "" || pool == "coding_plan") {
+
+		probeMetric := providerquota.QuotaMetricItem{
+			Key:        key,
+			Kind:       kind,
+			Pool:       pool,
+			Unit:       unit,
+			ModelScope: modelScope,
+		}
+		isToolQuota := providerquota.IsToolOrMCPQuotaMetric(probeMetric)
+
+		switch {
+		case isToolQuota:
+			pool = providerquota.PoolTool
+			if unit == "" {
+				unit = "calls"
+			}
+		case kind == providerquota.KindCredits && (pool == "" || pool == "coding_plan"):
 			lowerKey := strings.ToLower(key)
 			if strings.Contains(lowerKey, "addon") || strings.Contains(lowerKey, "add_on") || strings.Contains(lowerKey, "pack") {
 				pool = providerquota.PoolAddon
@@ -274,13 +325,15 @@ func normalizeSubscriptionMetrics(channelID string, raw []cpaext.QuotaMetricDTO)
 				pool = providerquota.PoolPrimary
 			}
 		}
-		unit := strings.TrimSpace(m.Unit)
-		if unit == "" && kind == providerquota.KindCredits {
+
+		if unit == "" && kind == providerquota.KindCredits && !isToolQuota {
 			unit = "credits"
 		}
 		label := strings.TrimSpace(m.Label)
 		if label == "" {
 			switch {
+			case isToolQuota:
+				label = "工具/MCP 调用配额"
 			case kind == providerquota.KindCredits && pool == providerquota.PoolAddon:
 				label = "加油包积分"
 			case kind == providerquota.KindCredits && pool == providerquota.PoolPrimary:
@@ -308,7 +361,7 @@ func normalizeSubscriptionMetrics(channelID string, raw []cpaext.QuotaMetricDTO)
 			ResetAtMS:         cloneInt64Ptr(m.ResetAtMS),
 			ResetAfterSeconds: cloneInt64Ptr(m.ResetAfterSeconds),
 			ExpiresAtMS:       cloneInt64Ptr(m.ExpiresAtMS),
-			ModelScope:        strings.TrimSpace(m.ModelScope),
+			ModelScope:        modelScope,
 			Status:            strings.TrimSpace(m.Status),
 			Note:              strings.TrimSpace(m.Note),
 		}

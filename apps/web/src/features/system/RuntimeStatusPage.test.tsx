@@ -856,6 +856,365 @@ describe('RuntimeStatusPage artifact origin display', () => {
       useAuthStore.setState(prevAuth);
     }
   });
+
+  it('S01: discards delayed sync POST from connection A after switching to B (unmount and failure paths)', async () => {
+    const prevAuth = {
+      connectionStatus: useAuthStore.getState().connectionStatus,
+      apiBase: useAuthStore.getState().apiBase,
+      sessionMode: useAuthStore.getState().sessionMode,
+      managementKey: useAuthStore.getState().managementKey,
+    };
+    const prevConfig = useConfigStore.getState().config;
+
+    vi.stubGlobal('localStorage', memoryStorage());
+    useAuthStore.setState({
+      connectionStatus: 'connected',
+      apiBase: '/console/api/v2/cpamp',
+      sessionMode: 'manager_embedded',
+      managementKey: 'admin-secret',
+    });
+    useConfigStore.setState({ config: { apiKeys: ['sk-test'] } as never });
+    useModelsStore.getState().clearCache();
+    useNotificationStore.setState({ notifications: [] });
+
+    let finishA!: () => void;
+    const waitA = new Promise<void>((resolve) => {
+      finishA = resolve;
+    });
+    const refreshUpstreamSpy = vi
+      .spyOn(modelsApi, 'refreshUpstreamModels')
+      .mockImplementationOnce(async () => {
+        await waitA;
+        return { status: 'ok' };
+      });
+    const fetchModelsSpy = vi
+      .spyOn(modelsApi, 'fetchModels')
+      .mockResolvedValueOnce([{ name: 'A-initial' }]);
+
+    const client: PublicApiClient = {
+      get: vi.fn(async (resource: string) => {
+        if (resource === 'runtime/status') return embeddedStatus();
+        if (resource === 'runtime/artifact') throw new PublicApiError('network');
+        throw new Error(`unexpected resource ${resource}`);
+      }) as PublicApiClient['get'],
+      post: vi.fn(),
+      put: vi.fn(),
+    };
+
+    try {
+      await mount(client);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const syncBtn = renderer!.root.findByProps({ 'data-testid': 'runtime-models-sync-btn' });
+      await act(async () => {
+        void syncBtn.props.onClick();
+      });
+      expect(refreshUpstreamSpy).toHaveBeenCalledTimes(1);
+
+      // Leave connection A, switch to B, and load B's model list.
+      await act(async () => {
+        renderer!.unmount();
+      });
+      renderer = undefined;
+      useAuthStore.setState({ apiBase: '/b/api/v2/cpamp', managementKey: 'new-key' });
+      useModelsStore.getState().clearCache();
+      fetchModelsSpy
+        .mockReset()
+        .mockResolvedValueOnce([{ name: 'B-model' }])
+        .mockResolvedValueOnce([{ name: 'A-stale-model' }]);
+      await useModelsStore
+        .getState()
+        .fetchModels('/b/api/v2/cpamp', undefined, true, 'new-key');
+      expect(useModelsStore.getState().models.map((m) => m.name)).toEqual(['B-model']);
+      useNotificationStore.setState({ notifications: [] });
+
+      // Release A's delayed POST: it must not issue a read, touch B's list, or notify.
+      await act(async () => {
+        finishA();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(fetchModelsSpy).toHaveBeenCalledTimes(1);
+      expect(useModelsStore.getState().models.map((m) => m.name)).toEqual(['B-model']);
+      expect(useNotificationStore.getState().notifications).toEqual([]);
+
+      // Also verify delayed POST failure from A is silently discarded after switching to C.
+      let rejectDelayedFail!: (err: Error) => void;
+      const waitFail = new Promise<void>((_, reject) => {
+        rejectDelayedFail = reject;
+      });
+      refreshUpstreamSpy.mockImplementationOnce(async () => {
+        await waitFail;
+        return { status: 'ok' };
+      });
+      fetchModelsSpy.mockReset().mockResolvedValueOnce([{ name: 'B-model' }]);
+      await mount(client);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await act(async () => {
+        void renderer!.root
+          .findByProps({ 'data-testid': 'runtime-models-sync-btn' })
+          .props.onClick();
+      });
+      await act(async () => {
+        useAuthStore.setState({ apiBase: '/c/api/v2/cpamp', managementKey: 'key-c' });
+        await Promise.resolve();
+      });
+      useNotificationStore.setState({ notifications: [] });
+      await act(async () => {
+        rejectDelayedFail(new Error('old connection exploded'));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(useNotificationStore.getState().notifications).toEqual([]);
+    } finally {
+      if (renderer) {
+        await act(async () => renderer!.unmount());
+        renderer = undefined;
+      }
+      refreshUpstreamSpy.mockRestore();
+      fetchModelsSpy.mockRestore();
+      useNotificationStore.setState({ notifications: [] });
+      useModelsStore.getState().clearCache();
+      useConfigStore.setState({ config: prevConfig });
+      useAuthStore.setState(prevAuth);
+    }
+  });
+
+  it('S01: discards first A sync POST across A -> B -> A connection switches', async () => {
+    const prevAuth = {
+      connectionStatus: useAuthStore.getState().connectionStatus,
+      apiBase: useAuthStore.getState().apiBase,
+      sessionMode: useAuthStore.getState().sessionMode,
+      managementKey: useAuthStore.getState().managementKey,
+    };
+    const prevConfig = useConfigStore.getState().config;
+
+    vi.stubGlobal('localStorage', memoryStorage());
+    useAuthStore.setState({
+      connectionStatus: 'connected',
+      apiBase: '/a/api/v2/cpamp',
+      sessionMode: 'manager_embedded',
+      managementKey: 'key-a',
+    });
+    useConfigStore.setState({ config: { apiKeys: ['sk-test'] } as never });
+    useModelsStore.getState().clearCache();
+    useNotificationStore.setState({ notifications: [] });
+
+    let rejectA1!: (err: Error) => void;
+    let resolveA1!: () => void;
+    const waitA1 = new Promise<void>((resolve, reject) => {
+      resolveA1 = resolve;
+      rejectA1 = reject;
+    });
+    const refreshUpstreamSpy = vi
+      .spyOn(modelsApi, 'refreshUpstreamModels')
+      .mockImplementationOnce(async () => {
+        await waitA1;
+        return { status: 'ok' };
+      });
+    const fetchModelsSpy = vi
+      .spyOn(modelsApi, 'fetchModels')
+      .mockResolvedValueOnce([{ name: 'A-old' }])
+      .mockResolvedValueOnce([{ name: 'B-model' }])
+      .mockResolvedValueOnce([{ name: 'A-fresh' }])
+      .mockResolvedValueOnce([{ name: 'A-stale-from-first-sync' }]);
+
+    const client: PublicApiClient = {
+      get: vi.fn(async (resource: string) => {
+        if (resource === 'runtime/status') return embeddedStatus();
+        if (resource === 'runtime/artifact') throw new PublicApiError('network');
+        throw new Error(`unexpected resource ${resource}`);
+      }) as PublicApiClient['get'],
+      post: vi.fn(),
+      put: vi.fn(),
+    };
+
+    try {
+      await mount(client);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(useModelsStore.getState().models.map((m) => m.name)).toEqual(['A-old']);
+
+      // Start sync during first visit to A.
+      const syncBtn = renderer!.root.findByProps({ 'data-testid': 'runtime-models-sync-btn' });
+      await act(async () => {
+        void syncBtn.props.onClick();
+      });
+
+      // Switch A -> B -> A while mounted.
+      await act(async () => {
+        useAuthStore.setState({ apiBase: '/b/api/v2/cpamp', managementKey: 'key-b' });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await act(async () => {
+        useAuthStore.setState({ apiBase: '/a/api/v2/cpamp', managementKey: 'key-a' });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(useModelsStore.getState().models.map((m) => m.name)).toEqual(['A-fresh']);
+      const callsBeforeLateSettle = fetchModelsSpy.mock.calls.length;
+      useNotificationStore.setState({ notifications: [] });
+
+      // First A's delayed POST finishes now; monotonic connectionEpoch must discard it.
+      void rejectA1;
+      await act(async () => {
+        resolveA1();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(fetchModelsSpy).toHaveBeenCalledTimes(callsBeforeLateSettle);
+      expect(useModelsStore.getState().models.map((m) => m.name)).toEqual(['A-fresh']);
+      expect(useNotificationStore.getState().notifications).toEqual([]);
+    } finally {
+      if (renderer) {
+        await act(async () => renderer!.unmount());
+        renderer = undefined;
+      }
+      refreshUpstreamSpy.mockRestore();
+      fetchModelsSpy.mockRestore();
+      useNotificationStore.setState({ notifications: [] });
+      useModelsStore.getState().clearCache();
+      useConfigStore.setState({ config: prevConfig });
+      useAuthStore.setState(prevAuth);
+    }
+  });
+
+  it('S02: retains 12 stale models on read-back 503, exposes reload-only retry, and reports 0 on empty ok', async () => {
+    const prevAuth = {
+      connectionStatus: useAuthStore.getState().connectionStatus,
+      apiBase: useAuthStore.getState().apiBase,
+      sessionMode: useAuthStore.getState().sessionMode,
+      managementKey: useAuthStore.getState().managementKey,
+    };
+    const prevConfig = useConfigStore.getState().config;
+
+    vi.stubGlobal('localStorage', memoryStorage());
+    useAuthStore.setState({
+      connectionStatus: 'connected',
+      apiBase: '/console/api/v2/cpamp',
+      sessionMode: 'manager_embedded',
+      managementKey: 'admin-secret',
+    });
+    useConfigStore.setState({ config: { apiKeys: ['sk-test'] } as never });
+    useModelsStore.getState().clearCache();
+    useNotificationStore.setState({ notifications: [] });
+
+    const initialTwelve = Array.from({ length: 12 }, (_, idx) => ({ name: `model-${idx + 1}` }));
+    const err503 = Object.assign(new Error('Service Unavailable'), { status: 503 });
+    const refreshUpstreamSpy = vi
+      .spyOn(modelsApi, 'refreshUpstreamModels')
+      .mockResolvedValue({ status: 'ok' });
+    const fetchModelsSpy = vi
+      .spyOn(modelsApi, 'fetchModels')
+      .mockResolvedValueOnce(initialTwelve)
+      .mockRejectedValueOnce(err503)
+      .mockResolvedValueOnce([{ name: 'reloaded-1' }, { name: 'reloaded-2' }])
+      .mockResolvedValueOnce([]);
+
+    const client: PublicApiClient = {
+      get: vi.fn(async (resource: string) => {
+        if (resource === 'runtime/status') return embeddedStatus();
+        if (resource === 'runtime/artifact') throw new PublicApiError('network');
+        throw new Error(`unexpected resource ${resource}`);
+      }) as PublicApiClient['get'],
+      post: vi.fn(),
+      put: vi.fn(),
+    };
+
+    try {
+      await mount(client);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(useModelsStore.getState().models).toHaveLength(12);
+
+      // POST succeeds, GET fails with 503 -> must NOT emit success toast with stale 12 count.
+      useNotificationStore.setState({ notifications: [] });
+      const syncBtn = renderer!.root.findByProps({ 'data-testid': 'runtime-models-sync-btn' });
+      await act(async () => {
+        await syncBtn.props.onClick();
+      });
+
+      expect(refreshUpstreamSpy).toHaveBeenCalledTimes(1);
+      expect(fetchModelsSpy).toHaveBeenCalledTimes(2);
+      expect(useModelsStore.getState().models).toHaveLength(12);
+      const afterFailNotes = useNotificationStore.getState().notifications;
+      expect(afterFailNotes.some((n) => n.type === 'success')).toBe(false);
+      expect(afterFailNotes.some((n) => n.type === 'warning')).toBe(true);
+      expect(
+        renderer!.root.findByProps({ 'data-testid': 'runtime-models-sync-readback-warning' })
+      ).toBeTruthy();
+
+      // Clicking "retry reload list only" reloads GET without re-POSTing refreshUpstreamModels.
+      useNotificationStore.setState({ notifications: [] });
+      const retryBtn = renderer!.root.findByProps({
+        'data-testid': 'runtime-models-retry-reload-btn',
+      });
+      await act(async () => {
+        await retryBtn.props.onClick();
+      });
+      expect(refreshUpstreamSpy).toHaveBeenCalledTimes(1);
+      expect(fetchModelsSpy).toHaveBeenCalledTimes(3);
+      expect(useModelsStore.getState().models).toHaveLength(2);
+      expect(
+        renderer!.root.findAllByProps({ 'data-testid': 'runtime-models-sync-readback-warning' })
+      ).toHaveLength(0);
+      expect(useNotificationStore.getState().notifications).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            type: 'success',
+            message: i18n.t('system_info.models_sync_upstream_success', {
+              lng: 'zh-CN',
+              count: 2,
+            }),
+          }),
+        ])
+      );
+
+      // Sync succeeding with an empty [] read-back reports 0 models explicitly.
+      useNotificationStore.setState({ notifications: [] });
+      await act(async () => {
+        await syncBtn.props.onClick();
+      });
+      expect(refreshUpstreamSpy).toHaveBeenCalledTimes(2);
+      expect(fetchModelsSpy).toHaveBeenCalledTimes(4);
+      expect(useModelsStore.getState().models).toEqual([]);
+      expect(useNotificationStore.getState().notifications).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            type: 'success',
+            message: i18n.t('system_info.models_sync_upstream_success', {
+              lng: 'zh-CN',
+              count: 0,
+            }),
+          }),
+        ])
+      );
+    } finally {
+      if (renderer) {
+        await act(async () => renderer!.unmount());
+        renderer = undefined;
+      }
+      refreshUpstreamSpy.mockRestore();
+      fetchModelsSpy.mockRestore();
+      useNotificationStore.setState({ notifications: [] });
+      useModelsStore.getState().clearCache();
+      useConfigStore.setState({ config: prevConfig });
+      useAuthStore.setState(prevAuth);
+    }
+  });
 });
 describe('RuntimeStatusPage state wording', () => {
   let renderer: ReactTestRenderer | undefined;

@@ -27,7 +27,12 @@ import {
   usageServiceApi,
   type UsageServiceStatus,
 } from '@/services/api/usageService';
-import { isGatewayPendingError, modelsApi } from '@/services/api/models';
+import { isGatewayPendingError } from '@/services/api/models';
+import {
+  buildModelsConnectionScopeKey,
+  type FetchModelsResult,
+  type FetchModelsScopeGuard,
+} from '@/stores/useModelsStore';
 import { classifyModels } from '@/utils/models';
 import { STORAGE_KEY_AUTH, STORAGE_KEY_QUOTA_CACHE } from '@/utils/constants';
 import iconGemini from '@/assets/icons/gemini.svg';
@@ -45,6 +50,12 @@ import iconMinimax from '@/assets/icons/minimax.svg';
 import { DatabaseStatusCard } from './components/DatabaseStatusCard';
 import { formatModelStatus, type ModelStatus } from './modelStatus';
 import { useManagerUpdates } from './ManagerUpdates';
+import {
+  getModelsStoreSnapshot,
+  runScopedModelsFetch,
+  syncActiveModelsConnectionScope,
+  useSyncUpstreamModels,
+} from './useSyncUpstreamModels';
 import styles from './SystemPage.module.scss';
 
 const MODEL_CATEGORY_ICONS: Record<string, string | { light: string; dark: string }> = {
@@ -103,7 +114,6 @@ function SystemPageContent({
   const fetchModelsFromStore = useModelsStore((state) => state.fetchModels);
 
   const [modelStatus, setModelStatus] = useState<ModelStatus>();
-  const [modelsSyncing, setModelsSyncing] = useState(false);
   const [databaseStatus, setDatabaseStatus] = useState<UsageServiceStatus | null>(null);
   const [databaseLoading, setDatabaseLoading] = useState(false);
   const [databaseError, setDatabaseError] = useState('');
@@ -183,108 +193,138 @@ function SystemPageContent({
     }
   }, [config?.apiKeys]);
 
-  const fetchModels = async ({ forceRefresh = false }: { forceRefresh?: boolean } = {}) => {
-    const requestId = ++modelRequestId.current;
-    if (auth.connectionStatus !== 'connected') {
-      setModelStatus({ type: 'warning', message: { key: 'notification.connection_required' } });
-      return;
-    }
+  const fetchModels = useCallback(
+    async ({
+      forceRefresh = false,
+      guard,
+    }: {
+      forceRefresh?: boolean;
+      guard?: FetchModelsScopeGuard;
+    } = {}): Promise<FetchModelsResult> => {
+      const requestId = ++modelRequestId.current;
+      if (auth.connectionStatus !== 'connected') {
+        setModelStatus({ type: 'warning', message: { key: 'notification.connection_required' } });
+        return { status: 'error', error: new Error('connection_required') };
+      }
 
-    if (!auth.apiBase) {
-      showNotification(t('notification.connection_required'), 'warning');
-      return;
-    }
+      if (!auth.apiBase) {
+        showNotification(t('notification.connection_required'), 'warning');
+        return { status: 'error', error: new Error('connection_required') };
+      }
 
-    if (forceRefresh) {
-      apiKeysCache.current = [];
-    }
+      const expectedEpoch =
+        guard?.expectedConnectionEpoch ??
+        syncActiveModelsConnectionScope(auth.apiBase, auth.managementKey);
+      const expectedScopeKey =
+        guard?.expectedScopeKey ??
+        buildModelsConnectionScopeKey(auth.apiBase, auth.managementKey);
 
-    setModelStatus({ type: 'muted', message: { key: 'system_info.models_loading' } });
-    try {
+      if (forceRefresh) {
+        apiKeysCache.current = [];
+      }
+
+      setModelStatus({ type: 'muted', message: { key: 'system_info.models_loading' } });
       const managerCredential =
         auth.sessionMode === 'manager_embedded' && /\/api\/v2\/cpamp$/i.test(auth.apiBase)
           ? auth.managementKey
           : undefined;
       const apiKeys = managerCredential ? [] : await resolveApiKeysForModels();
-      if (requestId !== modelRequestId.current) return;
+      const latestModelsStore = getModelsStoreSnapshot();
+      if (
+        requestId !== modelRequestId.current ||
+        (latestModelsStore && latestModelsStore.connectionEpoch !== expectedEpoch)
+      ) {
+        return { status: 'stale_aborted' };
+      }
+
       const primaryKey = apiKeys[0];
-      const list = await fetchModelsFromStore(
+      const result = await runScopedModelsFetch(
+        fetchModelsFromStore,
         auth.apiBase,
         primaryKey,
         forceRefresh,
-        managerCredential
+        managerCredential,
+        { expectedConnectionEpoch: expectedEpoch, expectedScopeKey }
       );
-      if (requestId !== modelRequestId.current) return;
-      const hasModels = list.length > 0;
-      setModelStatus({
-        type: hasModels ? 'success' : 'warning',
-        message: hasModels
-          ? { key: 'system_info.models_count', params: { count: list.length } }
-          : { key: 'system_info.models_empty' },
-      });
-    } catch (err: unknown) {
-      if (requestId !== modelRequestId.current) return;
+      if (requestId !== modelRequestId.current || result.status === 'stale_aborted') {
+        return { status: 'stale_aborted' };
+      }
+
+      if (result.status === 'ok') {
+        const hasModels = result.models.length > 0;
+        setModelStatus({
+          type: hasModels ? 'success' : 'warning',
+          message: hasModels
+            ? { key: 'system_info.models_count', params: { count: result.models.length } }
+            : { key: 'system_info.models_empty' },
+        });
+        return result;
+      }
+
+      const err = result.error;
       const code = getUsageServiceErrorCode(err);
+      const latestCache = getModelsStoreSnapshot()?.cache ?? modelsCache;
       if (
         auth.sessionMode === 'manager_embedded' &&
-        !modelsCache &&
+        !latestCache &&
         (code === 'invalid_admin_key' || code === 'unauthorized')
       ) {
         setModelStatus({ type: 'muted', message: { key: 'system_info.models_empty' } });
-        return;
+        return result;
       }
       const detail: LocalizedText | undefined = isGatewayPendingError(err)
         ? { key: 'system_info.models_gateway_pending' }
         : code
           ? {
-            key: `usage_service_errors.${code}`,
-            fallbackKey: 'usage_service_errors.request_failed',
-          }
+              key: `usage_service_errors.${code}`,
+              fallbackKey: 'usage_service_errors.request_failed',
+            }
           : err instanceof Error
             ? { text: err.message }
             : typeof err === 'string'
               ? { text: err }
               : undefined;
       setModelStatus({ type: 'error', message: { key: 'system_info.models_error' }, detail });
-    }
-  };
+      return result;
+    },
+    [
+      auth.apiBase,
+      auth.connectionStatus,
+      auth.managementKey,
+      auth.sessionMode,
+      fetchModelsFromStore,
+      modelsCache,
+      resolveApiKeysForModels,
+      showNotification,
+      t,
+    ]
+  );
 
-  const syncUpstreamModels = async () => {
-    if (auth.connectionStatus !== 'connected' || !auth.apiBase || !auth.managementKey || modelsSyncing) {
-      showNotification(t('notification.connection_required'), 'warning');
-      return;
+  const reloadModelsAfterSync = useCallback(
+    (guard: FetchModelsScopeGuard) => fetchModels({ forceRefresh: true, guard }),
+    [fetchModels]
+  );
+
+  const {
+    modelsSyncing,
+    syncReadbackFailed,
+    clearSyncReadbackFailed,
+    syncUpstreamModels,
+    retryReloadModels,
+  } = useSyncUpstreamModels({
+    apiBase: auth.apiBase,
+    connectionStatus: auth.connectionStatus,
+    managementKey: auth.managementKey,
+    reloadModels: reloadModelsAfterSync,
+    notifyWhenDisconnected: true,
+  });
+
+  const handleManualModelsRefresh = useCallback(async () => {
+    const result = await fetchModels({ forceRefresh: true });
+    if (result.status === 'ok') {
+      clearSyncReadbackFailed();
     }
-    setModelsSyncing(true);
-    try {
-      await modelsApi.refreshUpstreamModels(auth.apiBase, auth.managementKey);
-      await fetchModels({ forceRefresh: true });
-      showNotification(
-        t('system_info.models_sync_upstream_success', {
-          count: useModelsStore.getState().models.length,
-        }),
-        'success'
-      );
-    } catch (err: unknown) {
-      const status =
-        err && typeof err === 'object'
-          ? ((err as { status?: number; response?: { status?: number } }).response?.status ??
-            (err as { status?: number }).status)
-          : undefined;
-      if (status === 404 || status === 405) {
-        showNotification(t('system_info.models_sync_upstream_unsupported'), 'warning');
-      } else if (isGatewayPendingError(err) || status === 503) {
-        showNotification(t('system_info.models_gateway_pending'), 'warning');
-      } else {
-        const detail = err instanceof Error ? err.message : String(err);
-        showNotification(
-          t('system_info.models_sync_upstream_failed', { error: detail }),
-          'error'
-        );
-      }
-    } finally {
-      setModelsSyncing(false);
-    }
-  };
+  }, [clearSyncReadbackFailed, fetchModels]);
 
   const refreshDatabaseStatus = useCallback(async () => {
     const requestId = databaseRequestId.current + 1;
@@ -474,15 +514,17 @@ function SystemPageContent({
                     loading={modelsSyncing}
                     disabled={modelsLoading || modelsSyncing || !auth.managementKey}
                     title={t('system_info.models_sync_upstream_hint')}
+                    data-testid="system-models-sync-btn"
                   >
                     {t('system_info.models_sync_upstream')}
                   </Button>
                   <Button
                     variant="secondary"
                     size="sm"
-                    onClick={() => fetchModels({ forceRefresh: true })}
+                    onClick={() => void handleManualModelsRefresh()}
                     loading={modelsLoading}
                     disabled={modelsSyncing}
+                    data-testid="system-models-refresh-btn"
                   >
                     {t('common.refresh')}
                   </Button>
@@ -493,7 +535,32 @@ function SystemPageContent({
               {modelStatus && (
                 <div className={`status-badge ${modelStatus.type}`}>{modelStatusText}</div>
               )}
-              {modelsCache && modelsError && modelStatus?.type !== 'error' && (
+              {syncReadbackFailed && (
+                <div
+                  className="error-box"
+                  data-testid="system-models-sync-readback-warning"
+                >
+                  <span>
+                    {t('system_info.models_sync_upstream_readback_failed', {
+                      defaultValue:
+                        'Upstream models refreshed, but reloading the model list failed.',
+                    })}
+                  </span>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void retryReloadModels()}
+                    loading={modelsLoading}
+                    disabled={modelsSyncing || modelsLoading}
+                    data-testid="system-models-retry-reload-btn"
+                  >
+                    {t('system_info.models_retry_reload_only', {
+                      defaultValue: 'Reload list only',
+                    })}
+                  </Button>
+                </div>
+              )}
+              {modelsCache && modelsError && modelStatus?.type !== 'error' && !syncReadbackFailed && (
                 <div className="error-box">{modelsError}</div>
               )}
               {modelsLoading && !modelsCache ? (

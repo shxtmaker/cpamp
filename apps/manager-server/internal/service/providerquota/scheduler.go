@@ -21,7 +21,18 @@ const (
 	ManualRefreshThrottle     = 5 * time.Second
 	Default429BackoffSeconds  = 60
 	Max429BackoffSeconds      = 3600
+
+	cpaRoutingTargetsPath     = "/v8/management/routing/targets"
+	defaultTargetCatalogTTLMS = 10_000
 )
+
+type targetCatalogCache struct {
+	serverID        string
+	bootID          string
+	connectionEpoch uint64
+	fetchedAtMS     int64
+	revs            map[string]string
+}
 
 // RefreshThrottledError 表示手动刷新命中 5s 节流窗，携带剩余 RetryAfterSeconds。
 type RefreshThrottledError struct {
@@ -86,6 +97,8 @@ type Service struct {
 	backoffMap       map[string]*backoffEntry
 	sourceLocks      map[string]chan struct{}
 	lastServerID     string
+	targetCatalog    *targetCatalogCache
+	targetCatalogTTL int64
 
 	wg     sync.WaitGroup
 	stopCh chan struct{}
@@ -146,6 +159,7 @@ func NewService(
 		manualRefreshLog: make(map[string]int64),
 		backoffMap:       make(map[string]*backoffEntry),
 		sourceLocks:      make(map[string]chan struct{}),
+		targetCatalogTTL: defaultTargetCatalogTTLMS,
 		stopCh:           make(chan struct{}),
 	}
 }
@@ -225,7 +239,11 @@ func (s *Service) runPollCycle(ctx context.Context) {
 		if ctx.Err() != nil {
 			break
 		}
-		// 检查距离上次尝试是否已到达 poll_interval_sec。
+		// Never poll disabled or invalid/unrecognized quota sources.
+		if !cfgRec.Enabled || !IsPollableSource(cfgRec.Source) {
+			continue
+		}
+		// Check whether poll_interval_sec has elapsed since the last attempt.
 		snaps, _ := s.repo.ListQuotaSnapshots(ctx, serverID, []extquota.TargetFilter{{
 			TargetKind: cfgRec.TargetKind,
 			TargetID:   cfgRec.TargetID,
@@ -320,8 +338,16 @@ func (s *Service) QuerySnapshots(ctx context.Context, targets []extquota.TargetF
 	return serverID, out, nil
 }
 
-// ListConfigs 查询所有已保存的额度配置（附带 has_secret 与 secret_updated_at_ms，不含明文）。
+// ListConfigs returns all persisted quota configs for the current server
+// (with has_secret and secret_updated_at_ms metadata, never plaintext).
 func (s *Service) ListConfigs(ctx context.Context) ([]ProviderQuotaConfig, error) {
+	return s.ListConfigsForTarget(ctx, "", "")
+}
+
+// ListConfigsForTarget returns all persisted (source, scope_key) quota config
+// rows for the specified target (or all configs when both targetKind and targetID
+// are empty), enabling clients to inspect and clean up legacy multi-source rows.
+func (s *Service) ListConfigsForTarget(ctx context.Context, targetKind, targetID string) ([]ProviderQuotaConfig, error) {
 	if s == nil || s.repo == nil {
 		return nil, extquota.ErrTrialHoldUninitialized
 	}
@@ -333,71 +359,183 @@ func (s *Service) ListConfigs(ctx context.Context) ([]ProviderQuotaConfig, error
 		return nil, extquota.ErrTrialHoldUninitialized
 	}
 	serverID := s.resolveServerIDForRead(ctx)
-	recs, err := s.repo.ListQuotaConfigs(ctx, serverID, false)
+	var recs []extquota.QuotaConfigRecord
+	if strings.TrimSpace(targetKind) != "" || strings.TrimSpace(targetID) != "" {
+		recs, err = s.repo.ListQuotaConfigsByTarget(ctx, serverID, targetKind, targetID)
+	} else {
+		recs, err = s.repo.ListQuotaConfigs(ctx, serverID, false)
+	}
 	if err != nil {
 		return nil, err
 	}
 	out := make([]ProviderQuotaConfig, 0, len(recs))
 	for _, rec := range recs {
-		dto := configRecordToDTO(rec)
-		if s.vault != nil {
-			refID := firstNonEmptyStr(rec.SecretRefID, CanonicalSecretRefID(rec.ServerID, rec.TargetID, rec.Source))
-			if meta, ok, _ := s.vault.GetMeta(ctx, refID); ok {
-				dto.HasSecret = true
-				dto.SecretUpdatedAt = meta.SecretUpdatedAtMS
-				dto.SecretRefID = meta.SecretRefID
-			}
-		}
+		dto := s.hydrateConfigSecretMeta(ctx, rec)
 		out = append(out, dto)
 	}
 	return out, nil
 }
 
-// SaveConfig 校验并持久化额度配置。
-// 若将 auto_action 降级为 none 或关闭 enabled，自动触发对应范围的停用前封存 FenceAndDisable！
+func (s *Service) hydrateConfigSecretMeta(ctx context.Context, rec extquota.QuotaConfigRecord) ProviderQuotaConfig {
+	dto := configRecordToDTO(rec)
+	if s.vault != nil {
+		refID := firstNonEmptyStr(rec.SecretRefID, CanonicalSecretRefID(rec.ServerID, rec.TargetID, rec.Source))
+		if meta, ok, _ := s.vault.GetMeta(ctx, refID); ok {
+			dto.HasSecret = true
+			dto.SecretUpdatedAt = meta.SecretUpdatedAtMS
+			dto.SecretRefID = meta.SecretRefID
+		}
+	}
+	return dto
+}
+
+// SaveConfig validates and persists a quota configuration, atomically disabling
+// and fencing replaced or disabled sources when applicable.
 func (s *Service) SaveConfig(ctx context.Context, cfg ProviderQuotaConfig, actorSession string) (ProviderQuotaConfig, *FenceResult, error) {
+	res, err := s.SaveConfigDetailed(ctx, cfg, actorSession)
+	if err != nil {
+		return ProviderQuotaConfig{}, res.Fence, err
+	}
+	return res.Config, res.Fence, nil
+}
+
+// SaveConfigDetailed validates and persists a quota configuration and returns
+// the full replacement/fencing outcome (including fence_pending and any previous
+// rows atomically disabled in single-primary replacement mode).
+func (s *Service) SaveConfigDetailed(ctx context.Context, cfg ProviderQuotaConfig, actorSession string) (SaveConfigResult, error) {
 	if err := ValidateConfig(&cfg); err != nil {
-		return ProviderQuotaConfig{}, nil, err
+		return SaveConfigResult{}, err
 	}
 	if s == nil || s.repo == nil {
-		return ProviderQuotaConfig{}, nil, extquota.ErrTrialHoldUninitialized
+		return SaveConfigResult{}, extquota.ErrTrialHoldUninitialized
 	}
 	authSnap, err := s.snapshotAuthorityOrDefault(ctx)
 	if err != nil && !errors.Is(err, cpaext.ErrAuthorityNotConfigured) {
-		return ProviderQuotaConfig{}, nil, err
+		return SaveConfigResult{}, err
 	}
 	serverID := firstNonEmptyStr(authSnap.ServerID, "local")
 	scopeKey := firstNonEmptyStr(cfg.ScopeKey, extquota.DefaultScopeKey)
 	nowMS := s.nowFunc().UTC().UnixMilli()
 
-	// 读取旧配置判断是否需要触发停用封存。
-	prev, prevErr := s.repo.GetQuotaConfig(ctx, serverID, cfg.TargetKind, cfg.TargetID, cfg.Source, scopeKey)
-	needFence := prevErr == nil &&
-		prev.AutoAction != AutoActionNone &&
-		(!cfg.Enabled || cfg.AutoAction == AutoActionNone)
-
-	var fenceRes *FenceResult
-	if needFence {
-		res, _ := s.outbox.FenceAndDisable(ctx, authSnap, FenceRequest{
-			InstallationID: authSnap.InstallationID,
-			ConnectionID:   authSnap.ConnectionID,
-			Source:         cfg.Source,
-			TargetKind:     cfg.TargetKind,
-			TargetID:       cfg.TargetID,
-			Reason:         "quota_auto_action_disabled",
-		})
-		fenceRes = &res
-	} else if cfg.Enabled && cfg.AutoAction != AutoActionNone {
-		s.outbox.UnfenceScope(cfg.Source, cfg.TargetKind, cfg.TargetID)
+	// Inspect all existing config rows for this target to distinguish explicit
+	// source replacement, disabling, same-key update, and independent multi-scope additions.
+	existingRows, listErr := s.repo.ListQuotaConfigsByTarget(ctx, serverID, cfg.TargetKind, cfg.TargetID)
+	if listErr != nil {
+		return SaveConfigResult{}, listErr
 	}
 
+	disableKeys := make([]extquota.QuotaConfigDisableKey, 0)
+	disabledRowSet := make(map[string]bool)
+	addDisableKey := func(source, scope string) {
+		normSrc := strings.ToLower(strings.TrimSpace(source))
+		normScope := firstNonEmptyStr(scope, extquota.DefaultScopeKey)
+		if normSrc == "" || (normSrc == cfg.Source && normScope == scopeKey) {
+			return
+		}
+		k := normSrc + "|" + normScope
+		if disabledRowSet[k] {
+			return
+		}
+		disabledRowSet[k] = true
+		disableKeys = append(disableKeys, extquota.QuotaConfigDisableKey{
+			TargetKind: cfg.TargetKind,
+			TargetID:   cfg.TargetID,
+			Source:     normSrc,
+			ScopeKey:   normScope,
+		})
+	}
+
+	candidateFenceSources := make([]string, 0)
+	candidateFenceSeen := make(map[string]bool)
+	addFenceCandidate := func(source string) {
+		normSrc := strings.ToLower(strings.TrimSpace(source))
+		if normSrc == "" || normSrc == SourceDisabled || candidateFenceSeen[normSrc] {
+			return
+		}
+		candidateFenceSeen[normSrc] = true
+		candidateFenceSources = append(candidateFenceSources, normSrc)
+	}
+
+	if cfg.PreviousSource != "" {
+		prevScope := firstNonEmptyStr(cfg.PreviousScopeKey, scopeKey)
+		if cfg.PreviousSource != cfg.Source || prevScope != scopeKey {
+			addDisableKey(cfg.PreviousSource, prevScope)
+			addFenceCandidate(cfg.PreviousSource)
+		}
+	} else if cfg.Source == SourceDisabled {
+		// Switching source to "disabled" without explicit previous_source disables
+		// all non-disabled rows in the same scope_key while preserving other distinct scopes.
+		for _, ex := range existingRows {
+			if ex.Source == SourceDisabled || ex.ScopeKey != scopeKey {
+				continue
+			}
+			if ex.Enabled || ex.AutoAction != AutoActionNone {
+				addDisableKey(ex.Source, ex.ScopeKey)
+				addFenceCandidate(ex.Source)
+			}
+		}
+	}
+
+	// Check same-key transition from active/auto-action to disabled or auto_action="none".
+	for _, ex := range existingRows {
+		if ex.Source == cfg.Source && ex.ScopeKey == scopeKey {
+			if (ex.AutoAction != AutoActionNone || ex.Enabled) && (!cfg.Enabled || cfg.AutoAction == AutoActionNone) {
+				addFenceCandidate(cfg.Source)
+			}
+		}
+	}
+
+	// Filter out any source that still has another active auto-action row on a different scope_key
+	// so disabling one scope_key never revokes an independently coexisting scope_key's leases.
+	remainingActiveAutoBySource := make(map[string]bool)
+	if cfg.Enabled && cfg.AutoAction != AutoActionNone && IsPollableSource(cfg.Source) {
+		remainingActiveAutoBySource[cfg.Source] = true
+	}
+	for _, ex := range existingRows {
+		if ex.Source == cfg.Source && ex.ScopeKey == scopeKey {
+			continue
+		}
+		if disabledRowSet[strings.ToLower(strings.TrimSpace(ex.Source))+"|"+firstNonEmptyStr(ex.ScopeKey, extquota.DefaultScopeKey)] {
+			continue
+		}
+		if ex.Enabled && ex.AutoAction != AutoActionNone && IsPollableSource(ex.Source) {
+			remainingActiveAutoBySource[strings.ToLower(strings.TrimSpace(ex.Source))] = true
+		}
+	}
+
+	// Also fence any active lease slots belonging to disabled sources (or orphaned active slots
+	// on this target when switching to disabled with no remaining active source).
+	if cfg.Source == SourceDisabled && cfg.PreviousSource == "" {
+		if activeSlots, sErr := s.repo.ListLeaseSlots(ctx, serverID, true); sErr == nil {
+			for _, sl := range activeSlots {
+				if sl.TargetKind == cfg.TargetKind && sl.TargetID == cfg.TargetID && !remainingActiveAutoBySource[strings.ToLower(strings.TrimSpace(sl.Source))] {
+					addFenceCandidate(sl.Source)
+				}
+			}
+		}
+	}
+
+	sourcesToFence := make([]string, 0, len(candidateFenceSources))
+	for _, src := range candidateFenceSources {
+		if !remainingActiveAutoBySource[src] {
+			sourcesToFence = append(sourcesToFence, src)
+		}
+	}
+
+	// Step 1: Immediately engage local scope fences BEFORE persisting or calling CPA so
+	// concurrent in-flight poll goroutines for old sources cannot enqueue any new PUT.
+	for _, src := range sourcesToFence {
+		s.outbox.FenceScopeLocal(src, cfg.TargetKind, cfg.TargetID)
+	}
+
+	// Step 2: Bump policy_rev to invalidate in-flight refresh generations for replaced/disabled sources.
 	policyRev, err := s.repo.BumpPolicyRev(ctx,
 		firstNonEmptyStr(authSnap.InstallationID, "default"),
 		firstNonEmptyStr(authSnap.ConnectionID, "default"),
 		serverID, authSnap.BootID, authSnap.ConnectionEpoch, nowMS,
 	)
 	if err != nil {
-		return ProviderQuotaConfig{}, fenceRes, err
+		return SaveConfigResult{}, err
 	}
 
 	thresholdJSON := "{}"
@@ -410,11 +548,18 @@ func (s *Service) SaveConfig(ctx context.Context, cfg ProviderQuotaConfig, actor
 	for k, v := range cfg.ExtraConfig {
 		extraMap[k] = v
 	}
-	if cfg.AccountID != "" {
-		extraMap["account_id"] = cfg.AccountID
+	// F15: Always delete shadow account_id / workspace_id keys from extra_config
+	// and write them back ONLY when the explicit top-level field is non-empty,
+	// preserving all other unknown keys in extra_config.
+	delete(extraMap, "account_id")
+	delete(extraMap, "workspace_id")
+	trimmedAccountID := strings.TrimSpace(cfg.AccountID)
+	trimmedWorkspaceID := strings.TrimSpace(cfg.WorkspaceID)
+	if trimmedAccountID != "" {
+		extraMap["account_id"] = trimmedAccountID
 	}
-	if cfg.WorkspaceID != "" {
-		extraMap["workspace_id"] = cfg.WorkspaceID
+	if trimmedWorkspaceID != "" {
+		extraMap["workspace_id"] = trimmedWorkspaceID
 	}
 	extraJSON := "{}"
 	if len(extraMap) > 0 {
@@ -427,6 +572,10 @@ func (s *Service) SaveConfig(ctx context.Context, cfg ProviderQuotaConfig, actor
 	if secretRefID == "" && (cfg.Source == SourceOpenRouterAccount || cfg.Source == SourceOpenDesign || cfg.Source == SourceNewAPIUser) {
 		secretRefID = CanonicalSecretRefID(serverID, cfg.TargetID, cfg.Source)
 	}
+
+	// Invalidate cached routing targets on config updates so subsequent refreshes
+	// observe fresh catalog binding_rev values.
+	s.InvalidateTargetCatalogCache()
 
 	rec := extquota.QuotaConfigRecord{
 		ServerID:        serverID,
@@ -444,8 +593,68 @@ func (s *Service) SaveConfig(ctx context.Context, cfg ProviderQuotaConfig, actor
 		PolicyRev:       policyRev,
 		UpdatedAtMS:     nowMS,
 	}
-	if err := s.repo.UpsertQuotaConfig(ctx, rec); err != nil {
-		return ProviderQuotaConfig{}, fenceRes, err
+
+	// Step 3: Atomically disable old config rows, upsert new config row, and cancel pending
+	// outbox PUTs for all fenced sources inside a single SQLite IMMEDIATE transaction.
+	disabledRecs, cancelledInTx, err := s.repo.SaveQuotaConfigAndDisableOthers(ctx, rec, disableKeys, sourcesToFence, nowMS)
+	if err != nil {
+		return SaveConfigResult{}, err
+	}
+
+	// Step 4: Unfence the new active source (only if enabled with auto action and not itself fenced).
+	if cfg.Enabled && cfg.AutoAction != AutoActionNone && IsPollableSource(cfg.Source) {
+		s.outbox.UnfenceScope(cfg.Source, cfg.TargetKind, cfg.TargetID)
+	}
+
+	// Step 5: Execute external CPA writer/fence for each disabled/replaced source.
+	// Even if CPA is unreachable (fence_pending=true), local fence and DB disablement remain enforced.
+	var fenceRes *FenceResult
+	fencePending := false
+	fenceReason := "quota_auto_action_disabled"
+	if cfg.PreviousSource != "" && cfg.PreviousSource != cfg.Source {
+		fenceReason = "quota_source_switched"
+	} else if cfg.Source == SourceDisabled {
+		fenceReason = "quota_source_disabled"
+	}
+	for i, src := range sourcesToFence {
+		res, _ := s.outbox.FenceAndDisable(ctx, authSnap, FenceRequest{
+			InstallationID: authSnap.InstallationID,
+			ConnectionID:   authSnap.ConnectionID,
+			Source:         src,
+			TargetKind:     cfg.TargetKind,
+			TargetID:       cfg.TargetID,
+			Reason:         fenceReason,
+		})
+		if i == 0 {
+			resCopy := res
+			resCopy.CancelledOutbox += cancelledInTx
+			fenceRes = &resCopy
+		} else if fenceRes != nil {
+			fenceRes.RevokedSlots += res.RevokedSlots
+			fenceRes.CancelledOutbox += res.CancelledOutbox
+			if res.FencedEpoch > fenceRes.FencedEpoch {
+				fenceRes.FencedEpoch = res.FencedEpoch
+			}
+			if res.FencedAtMS > fenceRes.FencedAtMS {
+				fenceRes.FencedAtMS = res.FencedAtMS
+			}
+			if res.PendingReconcile {
+				fenceRes.PendingReconcile = true
+				fenceRes.Status = extquota.ReconcileStatusPendingReconcile
+				fenceRes.ReconcileStatus = extquota.ReconcileStatusPendingReconcile
+				if fenceRes.ErrorMessage == "" {
+					fenceRes.ErrorMessage = res.ErrorMessage
+				}
+			}
+		}
+		if res.PendingReconcile {
+			fencePending = true
+		}
+	}
+
+	disabledDTOs := make([]ProviderQuotaConfig, 0, len(disabledRecs))
+	for _, dr := range disabledRecs {
+		disabledDTOs = append(disabledDTOs, s.hydrateConfigSecretMeta(ctx, dr))
 	}
 
 	_ = s.repo.InsertAuditEvent(ctx, extquota.AuditEventRecord{
@@ -455,18 +664,17 @@ func (s *Service) SaveConfig(ctx context.Context, cfg ProviderQuotaConfig, actor
 		Action:       "upsert",
 		ActorSession: actorSession,
 		TargetID:     cfg.TargetID,
-		DetailJSON:   fmt.Sprintf(`{"source":%q,"enabled":%t,"auto_action":%q,"poll_interval_sec":%d}`, cfg.Source, cfg.Enabled, cfg.AutoAction, cfg.PollIntervalSec),
+		DetailJSON:   fmt.Sprintf(`{"source":%q,"previous_source":%q,"enabled":%t,"auto_action":%q,"poll_interval_sec":%d,"disabled_count":%d,"fence_pending":%t}`, cfg.Source, cfg.PreviousSource, cfg.Enabled, cfg.AutoAction, cfg.PollIntervalSec, len(disabledDTOs), fencePending),
 		CreatedAtMS:  nowMS,
 	})
 
-	out := configRecordToDTO(rec)
-	if s.vault != nil && secretRefID != "" {
-		if meta, ok, _ := s.vault.GetMeta(ctx, secretRefID); ok {
-			out.HasSecret = true
-			out.SecretUpdatedAt = meta.SecretUpdatedAtMS
-		}
-	}
-	return out, fenceRes, nil
+	out := s.hydrateConfigSecretMeta(ctx, rec)
+	return SaveConfigResult{
+		Config:          out,
+		Fence:           fenceRes,
+		FencePending:    fencePending,
+		DisabledConfigs: disabledDTOs,
+	}, nil
 }
 
 // RefreshTarget 执行单目标实时采集：
@@ -501,17 +709,18 @@ func (s *Service) RefreshTarget(ctx context.Context, req RefreshRequest) (Provid
 	}
 	serverID := firstNonEmptyStr(beforeSnap.ServerID, "local")
 
-	// 加载持久化配置（若未指定 source 则查找该目标的已保存配置）。
+	// Load persisted config (prefer enabled pollable config when source is omitted).
 	var cfg ProviderQuotaConfig
 	if strings.TrimSpace(req.Source) != "" {
-		rec, gErr := s.repo.GetQuotaConfig(ctx, serverID, req.TargetKind, req.TargetID, strings.ToLower(strings.TrimSpace(req.Source)), req.ScopeKey)
+		normSrc := strings.ToLower(strings.TrimSpace(req.Source))
+		rec, gErr := s.repo.GetQuotaConfig(ctx, serverID, req.TargetKind, req.TargetID, normSrc, req.ScopeKey)
 		if gErr == nil {
 			cfg = configRecordToDTO(rec)
 		} else {
 			cfg = ProviderQuotaConfig{
 				TargetKind:      req.TargetKind,
 				TargetID:        req.TargetID,
-				Source:          strings.ToLower(strings.TrimSpace(req.Source)),
+				Source:          normSrc,
 				ScopeKey:        req.ScopeKey,
 				Enabled:         true,
 				PollIntervalSec: DefaultPollIntervalSec,
@@ -519,16 +728,25 @@ func (s *Service) RefreshTarget(ctx context.Context, req RefreshRequest) (Provid
 			}
 		}
 	} else {
-		allCfgs, lErr := s.repo.ListQuotaConfigs(ctx, serverID, false)
+		allCfgs, lErr := s.repo.ListQuotaConfigsByTarget(ctx, serverID, req.TargetKind, req.TargetID)
 		if lErr != nil {
 			return ProviderQuotaSnapshot{}, lErr
 		}
 		found := false
 		for _, rec := range allCfgs {
-			if rec.TargetKind == req.TargetKind && rec.TargetID == req.TargetID {
+			if rec.Enabled && IsPollableSource(rec.Source) {
 				cfg = configRecordToDTO(rec)
 				found = true
 				break
+			}
+		}
+		if !found {
+			for _, rec := range allCfgs {
+				if IsPollableSource(rec.Source) {
+					cfg = configRecordToDTO(rec)
+					found = true
+					break
+				}
 			}
 		}
 		if !found {
@@ -542,8 +760,53 @@ func (s *Service) RefreshTarget(ctx context.Context, req RefreshRequest) (Provid
 		}
 	}
 
-	bindingRev := firstNonEmptyStr(req.BindingRev, "default")
+	if !IsPollableSource(cfg.Source) {
+		return ProviderQuotaSnapshot{
+			TargetKind: req.TargetKind,
+			TargetID:   req.TargetID,
+			Source:     firstNonEmptyStr(cfg.Source, SourceDisabled),
+			Status:     SnapshotStatusUnconfigured,
+			Metrics:    []QuotaMetricItem{},
+		}, nil
+	}
+
+	// Resolve live binding_rev from CPA /v8/management/routing/targets (never falling
+	// back to "default"). Manual refreshes bypass catalog cache for immediate freshness.
+	forceCatalog := !req.BypassThrottle
+	bindingRev, bindingFound, catalogSupported, catErr := s.resolveTargetBindingRev(ctx, beforeSnap, cfg.TargetKind, cfg.TargetID, forceCatalog)
+	reqRev := strings.TrimSpace(req.BindingRev)
+	if isLegacyOrEmptyBindingRev(reqRev) {
+		reqRev = ""
+	}
 	nowMS := s.nowFunc().UTC().UnixMilli()
+	if catalogSupported {
+		if catErr != nil || !bindingFound || isLegacyOrEmptyBindingRev(bindingRev) {
+			reason := "target missing or binding_rev unavailable in routing catalog"
+			if catErr != nil {
+				reason = fmt.Sprintf("routing catalog lookup failed: %v", catErr)
+			}
+			return s.buildBindingUnverifiedSnapshot(ctx, serverID, cfg, "", "binding_unverified", reason, nowMS), nil
+		}
+		if reqRev != "" && reqRev != bindingRev {
+			return s.buildBindingUnverifiedSnapshot(
+				ctx, serverID, cfg, bindingRev, "binding_rev_mismatch",
+				fmt.Sprintf("requested binding_rev %q does not match catalog binding_rev %q", reqRev, bindingRev),
+				nowMS,
+			), nil
+		}
+	} else {
+		// Unextended / legacy authority without /v8/management/routing/targets:
+		// accept only an explicit non-default caller binding_rev; never invent "default".
+		if reqRev == "" {
+			return s.buildBindingUnverifiedSnapshot(
+				ctx, serverID, cfg, "", "binding_unverified",
+				"routing targets catalog unavailable and no verified binding_rev provided",
+				nowMS,
+			), nil
+		}
+		bindingRev = reqRev
+	}
+
 	throttleKey := serverID + "|" + cfg.TargetKind + "|" + cfg.TargetID + "|" + cfg.Source
 	sfKey := serverID + "|" + cfg.TargetKind + "|" + cfg.TargetID + "|" + bindingRev + "|" + cfg.Source + "|" + req.ScopeKey
 
@@ -593,7 +856,7 @@ func (s *Service) RefreshTarget(ctx context.Context, req RefreshRequest) (Provid
 		close(call.done)
 	}()
 
-	snap, execErr := s.executeRefreshOnce(ctx, beforeSnap, serverID, bindingRev, cfg, throttleKey)
+	snap, execErr := s.executeRefreshOnce(ctx, beforeSnap, serverID, bindingRev, catalogSupported, cfg, throttleKey)
 	call.snap = snap
 	call.err = execErr
 	return snap, execErr
@@ -604,6 +867,7 @@ func (s *Service) executeRefreshOnce(
 	beforeAuth cpaext.AuthoritySnapshot,
 	serverID string,
 	bindingRev string,
+	verifyCatalogAfter bool,
 	cfg ProviderQuotaConfig,
 	throttleKey string,
 ) (ProviderQuotaSnapshot, error) {
@@ -641,6 +905,16 @@ func (s *Service) executeRefreshOnce(
 	fetchRes, fetchErr := s.fetcher.Fetch(ctx, serverID, bindingRev, cfg)
 	nowMS := s.nowFunc().UTC().UnixMilli()
 
+	// F10: If CPA quota-read reported binding_rev_mismatch (409 or mid-read drift),
+	// invalidate catalog cache, record binding_unverified display-only state, and emit 0 leases.
+	if errors.Is(fetchErr, cpaext.ErrBindingRevMismatch) ||
+		strings.EqualFold(fetchRes.ErrorCode, "binding_rev_mismatch") {
+		s.InvalidateTargetCatalogCache()
+		_, _ = s.repo.ResetQuotaWindowStatesForTarget(ctx, serverID, cfg.TargetKind, cfg.TargetID, bindingRev, cfg.Source, nowMS)
+		errMsg := firstNonEmptyStr(fetchRes.ErrorMessage, "target binding_rev drifted during quota read")
+		return s.buildBindingUnverifiedSnapshot(ctx, serverID, cfg, fetchRes.BindingRev, "binding_rev_mismatch", errMsg, nowMS), nil
+	}
+
 	// 处理 429 Retry-After 退避（缺失时默认 60s 指数退避 + 有界抖动）。
 	if fetchRes.InnerHTTPStatus == http.StatusTooManyRequests || fetchRes.RetryAfterSeconds > 0 {
 		s.record429Backoff(throttleKey, fetchRes.RetryAfterSeconds, nowMS)
@@ -667,15 +941,34 @@ func (s *Service) executeRefreshOnce(
 			if valErr := cpaext.ValidateGeneration(beforeGen, afterGen, false); valErr != nil {
 				return ProviderQuotaSnapshot{}, valErr
 			}
+
+			// F10: Re-verify live routing catalog binding_rev after collection to catch
+			// target credential/endpoint/member drift during collection (including direct adapters).
+			if verifyCatalogAfter && fetchErr == nil && fetchRes.Complete {
+				afterRev, afterFound, afterSupported, afterCatErr := s.resolveTargetBindingRev(ctx, afterAuth, cfg.TargetKind, cfg.TargetID, true)
+				if afterSupported && (afterCatErr != nil || !afterFound || isLegacyOrEmptyBindingRev(afterRev) || afterRev != bindingRev) {
+					_, _ = s.repo.ResetQuotaWindowStatesForTarget(ctx, serverID, cfg.TargetKind, cfg.TargetID, bindingRev, cfg.Source, nowMS)
+					errCode := "binding_rev_mismatch"
+					errMsg := fmt.Sprintf("target binding_rev drifted during collection (%q -> %q)", bindingRev, afterRev)
+					if afterCatErr != nil || !afterFound || isLegacyOrEmptyBindingRev(afterRev) {
+						errCode = "binding_unverified"
+						errMsg = "target removed or binding_rev unavailable after collection"
+					}
+					return s.buildBindingUnverifiedSnapshot(ctx, serverID, cfg, afterRev, errCode, errMsg, nowMS), nil
+				}
+			}
 		}
 	}
 
-	// 读取同范围上一条快照以计算连续计数与失败保底保留。
+	// Load summary display snapshot (for stale preservation only; never used for per-window consecutive streaks).
 	prevRec, prevErr := s.repo.GetQuotaSnapshot(ctx, serverID, cfg.TargetKind, cfg.TargetID, bindingRev, cfg.Source, extquota.DefaultPoolKey, extquota.DefaultModelScope, extquota.DefaultWindowKey)
 	hasPrev := prevErr == nil
 
-	// 采集失败或分页不完整：重置连续耗尽计数为 0，保留上次成功快照并标 stale=true，绝不清空旧池或发租约！
+	// Sampling failure or incomplete pagination: reset all per-window consecutive counters
+	// for this target/binding/source, keep last_success_json with stale=true, never issue leases.
 	if fetchErr != nil || !fetchRes.Complete {
+		_, _ = s.repo.ResetQuotaWindowStatesForTarget(ctx, serverID, cfg.TargetKind, cfg.TargetID, bindingRev, cfg.Source, nowMS)
+
 		errMsg := fetchRes.ErrorMessage
 		if errMsg == "" && fetchErr != nil {
 			errMsg = fetchErr.Error()
@@ -723,38 +1016,107 @@ func (s *Service) executeRefreshOnce(
 		}, nil
 	}
 
-	// 完整新鲜样本：推进 observation_seq，执行第 4.1 节真值表与滞回防抖评估。
+	// Complete sample: evaluate truth table and track independent per-window consecutive
+	// counters and observation sequences in ext_cpa_provider_quota_window_states (never
+	// copying legacy summary consecutive_exhausted).
 	nextObsSeq := prevRec.ObservationSeq + 1
 	verdicts := EvaluateTruthTable(cfg.Source, cfg.TargetKind, cfg.TargetID, fetchRes.Metrics, fetchRes.HardBlock, cfg.Threshold, nowMS)
 
-	// 查找该目标当前活跃租约，用于判断是否需要立即撤销。
+	prevWinList, _ := s.repo.ListQuotaWindowStates(ctx, serverID, cfg.TargetKind, cfg.TargetID, bindingRev, cfg.Source)
+	prevWinByKey := make(map[string]extquota.QuotaWindowStateRecord, len(prevWinList))
+	for _, ws := range prevWinList {
+		prevWinByKey[ws.ConstraintID+"|"+normalizeModelScope(ws.ModelScope)] = ws
+	}
+
+	// Index active lease slots by (effect_target_kind, effect_target_id, constraint_id, norm_model_scope)
+	// so recovery revokes ONLY the matching constraint + model_scope slot.
 	activeSlots, _ := s.repo.ListLeaseSlots(ctx, serverID, true)
 	activeByConstraint := make(map[string]extquota.LeaseSlotRecord, len(activeSlots))
 	for _, sl := range activeSlots {
-		if sl.TargetID == cfg.TargetID && sl.Source == cfg.Source && sl.BindingRev == bindingRev && sl.DesiredState == extquota.LeaseStateActive {
-			activeByConstraint[sl.ConstraintID+"|"+sl.ModelScope] = sl
+		if sl.Source == cfg.Source && sl.BindingRev == bindingRev && sl.DesiredState == extquota.LeaseStateActive {
+			slotKey := sl.TargetKind + "|" + sl.TargetID + "|" + sl.ConstraintID + "|" + normalizeModelScope(sl.ModelScope)
+			activeByConstraint[slotKey] = sl
 		}
+	}
+
+	effectivePolicyRev := cfg.PolicyRev
+	if effectivePolicyRev == 0 {
+		effectivePolicyRev = beforePolicyRev
+	}
+	sampleObservedAtMS := fetchRes.ObservedAtMS
+	if sampleObservedAtMS <= 0 {
+		sampleObservedAtMS = nowMS
 	}
 
 	maxNextConsecutive := 0
 	canMutateLease := cfg.AutoAction != AutoActionNone && beforeAuth.Writable && beforeAuth.IdentityPersisted && beforeAuth.ServerID != ""
+	seenWinKeys := make(map[string]bool, len(verdicts))
 
 	for _, verdict := range verdicts {
-		activeSlot, hasActive := activeByConstraint[verdict.ConstraintID+"|"+verdict.ModelScope]
-		decision := EvaluateSampleTransition(verdict, prevRec.ConsecutiveExhausted, hasActive, true, cfg.Threshold)
+		normScope := normalizeModelScope(verdict.ModelScope)
+		winKey := verdict.ConstraintID + "|" + normScope
+		seenWinKeys[winKey] = true
+
+		winState, hasWinState := prevWinByKey[winKey]
+		isNewDistinctSample := !hasWinState || winState.LastObservedAtMS <= 0 || sampleObservedAtMS > winState.LastObservedAtMS
+
+		prevConsecutive := 0
+		if hasWinState {
+			prevConsecutive = winState.ConsecutiveExhausted
+			// Reset ONLY this constraint on policy_rev change or window reset_at jump.
+			if effectivePolicyRev > 0 && winState.PolicyRev > 0 && winState.PolicyRev != effectivePolicyRev {
+				prevConsecutive = 0
+			} else if isNewDistinctSample && isResetAtJumped(winState.LastResetAtMS, verdict.ResetAtMS, sampleObservedAtMS) {
+				prevConsecutive = 0
+			}
+		}
+
+		slotLookupKey := verdict.EffectTargetKind + "|" + verdict.EffectTargetID + "|" + verdict.ConstraintID + "|" + normScope
+		activeSlot, hasActive := activeByConstraint[slotLookupKey]
+		decision := EvaluateSampleTransition(verdict, prevConsecutive, hasActive, isNewDistinctSample, cfg.Threshold)
 		if decision.NextConsecutiveExhausted > maxNextConsecutive {
 			maxNextConsecutive = decision.NextConsecutiveExhausted
 		}
 
-		// 记录策略评估证据。
+		nextWinObsSeq := winState.ObservationSeq
+		nextLastObservedMS := winState.LastObservedAtMS
+		if isNewDistinctSample {
+			nextWinObsSeq++
+			nextLastObservedMS = sampleObservedAtMS
+		}
+		nextResetAtMS := winState.LastResetAtMS
+		if verdict.ResetAtMS != nil && *verdict.ResetAtMS > 0 {
+			nextResetAtMS = *verdict.ResetAtMS
+		} else if isNewDistinctSample {
+			nextResetAtMS = 0
+		}
+
+		_ = s.repo.UpsertQuotaWindowState(ctx, extquota.QuotaWindowStateRecord{
+			ServerID:             serverID,
+			TargetKind:           cfg.TargetKind,
+			TargetID:             cfg.TargetID,
+			BindingRev:           bindingRev,
+			Source:               cfg.Source,
+			ConstraintID:         verdict.ConstraintID,
+			ModelScope:           normScope,
+			ConsecutiveExhausted: decision.NextConsecutiveExhausted,
+			ObservationSeq:       nextWinObsSeq,
+			LastObservedAtMS:     nextLastObservedMS,
+			LastVerdict:          verdict.Verdict,
+			LastResetAtMS:        nextResetAtMS,
+			PolicyRev:            effectivePolicyRev,
+			UpdatedAtMS:          nowMS,
+		})
+
+		// Record per-constraint policy evaluation evidence.
 		_ = s.repo.InsertPolicyEvidence(ctx, extquota.PolicyEvidenceRecord{
-			EvidenceID:   fmt.Sprintf("ev_%s_%s_%d_%d", cfg.TargetID, verdict.ConstraintID, nextObsSeq, nowMS),
+			EvidenceID:   fmt.Sprintf("ev_%s_%s_%s_%d_%d", cfg.TargetID, verdict.ConstraintID, normScope, nextWinObsSeq, nowMS),
 			ServerID:     serverID,
 			TargetKind:   verdict.EffectTargetKind,
 			TargetID:     verdict.EffectTargetID,
 			BindingRev:   bindingRev,
 			Source:       cfg.Source,
-			ModelScope:   verdict.ModelScope,
+			ModelScope:   normScope,
 			ConstraintID: verdict.ConstraintID,
 			Verdict:      verdict.Verdict,
 			SampleCount:  decision.NextConsecutiveExhausted,
@@ -774,18 +1136,18 @@ func (s *Service) executeRefreshOnce(
 				ServerID:           serverID,
 				BootID:             beforeAuth.BootID,
 				ConnectionEpoch:    beforeAuth.ConnectionEpoch,
-				PolicyRev:          beforePolicyRev,
+				PolicyRev:          effectivePolicyRev,
 				TargetKind:         decision.EffectTargetKind,
 				TargetID:           decision.EffectTargetID,
 				BindingRev:         bindingRev,
-				ModelScope:         decision.ModelScope,
+				ModelScope:         normScope,
 				Source:             cfg.Source,
 				Reason:             decision.Reason,
 				ConstraintID:       decision.ConstraintID,
 				Action:             cfg.AutoAction,
 				PollIntervalSec:    cfg.PollIntervalSec,
 				ResetAtMS:          decision.ResetAtMS,
-				RequireAlternative: cfg.AutoAction == AutoActionDeprioritize,
+				RequireAlternative: requiresAlternativeForAction(cfg.AutoAction),
 			})
 			if enqErr == nil {
 				_, _ = s.outbox.FlushOutbox(ctx, serverID, beforeAuth.BootID)
@@ -807,12 +1169,19 @@ func (s *Service) executeRefreshOnce(
 					Reason:         activeSlot.Reason,
 					ConstraintID:   activeSlot.ConstraintID,
 					Action:         activeSlot.Action,
-					PolicyRev:      beforePolicyRev,
+					PolicyRev:      effectivePolicyRev,
 				})
 				if enqErr == nil {
 					_, _ = s.outbox.FlushOutbox(ctx, serverID, beforeAuth.BootID)
 				}
 			}
+		}
+	}
+
+	// Interrupt consecutive streak for any previously tracked window omitted from this complete sample.
+	for winKey, oldState := range prevWinByKey {
+		if !seenWinKeys[winKey] && oldState.ConsecutiveExhausted > 0 {
+			_ = s.repo.ResetQuotaWindowState(ctx, serverID, cfg.TargetKind, cfg.TargetID, bindingRev, cfg.Source, oldState.ConstraintID, oldState.ModelScope, nowMS)
 		}
 	}
 
@@ -977,14 +1346,31 @@ func (s *Service) FenceLeases(ctx context.Context, req FenceRequest, actorSessio
 	return res, err
 }
 
-// SaveSecret 使用 AES-256-GCM 加密保存独立查账凭据，仅返回脱敏元数据（has_secret + secret_updated_at_ms）。
+// SaveSecret encrypts and stores an independent quota credential using AES-256-GCM,
+// returning only masked metadata (has_secret + secret_updated_at_ms).
 func (s *Service) SaveSecret(ctx context.Context, targetID, source, secretRefID, plaintext, actorSession string) (SecretMetadata, error) {
+	return s.SaveSecretWithOptions(ctx, targetID, source, secretRefID, plaintext, false, actorSession)
+}
+
+// SaveSecretWithOptions encrypts and stores an independent quota credential.
+// When staged is true and secretRefID is empty, a fresh unique staged reference ID
+// (sec_staged_<hex>) is generated so an in-progress config save never overwrites
+// the live config's existing secret in place before Step 2 succeeds.
+func (s *Service) SaveSecretWithOptions(ctx context.Context, targetID, source, secretRefID, plaintext string, staged bool, actorSession string) (SecretMetadata, error) {
 	if s == nil || s.vault == nil {
 		return SecretMetadata{}, ErrSecretMasterKeyRequired
 	}
 	authSnap, _ := s.snapshotAuthorityOrDefault(ctx)
 	serverID := firstNonEmptyStr(authSnap.ServerID, "local")
-	meta, err := s.vault.SaveSecret(ctx, serverID, targetID, source, secretRefID, plaintext)
+	resolvedRefID := strings.TrimSpace(secretRefID)
+	if staged && resolvedRefID == "" {
+		var genErr error
+		resolvedRefID, genErr = StagedSecretRefID()
+		if genErr != nil {
+			return SecretMetadata{}, genErr
+		}
+	}
+	meta, err := s.vault.SaveSecret(ctx, serverID, targetID, source, resolvedRefID, plaintext)
 	if err != nil {
 		return SecretMetadata{}, err
 	}
@@ -996,7 +1382,7 @@ func (s *Service) SaveSecret(ctx context.Context, targetID, source, secretRefID,
 		Action:       "upsert",
 		ActorSession: actorSession,
 		TargetID:     targetID,
-		DetailJSON:   fmt.Sprintf(`{"secret_ref_id":%q,"source":%q}`, meta.SecretRefID, meta.Source),
+		DetailJSON:   fmt.Sprintf(`{"secret_ref_id":%q,"source":%q,"staged":%t}`, meta.SecretRefID, meta.Source, staged),
 		CreatedAtMS:  nowMS,
 	})
 	return meta, nil
@@ -1140,6 +1526,172 @@ func (s *Service) resolveServerIDForRead(ctx context.Context) string {
 	return sid
 }
 
+// InvalidateTargetCatalogCache clears the cached CPA routing target binding_rev snapshot.
+func (s *Service) InvalidateTargetCatalogCache() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.targetCatalog = nil
+	s.mu.Unlock()
+}
+
+func targetCatalogKey(targetKind, targetID string) string {
+	return strings.ToLower(strings.TrimSpace(targetKind)) + "|" + strings.TrimSpace(targetID)
+}
+
+// resolveTargetBindingRev resolves the live binding_rev for (targetKind, targetID)
+// from CPA GET /v8/management/routing/targets with a short server/boot/epoch-scoped
+// cache. Returns (bindingRev, found, catalogSupported, err).
+// When CPA returns 404 (unextended endpoint) or authority is unconfigured,
+// catalogSupported is false.
+func (s *Service) resolveTargetBindingRev(
+	ctx context.Context,
+	snap cpaext.AuthoritySnapshot,
+	targetKind, targetID string,
+	forceRefresh bool,
+) (string, bool, bool, error) {
+	if s == nil || s.authority == nil {
+		return "", false, false, nil
+	}
+	nowMS := s.nowFunc().UTC().UnixMilli()
+	ttlMS := s.targetCatalogTTL
+	if ttlMS <= 0 {
+		ttlMS = defaultTargetCatalogTTLMS
+	}
+	key := targetCatalogKey(targetKind, targetID)
+
+	if !forceRefresh {
+		s.mu.Lock()
+		cached := s.targetCatalog
+		if cached != nil &&
+			cached.serverID == snap.ServerID &&
+			cached.bootID == snap.BootID &&
+			cached.connectionEpoch == snap.ConnectionEpoch &&
+			nowMS-cached.fetchedAtMS < ttlMS {
+			rev, ok := cached.revs[key]
+			s.mu.Unlock()
+			if ok && !isLegacyOrEmptyBindingRev(rev) {
+				return rev, true, true, nil
+			}
+			// Target not found in cache; fall through to live refresh once so newly
+			// added targets are discovered immediately without waiting for TTL expiry.
+		} else {
+			s.mu.Unlock()
+		}
+	}
+
+	resp, err := s.authority.Do(ctx, cpaext.ManagementRequest{
+		Method: http.MethodGet,
+		Path:   cpaRoutingTargetsPath,
+	})
+	if err != nil {
+		return "", false, true, err
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return "", false, false, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", false, true, fmt.Errorf("routing targets returned HTTP %d", resp.StatusCode)
+	}
+	var dto cpaext.RoutingTargetsDTO
+	if err := json.Unmarshal(resp.Body, &dto); err != nil {
+		return "", false, true, fmt.Errorf("decode routing targets: %w", err)
+	}
+	if snap.ServerID != "" && dto.ServerID != "" && dto.ServerID != snap.ServerID {
+		return "", false, true, fmt.Errorf("%w: targets server_id=%q expected=%q", cpaext.ErrServerIDMismatch, dto.ServerID, snap.ServerID)
+	}
+
+	revs := make(map[string]string, len(dto.Targets))
+	for _, t := range dto.Targets {
+		tk := targetCatalogKey(t.TargetKind, t.TargetID)
+		rev := strings.TrimSpace(t.BindingRev)
+		if !isLegacyOrEmptyBindingRev(rev) {
+			revs[tk] = rev
+		}
+	}
+
+	s.mu.Lock()
+	s.targetCatalog = &targetCatalogCache{
+		serverID:        firstNonEmptyStr(dto.ServerID, snap.ServerID),
+		bootID:          firstNonEmptyStr(dto.BootID, snap.BootID),
+		connectionEpoch: snap.ConnectionEpoch,
+		fetchedAtMS:     nowMS,
+		revs:            revs,
+	}
+	s.mu.Unlock()
+
+	rev, ok := revs[key]
+	if !ok || isLegacyOrEmptyBindingRev(rev) {
+		return "", false, true, nil
+	}
+	return rev, true, true, nil
+}
+
+// buildBindingUnverifiedSnapshot records a display-only binding_unverified status
+// (preserving any existing last-success display metrics as stale without overwriting
+// last_success_json and without ever triggering automatic lease actions).
+func (s *Service) buildBindingUnverifiedSnapshot(
+	ctx context.Context,
+	serverID string,
+	cfg ProviderQuotaConfig,
+	bindingRev string,
+	errCode string,
+	errMsg string,
+	nowMS int64,
+) ProviderQuotaSnapshot {
+	var dto ProviderQuotaSnapshot
+	var prevRec *extquota.QuotaSnapshotRecord
+	if snaps, err := s.repo.ListQuotaSnapshots(ctx, serverID, []extquota.TargetFilter{{
+		TargetKind: cfg.TargetKind,
+		TargetID:   cfg.TargetID,
+	}}); err == nil {
+		for i := range snaps {
+			if snaps[i].Source == cfg.Source {
+				prevRec = &snaps[i]
+				break
+			}
+		}
+	}
+	if prevRec != nil {
+		dto = snapshotRecordToDTO(*prevRec)
+		// Persist binding_unverified status on the existing row while preserving last_success_json.
+		_ = s.repo.UpsertQuotaSnapshot(ctx, extquota.QuotaSnapshotRecord{
+			ServerID:             prevRec.ServerID,
+			TargetKind:           prevRec.TargetKind,
+			TargetID:             prevRec.TargetID,
+			BindingRev:           prevRec.BindingRev,
+			Source:               prevRec.Source,
+			PoolKey:              prevRec.PoolKey,
+			ModelScope:           prevRec.ModelScope,
+			WindowKey:            prevRec.WindowKey,
+			LastAttemptStatus:    SnapshotStatusBindingUnverified,
+			LastAttemptError:     errMsg,
+			LastAttemptAtMS:      nowMS,
+			ConsecutiveExhausted: 0,
+			ObservationSeq:       prevRec.ObservationSeq,
+			Stale:                prevRec.LastSuccessAtMS > 0,
+			UpdatedAtMS:          nowMS,
+		}, true)
+	}
+	dto.TargetKind = cfg.TargetKind
+	dto.TargetID = cfg.TargetID
+	if strings.TrimSpace(bindingRev) != "" && !isLegacyOrEmptyBindingRev(bindingRev) {
+		dto.BindingRev = strings.TrimSpace(bindingRev)
+	}
+	dto.Source = cfg.Source
+	dto.Status = SnapshotStatusBindingUnverified
+	dto.Stale = prevRec != nil && prevRec.LastSuccessAtMS > 0
+	dto.CheckedAtMS = nowMS
+	dto.ErrorCode = firstNonEmptyStr(errCode, "binding_unverified")
+	dto.ErrorMessage = errMsg
+	dto.LeaseBadge = nil
+	if dto.Metrics == nil {
+		dto.Metrics = []QuotaMetricItem{}
+	}
+	return dto
+}
+
 func snapshotRecordToDTO(rec extquota.QuotaSnapshotRecord) ProviderQuotaSnapshot {
 	var dto ProviderQuotaSnapshot
 	if rec.LastSuccessJSON != "" {
@@ -1155,7 +1707,11 @@ func snapshotRecordToDTO(rec extquota.QuotaSnapshotRecord) ProviderQuotaSnapshot
 	if dto.Metrics == nil {
 		dto.Metrics = []QuotaMetricItem{}
 	}
-	if rec.Stale && rec.LastSuccessAtMS > 0 {
+	if rec.LastAttemptStatus == SnapshotStatusBindingUnverified {
+		dto.Status = SnapshotStatusBindingUnverified
+		dto.ErrorCode = "binding_unverified"
+		dto.ErrorMessage = rec.LastAttemptError
+	} else if rec.Stale && rec.LastSuccessAtMS > 0 {
 		dto.Status = SnapshotStatusStale
 		dto.ErrorMessage = rec.LastAttemptError
 	} else if rec.LastAttemptStatus == SnapshotStatusError && rec.LastSuccessAtMS == 0 {
@@ -1170,6 +1726,25 @@ func snapshotRecordToDTO(rec extquota.QuotaSnapshotRecord) ProviderQuotaSnapshot
 	return dto
 }
 
+func isResetAtJumped(prevResetAtMS int64, curResetAtMS *int64, sampleObservedAtMS int64) bool {
+	if prevResetAtMS <= 0 {
+		return false
+	}
+	if sampleObservedAtMS > 0 && sampleObservedAtMS >= prevResetAtMS {
+		return true
+	}
+	if curResetAtMS != nil && *curResetAtMS > 0 {
+		diff := *curResetAtMS - prevResetAtMS
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > 1000 {
+			return true
+		}
+	}
+	return false
+}
+
 func configRecordToDTO(rec extquota.QuotaConfigRecord) ProviderQuotaConfig {
 	dto := ProviderQuotaConfig{
 		TargetKind:      rec.TargetKind,
@@ -1181,6 +1756,7 @@ func configRecordToDTO(rec extquota.QuotaConfigRecord) ProviderQuotaConfig {
 		AutoAction:      rec.AutoAction,
 		SecretRefID:     rec.SecretRefID,
 		CustomEndpoint:  rec.CustomEndpoint,
+		PolicyRev:       rec.PolicyRev,
 	}
 	if rec.ThresholdJSON != "" && rec.ThresholdJSON != "{}" {
 		var th ThresholdConfig

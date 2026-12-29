@@ -1304,6 +1304,12 @@ async function buildCpampSourceError(response: Response): Promise<Error> {
   });
 }
 
+export type CpampSourceStatusResult =
+  | { kind: 'ok'; status: PluginStoreSourceStatus }
+  | { kind: 'unsupported' }
+  | { kind: 'unauthorized' }
+  | { kind: 'transient_error'; message: string; status?: number };
+
 export const pluginStoreApi = {
   async list(requestScope?: ApiClientRequestScope): Promise<PluginStoreResponse> {
     const scope = resolveRequestScope(requestScope);
@@ -1339,15 +1345,15 @@ export const pluginStoreApi = {
   async getCpampSourceStatus(
     requestScope?: ApiClientRequestScope,
     options?: { sessionMode?: string }
-  ): Promise<PluginStoreSourceStatus | null> {
+  ): Promise<CpampSourceStatusResult> {
     const sessionMode = options?.sessionMode ?? '';
-    if (sessionMode !== 'manager_embedded') return null;
+    if (sessionMode !== 'manager_embedded') return { kind: 'unsupported' };
     const endpoint = pluginStoreApi.resolveCpampSourceStatusUrl(requestScope, sessionMode);
-    if (!endpoint) return null;
+    if (!endpoint) return { kind: 'unsupported' };
     const scope = resolveRequestScope(requestScope);
     const managementKey = typeof scope?.managementKey === 'string' ? scope.managementKey : '';
     if (managementKey && !isValidHeaderCredentialValue(managementKey)) {
-      return null;
+      return { kind: 'unauthorized' };
     }
     const headers: Record<string, string> = { Accept: 'application/json' };
     if (managementKey) headers.Authorization = `Bearer ${managementKey}`;
@@ -1361,20 +1367,46 @@ export const pluginStoreApi = {
       });
       if (isRedirectResponse(response)) {
         void response.body?.cancel?.().catch(() => {});
-        return null;
+        return { kind: 'transient_error', message: 'Redirect refused' };
       }
       if (response.status === 404 || response.status === 405) {
         void response.body?.cancel?.().catch(() => {});
-        return null;
+        return { kind: 'unsupported' };
+      }
+      if (response.status === 401 || response.status === 403) {
+        void response.body?.cancel?.().catch(() => {});
+        return { kind: 'unauthorized' };
       }
       if (!response.ok) {
-        void response.body?.cancel?.().catch(() => {});
-        return null;
+        const body = await parseBoundedStoreSourceErrorBody(response);
+        const rawMessage = typeof body?.message === 'string' ? body.message.trim() : '';
+        const rawCode =
+          typeof body?.code === 'string'
+            ? body.code.trim()
+            : typeof body?.error === 'string'
+              ? body.error.trim()
+              : '';
+        const message =
+          rawMessage ||
+          rawCode ||
+          `Plugin store source status failed with status ${response.status}`;
+        return { kind: 'transient_error', message, status: response.status };
       }
       const payload = (await response.json()) as unknown;
-      return normalizePluginStoreSourceStatus(payload);
-    } catch {
-      return null;
+      const status = normalizePluginStoreSourceStatus(payload);
+      if (!status) {
+        return {
+          kind: 'transient_error',
+          message: 'Plugin store source status returned an invalid payload',
+        };
+      }
+      return { kind: 'ok', status };
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Failed to load plugin store source status';
+      return { kind: 'transient_error', message };
     }
   },
 

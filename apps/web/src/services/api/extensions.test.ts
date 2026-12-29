@@ -309,4 +309,200 @@ describe('extensionsApi', () => {
     expect(leases.items).toHaveLength(1);
     expect(leases.slots[0]?.slot_id).toBe('slot-1');
   });
+
+  it('F09: getQuotaConfigs returns all rows for a target and saveQuotaConfig forwards replacement fields and surfaces fence_pending', async () => {
+    vi.spyOn(axios, 'get').mockResolvedValueOnce({
+      data: {
+        status: 'ok',
+        items: [
+          {
+            target_kind: 'provider',
+            target_id: 'p_other',
+            source: 'deepseek',
+            scope_key: '__global__',
+            enabled: true,
+            poll_interval_sec: 60,
+            auto_action: 'cooldown',
+          },
+          {
+            target_kind: 'provider',
+            target_id: 'p_multi',
+            source: 'disabled',
+            scope_key: '__global__',
+            enabled: false,
+            poll_interval_sec: 300,
+            auto_action: 'none',
+          },
+          {
+            target_kind: 'provider',
+            target_id: 'p_multi',
+            source: 'deepseek',
+            scope_key: '__global__',
+            enabled: true,
+            poll_interval_sec: 60,
+            auto_action: 'cooldown',
+            policy_rev: 4,
+          },
+          {
+            target_kind: 'provider',
+            target_id: 'p_multi',
+            source: 'moonshot',
+            scope_key: 'team-a',
+            enabled: true,
+            poll_interval_sec: 120,
+            auto_action: 'deprioritize',
+          },
+        ],
+      },
+    });
+
+    const rows = await extensionsApi.getQuotaConfigs(
+      'https://panel.example/secret/api/v2/cpamp',
+      'admin-secret',
+      { target_kind: 'provider', target_id: 'p_multi' }
+    );
+    expect(rows).toHaveLength(3);
+    expect(rows.map((r) => `${r.source}:${r.scope_key}`)).toEqual([
+      'disabled:__global__',
+      'deepseek:__global__',
+      'moonshot:team-a',
+    ]);
+
+    const putSpy = vi.spyOn(axios, 'put').mockResolvedValueOnce({
+      data: {
+        status: 'ok',
+        config: {
+          target_kind: 'provider',
+          target_id: 'p_multi',
+          source: 'disabled',
+          scope_key: '__global__',
+          enabled: false,
+          poll_interval_sec: 60,
+          auto_action: 'none',
+        },
+        fence_pending: true,
+        fence: {
+          status: 'pending_reconcile',
+          reconcile_status: 'pending_reconcile',
+          pending_reconcile: true,
+          error_message: 'gateway offline',
+        },
+        disabled_configs: [
+          {
+            target_kind: 'provider',
+            target_id: 'p_multi',
+            source: 'deepseek',
+            scope_key: '__global__',
+            enabled: false,
+            poll_interval_sec: 60,
+            auto_action: 'none',
+          },
+        ],
+      },
+    });
+
+    const saved = await extensionsApi.saveQuotaConfig(
+      'https://panel.example/secret/api/v2/cpamp',
+      'admin-secret',
+      {
+        target_kind: 'provider',
+        target_id: 'p_multi',
+        source: 'disabled',
+        scope_key: '__global__',
+        enabled: false,
+        poll_interval_sec: 60,
+        auto_action: 'none',
+        previous_source: 'deepseek',
+        previous_scope_key: '__global__',
+      }
+    );
+
+    expect(putSpy).toHaveBeenCalledWith(
+      'https://panel.example/secret/api/v2/extensions/quotas/config',
+      expect.objectContaining({
+        source: 'disabled',
+        enabled: false,
+        auto_action: 'none',
+        previous_source: 'deepseek',
+        previous_scope_key: '__global__',
+      }),
+      expect.any(Object)
+    );
+    expect(saved.fence_pending).toBe(true);
+    expect(saved.fence?.pending_reconcile).toBe(true);
+    expect(saved.disabled_configs).toHaveLength(1);
+    expect(saved.disabled_configs?.[0]?.source).toBe('deepseek');
+  });
+
+  it('S07: getQuotaConfigs returns [] on 404/confirmed empty but rethrows 503 and network timeouts', async () => {
+    const err404 = Object.assign(new Error('Not Found'), {
+      isAxiosError: true,
+      response: { status: 404, data: { message: 'not found' } },
+    });
+    vi.spyOn(axios, 'get').mockRejectedValueOnce(err404);
+    await expect(
+      extensionsApi.getQuotaConfigs('https://panel.example/secret/api/v2/cpamp', 'admin-secret', {
+        target_kind: 'provider',
+        target_id: 'p_missing',
+      })
+    ).resolves.toEqual([]);
+
+    const err503 = Object.assign(new Error('Service Unavailable'), {
+      isAxiosError: true,
+      response: { status: 503, data: { message: 'backend unavailable' } },
+    });
+    vi.spyOn(axios, 'get').mockRejectedValueOnce(err503);
+    await expect(
+      extensionsApi.getQuotaConfigs('https://panel.example/secret/api/v2/cpamp', 'admin-secret', {
+        target_kind: 'provider',
+        target_id: 'p_err',
+      })
+    ).rejects.toMatchObject({ status: 503, message: 'backend unavailable' });
+
+    const errTimeout = Object.assign(new Error('timeout of 20000ms exceeded'), {
+      isAxiosError: true,
+      code: 'ECONNABORTED',
+    });
+    vi.spyOn(axios, 'get').mockRejectedValueOnce(errTimeout);
+    await expect(
+      extensionsApi.getQuotaConfigs('https://panel.example/secret/api/v2/cpamp', 'admin-secret', {
+        target_kind: 'provider',
+        target_id: 'p_timeout',
+      })
+    ).rejects.toMatchObject({ code: 'ECONNABORTED' });
+
+    const stagedPutSpy = vi.spyOn(axios, 'put').mockResolvedValueOnce({
+      data: {
+        status: 'ok',
+        secret_ref_id: 'sec_staged_abc123',
+        target_id: 'p_od',
+        source: 'opendesign',
+        has_secret: true,
+        secret_updated_at_ms: 1700000000000,
+      },
+    });
+    const stagedRes = await extensionsApi.saveQuotaSecret(
+      'https://panel.example/secret/api/v2/cpamp',
+      'admin-secret',
+      {
+        target_id: 'p_od',
+        source: 'opendesign',
+        secret: 'sid=v2',
+        secret_ref_id: 'sec_staged_abc123',
+        staged: true,
+      }
+    );
+    expect(stagedPutSpy).toHaveBeenCalledWith(
+      'https://panel.example/secret/api/v2/extensions/quotas/secrets',
+      {
+        target_id: 'p_od',
+        source: 'opendesign',
+        secret: 'sid=v2',
+        secret_ref_id: 'sec_staged_abc123',
+        staged: true,
+      },
+      expect.any(Object)
+    );
+    expect(stagedRes.secret_ref_id).toBe('sec_staged_abc123');
+  });
 });

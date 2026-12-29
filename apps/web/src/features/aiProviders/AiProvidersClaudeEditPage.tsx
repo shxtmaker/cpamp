@@ -61,6 +61,7 @@ export function AiProvidersClaudeEditPage() {
     handleBack,
     handleSave,
     groupBindingSlot,
+    pendingGroupRetry = false,
   } = useOutletContext<ClaudeEditOutletContext>();
 
   const title = hasIndexParam
@@ -114,7 +115,7 @@ export function AiProvidersClaudeEditPage() {
     !invalidIndexParam &&
     !invalidIndex &&
     !isTesting &&
-    !getCredentialWeightError(form.weight);
+    (pendingGroupRetry || !getCredentialWeightError(form.weight));
 
   const modelSelectOptions = useMemo(() => {
     const seen = new Set<string>();
@@ -328,7 +329,9 @@ export function AiProvidersClaudeEditPage() {
             disabled={!canSave}
             className={layoutStyles.floatingSaveButton}
           >
-            {t('common.save')}
+            {pendingGroupRetry
+              ? t('ai_providers.retry_group_binding_save', { defaultValue: '仅重试分组绑定' })
+              : t('common.save')}
           </Button>
         </div>
       }

@@ -24,7 +24,7 @@
     "release:validate": "node bin/release/validate-release.mjs",
     "test": "npm run test:web && npm run test:repo",
     "test:web": "npm --workspace apps/web run test -- src",
-    "test:repo": "vitest run tests/*.test.mjs --exclude tests/nativeControlScripts.test.mjs",
+    "test:repo": "vitest run --dir tests --exclude nativeControlScripts.test.mjs",
     "test:upgrade-docker": "node bin/ci/upgrade-docker.mjs",
     "test:upgrade-cross-uid-docker": "node bin/ci/upgrade-cross-uid-docker.mjs",
     "lint": "npm --workspace apps/web run lint",

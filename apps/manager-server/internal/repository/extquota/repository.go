@@ -144,6 +144,45 @@ type QuotaSnapshotRecord struct {
 	UpdatedAtMS          int64
 }
 
+// QuotaWindowStateRecord maps to ext_cpa_provider_quota_window_states and
+// persists per-(constraint_id, normalized model_scope) consecutive failure
+// streaks and observation sequence numbers independently of display snapshots.
+type QuotaWindowStateRecord struct {
+	ServerID             string
+	TargetKind           string
+	TargetID             string
+	BindingRev           string
+	Source               string
+	ConstraintID         string
+	ModelScope           string
+	ConsecutiveExhausted int
+	ObservationSeq       int64
+	LastObservedAtMS     int64
+	LastVerdict          string
+	LastResetAtMS        int64
+	PolicyRev            uint64
+	UpdatedAtMS          int64
+}
+
+// QuotaConfigDisableKey identifies a quota config row to atomically disable
+// during source replacement or disable transitions.
+type QuotaConfigDisableKey struct {
+	TargetKind string
+	TargetID   string
+	Source     string
+	ScopeKey   string
+}
+
+// LeaseSlotSyncUpdate describes a conditional update to ext_cpa_lease_slots
+// performed atomically inside the same transaction as an outbox status update.
+type LeaseSlotSyncUpdate struct {
+	ExpectedDesiredState string
+	NewDesiredState      string
+	LeaseExpiresAtMS     int64
+	Suppressed           bool
+	SuppressedReason     string
+}
+
 // TargetFilter 指定批量快照查询目标。
 type TargetFilter struct {
 	TargetKind string
@@ -219,18 +258,42 @@ type AuditEventRecord struct {
 	CreatedAtMS  int64
 }
 
-// Repository 封装全部 Wave 1 ext_cpa_* 表访问及 60s Trial Hold 表就绪守卫。
+// Repository wraps all Wave 1 ext_cpa_* table operations with Trial Hold guards.
 type Repository struct {
-	db          *sql.DB
-	schemaReady atomic.Bool
+	db                    *sql.DB
+	schemaReady           atomic.Bool
+	windowStateTableReady atomic.Bool
 }
 
-// New 创建 Wave 1 ext_cpa_* 仓储实例。
+const createExtCPAProviderQuotaWindowStatesTable = `
+CREATE TABLE IF NOT EXISTS ext_cpa_provider_quota_window_states (
+	server_id TEXT NOT NULL,
+	target_kind TEXT NOT NULL,
+	target_id TEXT NOT NULL,
+	binding_rev TEXT NOT NULL,
+	source TEXT NOT NULL,
+	constraint_id TEXT NOT NULL,
+	model_scope TEXT NOT NULL,
+	consecutive_exhausted INTEGER NOT NULL DEFAULT 0,
+	observation_seq INTEGER NOT NULL DEFAULT 0,
+	last_observed_at_ms INTEGER NOT NULL DEFAULT 0,
+	last_verdict TEXT NOT NULL DEFAULT '',
+	last_reset_at_ms INTEGER NOT NULL DEFAULT 0,
+	policy_rev INTEGER NOT NULL DEFAULT 0,
+	updated_at_ms INTEGER NOT NULL,
+	PRIMARY KEY (server_id, target_kind, target_id, binding_rev, source, constraint_id, model_scope)
+);`
+
+const createExtCPAProviderQuotaWindowStatesIndex = `
+CREATE INDEX IF NOT EXISTS idx_ext_cpa_quota_window_states_target
+ON ext_cpa_provider_quota_window_states (server_id, target_kind, target_id, binding_rev, source);`
+
+// New creates an ext_cpa_* repository instance.
 func New(db *sql.DB) *Repository {
 	return &Repository{db: db}
 }
 
-// SchemaReady 轻量检查 Wave 1 全部表是否已就绪；命中内存缓存后零 SQL 开销。
+// SchemaReady checks whether all required Wave 1 tables exist, caching true in memory.
 func (r *Repository) SchemaReady(ctx context.Context) (bool, error) {
 	if r == nil || r.db == nil {
 		return false, nil
@@ -248,11 +311,53 @@ func (r *Repository) SchemaReady(ctx context.Context) (bool, error) {
 	return ready, nil
 }
 
-// ResetSchemaReadyCache 清空内存表就绪缓存（用于测试或重连场景）。
+// ResetSchemaReadyCache clears cached schema readiness flags (for tests or reconnects).
 func (r *Repository) ResetSchemaReadyCache() {
 	if r != nil {
 		r.schemaReady.Store(false)
+		r.windowStateTableReady.Store(false)
 	}
+}
+
+func (r *Repository) hasWindowStateTable(ctx context.Context) (bool, error) {
+	if r.windowStateTableReady.Load() {
+		return true, nil
+	}
+	var count int
+	if err := r.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'ext_cpa_provider_quota_window_states'`,
+	).Scan(&count); err != nil {
+		return false, err
+	}
+	if count > 0 {
+		r.windowStateTableReady.Store(true)
+		return true, nil
+	}
+	return false, nil
+}
+
+// ensureWindowStateTable lazily creates ext_cpa_provider_quota_window_states on
+// first write outside Trial Hold without ever copying legacy summary counts.
+func (r *Repository) ensureWindowStateTable(ctx context.Context) error {
+	if err := r.guardWrite(ctx); err != nil {
+		return err
+	}
+	if r.windowStateTableReady.Load() {
+		return nil
+	}
+	if err := r.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if _, err := conn.ExecContext(ctx, createExtCPAProviderQuotaWindowStatesTable); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, createExtCPAProviderQuotaWindowStatesIndex); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	r.windowStateTableReady.Store(true)
+	return nil
 }
 
 func (r *Repository) guardRead(ctx context.Context) error {
@@ -591,6 +696,193 @@ func (r *Repository) ListQuotaConfigs(ctx context.Context, serverID string, enab
 	return out, rows.Err()
 }
 
+func (r *Repository) ListQuotaConfigsByTarget(ctx context.Context, serverID, targetKind, targetID string) ([]QuotaConfigRecord, error) {
+	if err := r.guardRead(ctx); err != nil {
+		return nil, err
+	}
+	var (
+		query strings.Builder
+		args  []any
+	)
+	query.WriteString(
+		`SELECT server_id, target_kind, target_id, source, scope_key, enabled, poll_interval_sec,
+		        auto_action, threshold_json, secret_ref_id, custom_endpoint, extra_config_json, policy_rev, updated_at_ms
+		 FROM ext_cpa_provider_quota_configs
+		 WHERE server_id = ?`,
+	)
+	args = append(args, serverID)
+	if strings.TrimSpace(targetKind) != "" {
+		query.WriteString(` AND target_kind = ?`)
+		args = append(args, strings.TrimSpace(targetKind))
+	}
+	if strings.TrimSpace(targetID) != "" {
+		query.WriteString(` AND target_id = ?`)
+		args = append(args, strings.TrimSpace(targetID))
+	}
+	query.WriteString(` ORDER BY target_kind ASC, target_id ASC, source ASC, scope_key ASC`)
+	rows, err := r.db.QueryContext(ctx, query.String(), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []QuotaConfigRecord
+	for rows.Next() {
+		var rec QuotaConfigRecord
+		var enabledInt int
+		var policyRev int64
+		if err := rows.Scan(
+			&rec.ServerID, &rec.TargetKind, &rec.TargetID, &rec.Source, &rec.ScopeKey,
+			&enabledInt, &rec.PollIntervalSec, &rec.AutoAction, &rec.ThresholdJSON,
+			&rec.SecretRefID, &rec.CustomEndpoint, &rec.ExtraConfigJSON, &policyRev, &rec.UpdatedAtMS,
+		); err != nil {
+			return nil, err
+		}
+		rec.Enabled = enabledInt != 0
+		rec.PolicyRev = uint64(max(0, policyRev))
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// SaveQuotaConfigAndDisableOthers atomically disables specified previous config
+// rows, upserts the new quota config row, and cancels pending outbox PUT entries
+// for replaced or disabled sources inside a single IMMEDIATE transaction.
+func (r *Repository) SaveQuotaConfigAndDisableOthers(
+	ctx context.Context,
+	rec QuotaConfigRecord,
+	disableKeys []QuotaConfigDisableKey,
+	cancelPutSources []string,
+	nowMS int64,
+) ([]QuotaConfigRecord, int64, error) {
+	if err := r.guardWrite(ctx); err != nil {
+		return nil, 0, err
+	}
+	rec.ScopeKey = defaultString(rec.ScopeKey, DefaultScopeKey)
+	rec.AutoAction = defaultString(rec.AutoAction, "none")
+	rec.ThresholdJSON = defaultString(rec.ThresholdJSON, "{}")
+	rec.ExtraConfigJSON = defaultString(rec.ExtraConfigJSON, "{}")
+	if rec.PollIntervalSec <= 0 {
+		rec.PollIntervalSec = 300
+	}
+	if nowMS == 0 {
+		nowMS = nowMillis()
+	}
+	if rec.UpdatedAtMS == 0 {
+		rec.UpdatedAtMS = nowMS
+	}
+
+	var disabledOut []QuotaConfigRecord
+	var totalCancelled int64
+
+	err := r.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		seenDisable := make(map[string]bool, len(disableKeys))
+		for _, dk := range disableKeys {
+			dkKind := strings.TrimSpace(dk.TargetKind)
+			dkID := strings.TrimSpace(dk.TargetID)
+			dkSource := strings.ToLower(strings.TrimSpace(dk.Source))
+			dkScope := defaultString(dk.ScopeKey, DefaultScopeKey)
+			if dkKind == "" || dkID == "" || dkSource == "" {
+				continue
+			}
+			// Never disable the exact row we are about to upsert in the same step.
+			if dkKind == rec.TargetKind && dkID == rec.TargetID && dkSource == rec.Source && dkScope == rec.ScopeKey {
+				continue
+			}
+			keyStr := dkKind + "|" + dkID + "|" + dkSource + "|" + dkScope
+			if seenDisable[keyStr] {
+				continue
+			}
+			seenDisable[keyStr] = true
+
+			var existing QuotaConfigRecord
+			var enabledInt int
+			var policyRev int64
+			scanErr := conn.QueryRowContext(ctx,
+				`SELECT server_id, target_kind, target_id, source, scope_key, enabled, poll_interval_sec,
+				        auto_action, threshold_json, secret_ref_id, custom_endpoint, extra_config_json, policy_rev, updated_at_ms
+				 FROM ext_cpa_provider_quota_configs
+				 WHERE server_id = ? AND target_kind = ? AND target_id = ? AND source = ? AND scope_key = ?`,
+				rec.ServerID, dkKind, dkID, dkSource, dkScope,
+			).Scan(
+				&existing.ServerID, &existing.TargetKind, &existing.TargetID, &existing.Source, &existing.ScopeKey,
+				&enabledInt, &existing.PollIntervalSec, &existing.AutoAction, &existing.ThresholdJSON,
+				&existing.SecretRefID, &existing.CustomEndpoint, &existing.ExtraConfigJSON, &policyRev, &existing.UpdatedAtMS,
+			)
+			if errors.Is(scanErr, sql.ErrNoRows) {
+				continue
+			}
+			if scanErr != nil {
+				return scanErr
+			}
+
+			if _, err := conn.ExecContext(ctx,
+				`UPDATE ext_cpa_provider_quota_configs
+				 SET enabled = 0, auto_action = 'none', policy_rev = ?, updated_at_ms = ?
+				 WHERE server_id = ? AND target_kind = ? AND target_id = ? AND source = ? AND scope_key = ?`,
+				int64(rec.PolicyRev), nowMS, rec.ServerID, dkKind, dkID, dkSource, dkScope,
+			); err != nil {
+				return err
+			}
+			existing.Enabled = false
+			existing.AutoAction = "none"
+			existing.PolicyRev = rec.PolicyRev
+			existing.UpdatedAtMS = nowMS
+			disabledOut = append(disabledOut, existing)
+		}
+
+		if _, err := conn.ExecContext(ctx,
+			`INSERT INTO ext_cpa_provider_quota_configs
+			 (server_id, target_kind, target_id, source, scope_key, enabled, poll_interval_sec,
+			  auto_action, threshold_json, secret_ref_id, custom_endpoint, extra_config_json, policy_rev, updated_at_ms)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(server_id, target_kind, target_id, source, scope_key) DO UPDATE SET
+			   enabled = excluded.enabled,
+			   poll_interval_sec = excluded.poll_interval_sec,
+			   auto_action = excluded.auto_action,
+			   threshold_json = excluded.threshold_json,
+			   secret_ref_id = excluded.secret_ref_id,
+			   custom_endpoint = excluded.custom_endpoint,
+			   extra_config_json = excluded.extra_config_json,
+			   policy_rev = excluded.policy_rev,
+			   updated_at_ms = excluded.updated_at_ms`,
+			rec.ServerID, rec.TargetKind, rec.TargetID, rec.Source, rec.ScopeKey,
+			boolToInt(rec.Enabled), rec.PollIntervalSec, rec.AutoAction,
+			rec.ThresholdJSON, rec.SecretRefID, rec.CustomEndpoint, rec.ExtraConfigJSON,
+			int64(rec.PolicyRev), rec.UpdatedAtMS,
+		); err != nil {
+			return err
+		}
+
+		seenCancel := make(map[string]bool, len(cancelPutSources))
+		for _, src := range cancelPutSources {
+			normSrc := strings.ToLower(strings.TrimSpace(src))
+			if normSrc == "" || seenCancel[normSrc] {
+				continue
+			}
+			seenCancel[normSrc] = true
+			res, err := conn.ExecContext(ctx,
+				`UPDATE ext_cpa_lease_outbox
+				 SET status = ?, last_error = 'source_disabled_or_replaced', next_retry_at_ms = 0, updated_at_ms = ?
+				 WHERE server_id = ? AND status = ? AND op = ?
+				   AND slot_id IN (
+				     SELECT slot_id FROM ext_cpa_lease_slots
+				     WHERE server_id = ? AND source = ? AND target_kind = ? AND target_id = ?
+				   )`,
+				OutboxStatusCancelled, nowMS, rec.ServerID, OutboxStatusPending, OutboxOpPut,
+				rec.ServerID, normSrc, rec.TargetKind, rec.TargetID,
+			)
+			if err != nil {
+				return err
+			}
+			if affected, aErr := res.RowsAffected(); aErr == nil {
+				totalCancelled += affected
+			}
+		}
+		return nil
+	})
+	return disabledOut, totalCancelled, err
+}
+
 func (r *Repository) DeleteQuotaConfig(ctx context.Context, serverID, targetKind, targetID, source, scopeKey string) error {
 	if err := r.guardWrite(ctx); err != nil {
 		return err
@@ -865,6 +1157,184 @@ func (r *Repository) ListQuotaSnapshots(ctx context.Context, serverID string, ta
 	return out, rows.Err()
 }
 
+// --- 5b. ext_cpa_provider_quota_window_states ---
+
+// GetQuotaWindowState reads the persisted per-window evaluation state for a
+// single (server_id, target_kind, target_id, binding_rev, source, constraint_id, norm_model_scope).
+// Returns ErrNotFound when the table has not been initialized yet so read-only
+// and Trial Hold callers never trigger writes or SQL errors.
+func (r *Repository) GetQuotaWindowState(
+	ctx context.Context,
+	serverID, targetKind, targetID, bindingRev, source, constraintID, modelScope string,
+) (QuotaWindowStateRecord, error) {
+	if err := r.guardRead(ctx); err != nil {
+		return QuotaWindowStateRecord{}, err
+	}
+	exists, err := r.hasWindowStateTable(ctx)
+	if err != nil {
+		return QuotaWindowStateRecord{}, err
+	}
+	if !exists {
+		return QuotaWindowStateRecord{}, ErrNotFound
+	}
+	normScope := normalizeWindowModelScope(modelScope)
+	var rec QuotaWindowStateRecord
+	var policyRev int64
+	err = r.db.QueryRowContext(ctx,
+		`SELECT server_id, target_kind, target_id, binding_rev, source, constraint_id, model_scope,
+		        consecutive_exhausted, observation_seq, last_observed_at_ms, last_verdict, last_reset_at_ms, policy_rev, updated_at_ms
+		 FROM ext_cpa_provider_quota_window_states
+		 WHERE server_id = ? AND target_kind = ? AND target_id = ? AND binding_rev = ?
+		   AND source = ? AND constraint_id = ? AND model_scope = ?`,
+		serverID, targetKind, targetID, bindingRev, source, constraintID, normScope,
+	).Scan(
+		&rec.ServerID, &rec.TargetKind, &rec.TargetID, &rec.BindingRev, &rec.Source,
+		&rec.ConstraintID, &rec.ModelScope, &rec.ConsecutiveExhausted, &rec.ObservationSeq,
+		&rec.LastObservedAtMS, &rec.LastVerdict, &rec.LastResetAtMS, &policyRev, &rec.UpdatedAtMS,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return QuotaWindowStateRecord{}, ErrNotFound
+	}
+	if err != nil {
+		return QuotaWindowStateRecord{}, err
+	}
+	rec.PolicyRev = uint64(max(0, policyRev))
+	return rec, nil
+}
+
+// ListQuotaWindowStates lists all persisted per-window states for a target,
+// binding revision, and source.
+func (r *Repository) ListQuotaWindowStates(
+	ctx context.Context,
+	serverID, targetKind, targetID, bindingRev, source string,
+) ([]QuotaWindowStateRecord, error) {
+	if err := r.guardRead(ctx); err != nil {
+		return nil, err
+	}
+	exists, err := r.hasWindowStateTable(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return []QuotaWindowStateRecord{}, nil
+	}
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT server_id, target_kind, target_id, binding_rev, source, constraint_id, model_scope,
+		        consecutive_exhausted, observation_seq, last_observed_at_ms, last_verdict, last_reset_at_ms, policy_rev, updated_at_ms
+		 FROM ext_cpa_provider_quota_window_states
+		 WHERE server_id = ? AND target_kind = ? AND target_id = ? AND binding_rev = ? AND source = ?
+		 ORDER BY constraint_id ASC, model_scope ASC`,
+		serverID, targetKind, targetID, bindingRev, source,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []QuotaWindowStateRecord
+	for rows.Next() {
+		var rec QuotaWindowStateRecord
+		var policyRev int64
+		if err := rows.Scan(
+			&rec.ServerID, &rec.TargetKind, &rec.TargetID, &rec.BindingRev, &rec.Source,
+			&rec.ConstraintID, &rec.ModelScope, &rec.ConsecutiveExhausted, &rec.ObservationSeq,
+			&rec.LastObservedAtMS, &rec.LastVerdict, &rec.LastResetAtMS, &policyRev, &rec.UpdatedAtMS,
+		); err != nil {
+			return nil, err
+		}
+		rec.PolicyRev = uint64(max(0, policyRev))
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// UpsertQuotaWindowState persists one independent constraint/model-scope state.
+func (r *Repository) UpsertQuotaWindowState(ctx context.Context, rec QuotaWindowStateRecord) error {
+	if err := r.ensureWindowStateTable(ctx); err != nil {
+		return err
+	}
+	rec.ModelScope = normalizeWindowModelScope(rec.ModelScope)
+	rec.ConstraintID = defaultString(rec.ConstraintID, DefaultConstraint)
+	if rec.UpdatedAtMS == 0 {
+		rec.UpdatedAtMS = nowMillis()
+	}
+	_, err := r.db.ExecContext(ctx,
+		`INSERT INTO ext_cpa_provider_quota_window_states
+		 (server_id, target_kind, target_id, binding_rev, source, constraint_id, model_scope,
+		  consecutive_exhausted, observation_seq, last_observed_at_ms, last_verdict, last_reset_at_ms, policy_rev, updated_at_ms)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(server_id, target_kind, target_id, binding_rev, source, constraint_id, model_scope) DO UPDATE SET
+		   consecutive_exhausted = excluded.consecutive_exhausted,
+		   observation_seq = excluded.observation_seq,
+		   last_observed_at_ms = excluded.last_observed_at_ms,
+		   last_verdict = excluded.last_verdict,
+		   last_reset_at_ms = excluded.last_reset_at_ms,
+		   policy_rev = excluded.policy_rev,
+		   updated_at_ms = excluded.updated_at_ms`,
+		rec.ServerID, rec.TargetKind, rec.TargetID, rec.BindingRev, rec.Source,
+		rec.ConstraintID, rec.ModelScope, rec.ConsecutiveExhausted, rec.ObservationSeq,
+		rec.LastObservedAtMS, rec.LastVerdict, rec.LastResetAtMS, int64(rec.PolicyRev), rec.UpdatedAtMS,
+	)
+	return err
+}
+
+// ResetQuotaWindowState resets consecutive_exhausted to 0 for a single
+// constraint/model-scope row without affecting sibling windows.
+func (r *Repository) ResetQuotaWindowState(
+	ctx context.Context,
+	serverID, targetKind, targetID, bindingRev, source, constraintID, modelScope string,
+	nowMS int64,
+) error {
+	if err := r.guardWrite(ctx); err != nil {
+		return err
+	}
+	exists, err := r.hasWindowStateTable(ctx)
+	if err != nil || !exists {
+		return err
+	}
+	if nowMS == 0 {
+		nowMS = nowMillis()
+	}
+	normScope := normalizeWindowModelScope(modelScope)
+	_, err = r.db.ExecContext(ctx,
+		`UPDATE ext_cpa_provider_quota_window_states
+		 SET consecutive_exhausted = 0, last_verdict = 'unknown', updated_at_ms = ?
+		 WHERE server_id = ? AND target_kind = ? AND target_id = ? AND binding_rev = ?
+		   AND source = ? AND constraint_id = ? AND model_scope = ?`,
+		nowMS, serverID, targetKind, targetID, bindingRev, source, constraintID, normScope,
+	)
+	return err
+}
+
+// ResetQuotaWindowStatesForTarget resets consecutive_exhausted to 0 for all
+// windows belonging to (server_id, target_kind, target_id, binding_rev, source),
+// e.g. when sampling fails or returns incomplete pagination.
+func (r *Repository) ResetQuotaWindowStatesForTarget(
+	ctx context.Context,
+	serverID, targetKind, targetID, bindingRev, source string,
+	nowMS int64,
+) (int64, error) {
+	if err := r.guardWrite(ctx); err != nil {
+		return 0, err
+	}
+	exists, err := r.hasWindowStateTable(ctx)
+	if err != nil || !exists {
+		return 0, err
+	}
+	if nowMS == 0 {
+		nowMS = nowMillis()
+	}
+	res, err := r.db.ExecContext(ctx,
+		`UPDATE ext_cpa_provider_quota_window_states
+		 SET consecutive_exhausted = 0, last_verdict = 'unknown', updated_at_ms = ?
+		 WHERE server_id = ? AND target_kind = ? AND target_id = ? AND binding_rev = ? AND source = ?`,
+		nowMS, serverID, targetKind, targetID, bindingRev, source,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // --- 6. ext_cpa_policy_evidence ---
 
 func (r *Repository) InsertPolicyEvidence(ctx context.Context, rec PolicyEvidenceRecord) error {
@@ -1129,6 +1599,250 @@ func (r *Repository) ListLeaseSlots(ctx context.Context, serverID string, active
 	return out, rows.Err()
 }
 
+// AckOutboxAndSyncSlotIfCurrent atomically records an outbox delivery outcome
+// and conditionally updates ext_cpa_lease_slots inside one IMMEDIATE transaction
+// ONLY when server_id, slot_id, boot_id, writer_epoch, max_revision == item.Revision,
+// and desired_state == syncUpdate.ExpectedDesiredState all match.
+// Duplicate acks for an already-acked outbox entry are idempotent no-ops on the slot.
+// Late/stale or fenced acks update outbox history only and return (false, nil).
+func (r *Repository) AckOutboxAndSyncSlotIfCurrent(
+	ctx context.Context,
+	item LeaseOutboxRecord,
+	outboxStatus string,
+	lastError string,
+	attempts int,
+	ackedAtMS int64,
+	syncUpdate *LeaseSlotSyncUpdate,
+	nowMS int64,
+) (bool, error) {
+	if err := r.guardWrite(ctx); err != nil {
+		return false, err
+	}
+	if nowMS == 0 {
+		nowMS = nowMillis()
+	}
+	slotUpdated := false
+	err := r.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var curStatus string
+		scanErr := conn.QueryRowContext(ctx,
+			`SELECT status FROM ext_cpa_lease_outbox
+			 WHERE server_id = ? AND boot_id = ? AND slot_id = ? AND writer_epoch = ? AND revision = ?`,
+			item.ServerID, item.BootID, item.SlotID, int64(item.WriterEpoch), int64(item.Revision),
+		).Scan(&curStatus)
+		if errors.Is(scanErr, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if scanErr != nil {
+			return scanErr
+		}
+		// Duplicate terminal ack for an already-acked delivery is an idempotent no-op.
+		if curStatus == OutboxStatusAcked && outboxStatus == OutboxStatusAcked {
+			return nil
+		}
+
+		resBox, err := conn.ExecContext(ctx,
+			`UPDATE ext_cpa_lease_outbox
+			 SET status = ?, attempts = ?, last_error = ?, next_retry_at_ms = 0, acked_at_ms = ?, updated_at_ms = ?
+			 WHERE server_id = ? AND boot_id = ? AND slot_id = ? AND writer_epoch = ? AND revision = ?`,
+			outboxStatus, attempts, lastError, ackedAtMS, nowMS,
+			item.ServerID, item.BootID, item.SlotID, int64(item.WriterEpoch), int64(item.Revision),
+		)
+		if err != nil {
+			return err
+		}
+		if affected, aErr := resBox.RowsAffected(); aErr != nil {
+			return aErr
+		} else if affected == 0 {
+			return ErrNotFound
+		}
+
+		if syncUpdate == nil {
+			return nil
+		}
+
+		resSlot, err := conn.ExecContext(ctx,
+			`UPDATE ext_cpa_lease_slots
+			 SET desired_state = ?, lease_expires_at_ms = ?, suppressed = ?, suppressed_reason = ?, updated_at_ms = ?
+			 WHERE server_id = ? AND slot_id = ? AND boot_id = ? AND writer_epoch = ? AND max_revision = ? AND desired_state = ?`,
+			syncUpdate.NewDesiredState, syncUpdate.LeaseExpiresAtMS,
+			boolToInt(syncUpdate.Suppressed), syncUpdate.SuppressedReason, nowMS,
+			item.ServerID, item.SlotID, item.BootID,
+			int64(item.WriterEpoch), int64(item.Revision), syncUpdate.ExpectedDesiredState,
+		)
+		if err != nil {
+			return err
+		}
+		affected, aErr := resSlot.RowsAffected()
+		if aErr != nil {
+			return aErr
+		}
+		slotUpdated = affected > 0
+		return nil
+	})
+	return slotUpdated, err
+}
+
+// ExpireLeaseSlotIfCurrent marks an active slot expired only when boot_id,
+// writer_epoch, max_revision, and desired_state='active' still match.
+func (r *Repository) ExpireLeaseSlotIfCurrent(
+	ctx context.Context,
+	serverID, slotID, bootID string,
+	writerEpoch, maxRevision uint64,
+	nowMS int64,
+) (bool, error) {
+	if err := r.guardWrite(ctx); err != nil {
+		return false, err
+	}
+	if nowMS == 0 {
+		nowMS = nowMillis()
+	}
+	res, err := r.db.ExecContext(ctx,
+		`UPDATE ext_cpa_lease_slots
+		 SET desired_state = ?, lease_expires_at_ms = 0, suppressed = 0, suppressed_reason = '', updated_at_ms = ?
+		 WHERE server_id = ? AND slot_id = ? AND boot_id = ? AND writer_epoch = ? AND max_revision = ? AND desired_state = ?`,
+		LeaseStateExpired, nowMS, serverID, slotID, bootID, int64(writerEpoch), int64(maxRevision), LeaseStateActive,
+	)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
+}
+
+// GetOutboxRecord fetches a single outbox row by its primary key.
+func (r *Repository) GetOutboxRecord(
+	ctx context.Context,
+	serverID, bootID, slotID string,
+	writerEpoch, revision uint64,
+) (LeaseOutboxRecord, error) {
+	if err := r.guardRead(ctx); err != nil {
+		return LeaseOutboxRecord{}, err
+	}
+	var rec LeaseOutboxRecord
+	var ep, rev int64
+	err := r.db.QueryRowContext(ctx,
+		`SELECT server_id, boot_id, slot_id, writer_epoch, revision, op, payload_json,
+		        status, attempts, last_error, next_retry_at_ms, acked_at_ms, updated_at_ms
+		 FROM ext_cpa_lease_outbox
+		 WHERE server_id = ? AND boot_id = ? AND slot_id = ? AND writer_epoch = ? AND revision = ?`,
+		serverID, bootID, slotID, int64(writerEpoch), int64(revision),
+	).Scan(
+		&rec.ServerID, &rec.BootID, &rec.SlotID, &ep, &rev,
+		&rec.Op, &rec.PayloadJSON, &rec.Status, &rec.Attempts, &rec.LastError,
+		&rec.NextRetryAtMS, &rec.AckedAtMS, &rec.UpdatedAtMS,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return LeaseOutboxRecord{}, ErrNotFound
+	}
+	if err != nil {
+		return LeaseOutboxRecord{}, err
+	}
+	rec.WriterEpoch = uint64(max(0, ep))
+	rec.Revision = uint64(max(0, rev))
+	return rec, nil
+}
+
+// ListPendingOutboxPuts lists all pending PUT outbox rows regardless of
+// next_retry_at_ms (used by startup cleanup to cancel expired/stale PUTs while
+// leaving DELETE revocations untouched). When serverID is empty, returns across
+// all servers.
+func (r *Repository) ListPendingOutboxPuts(ctx context.Context, serverID string) ([]LeaseOutboxRecord, error) {
+	if err := r.guardRead(ctx); err != nil {
+		return nil, err
+	}
+	var (
+		query string
+		args  []any
+	)
+	if strings.TrimSpace(serverID) != "" {
+		query = `SELECT server_id, boot_id, slot_id, writer_epoch, revision, op, payload_json,
+		                status, attempts, last_error, next_retry_at_ms, acked_at_ms, updated_at_ms
+		         FROM ext_cpa_lease_outbox
+		         WHERE server_id = ? AND status = ? AND op = ?
+		         ORDER BY writer_epoch ASC, revision ASC`
+		args = []any{serverID, OutboxStatusPending, OutboxOpPut}
+	} else {
+		query = `SELECT server_id, boot_id, slot_id, writer_epoch, revision, op, payload_json,
+		                status, attempts, last_error, next_retry_at_ms, acked_at_ms, updated_at_ms
+		         FROM ext_cpa_lease_outbox
+		         WHERE status = ? AND op = ?
+		         ORDER BY server_id ASC, writer_epoch ASC, revision ASC`
+		args = []any{OutboxStatusPending, OutboxOpPut}
+	}
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []LeaseOutboxRecord
+	for rows.Next() {
+		var rec LeaseOutboxRecord
+		var writerEpoch, revision int64
+		if err := rows.Scan(
+			&rec.ServerID, &rec.BootID, &rec.SlotID, &writerEpoch, &revision,
+			&rec.Op, &rec.PayloadJSON, &rec.Status, &rec.Attempts, &rec.LastError,
+			&rec.NextRetryAtMS, &rec.AckedAtMS, &rec.UpdatedAtMS,
+		); err != nil {
+			return nil, err
+		}
+		rec.WriterEpoch = uint64(max(0, writerEpoch))
+		rec.Revision = uint64(max(0, revision))
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// CancelStalePendingOutboxPutIfCurrent cancels a single pending PUT outbox row
+// and conditionally expires its matching active slot inside one transaction.
+func (r *Repository) CancelStalePendingOutboxPutIfCurrent(
+	ctx context.Context,
+	item LeaseOutboxRecord,
+	reason string,
+	nowMS int64,
+) (bool, error) {
+	if err := r.guardWrite(ctx); err != nil {
+		return false, err
+	}
+	if nowMS == 0 {
+		nowMS = nowMillis()
+	}
+	cancelled := false
+	err := r.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx,
+			`UPDATE ext_cpa_lease_outbox
+			 SET status = ?, last_error = ?, next_retry_at_ms = 0, updated_at_ms = ?
+			 WHERE server_id = ? AND boot_id = ? AND slot_id = ? AND writer_epoch = ? AND revision = ?
+			   AND status = ? AND op = ?`,
+			OutboxStatusCancelled, reason, nowMS,
+			item.ServerID, item.BootID, item.SlotID, int64(item.WriterEpoch), int64(item.Revision),
+			OutboxStatusPending, OutboxOpPut,
+		)
+		if err != nil {
+			return err
+		}
+		affected, aErr := res.RowsAffected()
+		if aErr != nil {
+			return aErr
+		}
+		if affected == 0 {
+			return nil
+		}
+		cancelled = true
+		_, err = conn.ExecContext(ctx,
+			`UPDATE ext_cpa_lease_slots
+			 SET desired_state = ?, lease_expires_at_ms = 0, suppressed = 0, suppressed_reason = '', updated_at_ms = ?
+			 WHERE server_id = ? AND slot_id = ? AND boot_id = ? AND writer_epoch = ? AND max_revision = ? AND desired_state = ?`,
+			LeaseStateExpired, nowMS,
+			item.ServerID, item.SlotID, item.BootID, int64(item.WriterEpoch), int64(item.Revision), LeaseStateActive,
+		)
+		return err
+	})
+	return cancelled, err
+}
+
 func (r *Repository) UpdateLeaseSlotSync(
 	ctx context.Context,
 	serverID, slotID, desiredState string,
@@ -1163,7 +1877,7 @@ func (r *Repository) MarkMatchingLeaseSlotsRevoked(ctx context.Context, serverID
 		query strings.Builder
 		args  []any
 	)
-	query.WriteString(`UPDATE ext_cpa_lease_slots SET desired_state = ?, lease_expires_at_ms = 0, updated_at_ms = ? WHERE server_id = ? AND desired_state = ?`)
+	query.WriteString(`UPDATE ext_cpa_lease_slots SET desired_state = ?, lease_expires_at_ms = 0, suppressed = 0, suppressed_reason = '', updated_at_ms = ? WHERE server_id = ? AND desired_state = ?`)
 	args = append(args, LeaseStateRevoked, nowMS, serverID, LeaseStateActive)
 	if source != "" {
 		query.WriteString(` AND source = ?`)
@@ -1235,6 +1949,17 @@ func (r *Repository) MarkOutboxStatus(
 	}
 	if nowMS == 0 {
 		nowMS = nowMillis()
+	}
+	if status == OutboxStatusPending {
+		// Never resurrect an already-cancelled, dead, or acked outbox entry back to pending.
+		_, err := r.db.ExecContext(ctx,
+			`UPDATE ext_cpa_lease_outbox
+			 SET status = ?, attempts = ?, last_error = ?, next_retry_at_ms = ?, acked_at_ms = ?, updated_at_ms = ?
+			 WHERE server_id = ? AND boot_id = ? AND slot_id = ? AND writer_epoch = ? AND revision = ? AND status = ?`,
+			status, attempts, lastError, nextRetryAtMS, ackedAtMS, nowMS,
+			serverID, bootID, slotID, int64(writerEpoch), int64(revision), OutboxStatusPending,
+		)
+		return err
 	}
 	_, err := r.db.ExecContext(ctx,
 		`UPDATE ext_cpa_lease_outbox
@@ -1348,6 +2073,14 @@ func (r *Repository) ListAuditEvents(ctx context.Context, serverID string, limit
 		out = append(out, rec)
 	}
 	return out, rows.Err()
+}
+
+func normalizeWindowModelScope(scope string) string {
+	s := strings.TrimSpace(scope)
+	if s == "" || s == "*" || s == DefaultModelScope {
+		return "*"
+	}
+	return s
 }
 
 func defaultString(val, fallback string) string {

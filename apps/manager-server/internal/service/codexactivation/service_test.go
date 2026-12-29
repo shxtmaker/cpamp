@@ -835,14 +835,19 @@ func TestPlanAllowlistSparkScopeAndSchedulerQuietHoursLifecycle(t *testing.T) {
 				planMu.Lock()
 				pt := currentPlan
 				planMu.Unlock()
+				mainFiveHour := cpaext.QuotaMetricDTO{Key: "window.5h", Kind: "window", Period: "5h", ModelScope: "codex_main", UsedPercent: f64p(0)}
+				if diagPosts.Load() > 0 {
+					// After diagnostic activation succeeds, post-activation verification observes the locked 5h window.
+					mainFiveHour.ResetAtMS = i64p(baseNow.Add(5 * time.Hour).UnixMilli())
+				}
 				return jsonResp(http.StatusOK, cpaext.QuotaReadResponseDTO{
 					Status:   "ok",
 					Complete: true,
 					Metadata: map[string]any{"plan_type": pt},
 					Metrics: []cpaext.QuotaMetricDTO{
-						// Spark 子窗口 80% 必须被忽略，不干扰主 5h 0% 未激活识别。
+						// Spark 80% subwindow must be ignored and must not interfere with main 5h unactivated detection.
 						{Key: "spark.5h", Kind: "window", Period: "5h", ModelScope: "spark", UsedPercent: f64p(80), ResetAtMS: i64p(baseNow.Add(3 * time.Hour).UnixMilli())},
-						{Key: "window.5h", Kind: "window", Period: "5h", ModelScope: "codex_main", UsedPercent: f64p(0)},
+						mainFiveHour,
 						{Key: "window.7d", Kind: "window", Period: "7d", ModelScope: "codex_main", UsedPercent: f64p(15)},
 					},
 				}), nil
@@ -1172,6 +1177,571 @@ func TestCrashOrphanedDispatchingReconcileAndHTTPStatusErrors(t *testing.T) {
 		gotMode := spy.requests[0].Entries[0].Observation.InventoryMode
 		if gotMode != "complete" {
 			t.Fatalf("InventoryMode = %q, want complete when CPA quota-read returns status=completed & Complete=true", gotMode)
+		}
+	})
+}
+
+func TestHasValidConfirmedFiveHourWindowStrictValidator(t *testing.T) {
+	baseNow := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	createdAtMS := baseNow.UnixMilli()
+	nowMS := baseNow.Add(30 * time.Second).UnixMilli()
+	expectedReset := createdAtMS + fiveHourMillis
+
+	cases := []struct {
+		name   string
+		parsed parsedCodexQuota
+		want   bool
+	}{
+		{
+			name:   "missing_five_hour_window",
+			parsed: parsedCodexQuota{},
+			want:   false,
+		},
+		{
+			name: "missing_reset_at_ms",
+			parsed: parsedCodexQuota{
+				FiveHour: &cpaext.QuotaMetricDTO{Key: "window.5h", Period: "5h", UsedPercent: f64p(0)},
+			},
+			want: false,
+		},
+		{
+			name: "missing_used_percent",
+			parsed: parsedCodexQuota{
+				FiveHour: &cpaext.QuotaMetricDTO{Key: "window.5h", Period: "5h", ResetAtMS: i64p(expectedReset)},
+			},
+			want: false,
+		},
+		{
+			name: "expired_reset_at_equal_now",
+			parsed: parsedCodexQuota{
+				FiveHour: &cpaext.QuotaMetricDTO{Key: "window.5h", Period: "5h", UsedPercent: f64p(1), ResetAtMS: i64p(nowMS)},
+			},
+			want: false,
+		},
+		{
+			name: "expired_reset_at_in_past",
+			parsed: parsedCodexQuota{
+				FiveHour: &cpaext.QuotaMetricDTO{Key: "window.5h", Period: "5h", UsedPercent: f64p(5), ResetAtMS: i64p(nowMS - 60_000)},
+			},
+			want: false,
+		},
+		{
+			name: "zero_usage_reset_outside_anchor_tolerance",
+			parsed: parsedCodexQuota{
+				FiveHour: &cpaext.QuotaMetricDTO{Key: "window.5h", Period: "5h", UsedPercent: f64p(0), ResetAtMS: i64p(expectedReset + anchorMatchToleranceMS + 1_000)},
+			},
+			want: false,
+		},
+		{
+			name: "valid_zero_usage_exact_anchor",
+			parsed: parsedCodexQuota{
+				FiveHour: &cpaext.QuotaMetricDTO{Key: "window.5h", Period: "5h", UsedPercent: f64p(0), ResetAtMS: i64p(expectedReset)},
+			},
+			want: true,
+		},
+		{
+			name: "valid_zero_usage_within_anchor_tolerance",
+			parsed: parsedCodexQuota{
+				FiveHour: &cpaext.QuotaMetricDTO{Key: "window.5h", Period: "5h", UsedPercent: f64p(0), ResetAtMS: i64p(expectedReset + 90_000)},
+			},
+			want: true,
+		},
+		{
+			name: "valid_nonzero_usage_future_reset",
+			parsed: parsedCodexQuota{
+				FiveHour: &cpaext.QuotaMetricDTO{Key: "window.5h", Period: "5h", UsedPercent: f64p(1.5), ResetAtMS: i64p(nowMS + 3*int64(time.Hour/time.Millisecond))},
+			},
+			want: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hasValidConfirmedFiveHourWindow(tc.parsed, createdAtMS, nowMS); got != tc.want {
+				t.Fatalf("hasValidConfirmedFiveHourWindow(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestActivationVerificationSeparatesDiagnosticSuccessFromWindowConfirmation migrates
+// and expands evidence/activation_test.go (F05): verification failures (503/timeout,
+// missing 5h window, expired ResetAtMS) must keep ActivationStatusUncertain with the
+// original run_id in the read-only reconciliation queue without writing a fake
+// WindowStateActiveConfirmedZero, and subsequent read-only reconciliation must confirm
+// exactly once with total diagnostic POST count == 1.
+func TestActivationVerificationSeparatesDiagnosticSuccessFromWindowConfirmation(t *testing.T) {
+	ctx := context.Background()
+	baseNow := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	target := cpaext.RoutingTargetDTO{
+		TargetID:    "auth-f05-1",
+		TargetKind:  "auth",
+		Provider:    "codex",
+		DisplayName: "review.json",
+		AuthIndex:   "idx-f05-1",
+		BindingRev:  "rev-f05-1",
+		Available:   true,
+	}
+
+	precheckResp := func(now time.Time) cpaext.ManagementResponse {
+		return jsonResp(http.StatusOK, cpaext.QuotaReadResponseDTO{
+			Status:           "ok",
+			Complete:         true,
+			ObservedAtUnixMS: now.UnixMilli(),
+			Metadata:         map[string]any{"plan_type": "plus", "workspace_id": "ws-f05", "email": "demo@example.com"},
+			Metrics: []cpaext.QuotaMetricDTO{
+				{Key: "window.5h", Kind: "window", Period: "5h", UsedPercent: f64p(0)},
+				{Key: "window.7d", Kind: "window", Period: "7d", UsedPercent: f64p(12), ResetAtMS: i64p(now.Add(7 * 24 * time.Hour).UnixMilli())},
+			},
+		})
+	}
+
+	type unconfirmedCase struct {
+		name               string
+		verifyFailure      func(now time.Time) (cpaext.ManagementResponse, error)
+		reconcileEvidence  func(now time.Time, created time.Time) cpaext.ManagementResponse
+		reconcileVia       string // "reconcile_only" | "manual_retry" | "scheduler_tick"
+		wantWindowState    string
+		wantConfirmedReset func(created time.Time) int64
+	}
+
+	cases := []unconfirmedCase{
+		{
+			name: "QuotaHTTP503_StaysUncertainThenReconcilesValidNonZero",
+			verifyFailure: func(_ time.Time) (cpaext.ManagementResponse, error) {
+				return jsonResp(http.StatusServiceUnavailable, nil), nil
+			},
+			reconcileEvidence: func(now time.Time, created time.Time) cpaext.ManagementResponse {
+				return jsonResp(http.StatusOK, cpaext.QuotaReadResponseDTO{
+					Status:           "ok",
+					Complete:         true,
+					ObservedAtUnixMS: now.UnixMilli(),
+					Metadata:         map[string]any{"plan_type": "plus", "workspace_id": "ws-f05", "email": "demo@example.com"},
+					Metrics: []cpaext.QuotaMetricDTO{
+						{Key: "window.5h", Kind: "window", Period: "5h", UsedPercent: f64p(2.5), ResetAtMS: i64p(created.Add(5 * time.Hour).UnixMilli())},
+						{Key: "window.7d", Kind: "window", Period: "7d", UsedPercent: f64p(12), ResetAtMS: i64p(created.Add(7 * 24 * time.Hour).UnixMilli())},
+					},
+				})
+			},
+			reconcileVia:       "reconcile_only",
+			wantWindowState:    codexcontract.WindowStateActiveInProgress,
+			wantConfirmedReset: func(created time.Time) int64 { return created.Add(5 * time.Hour).UnixMilli() },
+		},
+		{
+			name: "QuotaTimeout_StaysUncertainThenReconcilesValidZeroUsage",
+			verifyFailure: func(_ time.Time) (cpaext.ManagementResponse, error) {
+				return cpaext.ManagementResponse{}, context.DeadlineExceeded
+			},
+			reconcileEvidence: func(now time.Time, created time.Time) cpaext.ManagementResponse {
+				return jsonResp(http.StatusOK, cpaext.QuotaReadResponseDTO{
+					Status:           "ok",
+					Complete:         true,
+					ObservedAtUnixMS: now.UnixMilli(),
+					Metadata:         map[string]any{"plan_type": "plus", "workspace_id": "ws-f05", "email": "demo@example.com"},
+					Metrics: []cpaext.QuotaMetricDTO{
+						{Key: "window.5h", Kind: "window", Period: "5h", UsedPercent: f64p(0), ResetAtMS: i64p(created.Add(5*time.Hour + 30*time.Second).UnixMilli())},
+						{Key: "window.7d", Kind: "window", Period: "7d", UsedPercent: f64p(12), ResetAtMS: i64p(created.Add(7 * 24 * time.Hour).UnixMilli())},
+					},
+				})
+			},
+			reconcileVia:       "manual_retry",
+			wantWindowState:    codexcontract.WindowStateActiveConfirmedZero,
+			wantConfirmedReset: func(created time.Time) int64 { return created.Add(5*time.Hour + 30*time.Second).UnixMilli() },
+		},
+		{
+			name: "MissingFiveHourWindow_StaysUncertainThenReconcilesViaScheduler",
+			verifyFailure: func(now time.Time) (cpaext.ManagementResponse, error) {
+				return jsonResp(http.StatusOK, cpaext.QuotaReadResponseDTO{
+					Status:           "ok",
+					Complete:         true,
+					ObservedAtUnixMS: now.UnixMilli(),
+					Metadata:         map[string]any{"plan_type": "plus", "workspace_id": "ws-f05", "email": "demo@example.com"},
+					Metrics: []cpaext.QuotaMetricDTO{
+						{Key: "window.7d", Kind: "window", Period: "7d", UsedPercent: f64p(12), ResetAtMS: i64p(now.Add(7 * 24 * time.Hour).UnixMilli())},
+					},
+				}), nil
+			},
+			reconcileEvidence: func(now time.Time, created time.Time) cpaext.ManagementResponse {
+				return jsonResp(http.StatusOK, cpaext.QuotaReadResponseDTO{
+					Status:           "ok",
+					Complete:         true,
+					ObservedAtUnixMS: now.UnixMilli(),
+					Metadata:         map[string]any{"plan_type": "plus", "workspace_id": "ws-f05", "email": "demo@example.com"},
+					Metrics: []cpaext.QuotaMetricDTO{
+						{Key: "window.5h", Kind: "window", Period: "5h", UsedPercent: f64p(1), ResetAtMS: i64p(created.Add(5 * time.Hour).UnixMilli())},
+						{Key: "window.7d", Kind: "window", Period: "7d", UsedPercent: f64p(12), ResetAtMS: i64p(created.Add(7 * 24 * time.Hour).UnixMilli())},
+					},
+				})
+			},
+			reconcileVia:       "scheduler_tick",
+			wantWindowState:    codexcontract.WindowStateActiveInProgress,
+			wantConfirmedReset: func(created time.Time) int64 { return created.Add(5 * time.Hour).UnixMilli() },
+		},
+		{
+			name: "ExpiredResetAtMS_StaysUncertainThenReconcilesOnce",
+			verifyFailure: func(now time.Time) (cpaext.ManagementResponse, error) {
+				return jsonResp(http.StatusOK, cpaext.QuotaReadResponseDTO{
+					Status:           "ok",
+					Complete:         true,
+					ObservedAtUnixMS: now.UnixMilli(),
+					Metadata:         map[string]any{"plan_type": "plus", "workspace_id": "ws-f05", "email": "demo@example.com"},
+					Metrics: []cpaext.QuotaMetricDTO{
+						{Key: "window.5h", Kind: "window", Period: "5h", UsedPercent: f64p(1), ResetAtMS: i64p(now.Add(-5 * time.Minute).UnixMilli())},
+						{Key: "window.7d", Kind: "window", Period: "7d", UsedPercent: f64p(12), ResetAtMS: i64p(now.Add(7 * 24 * time.Hour).UnixMilli())},
+					},
+				}), nil
+			},
+			reconcileEvidence: func(now time.Time, created time.Time) cpaext.ManagementResponse {
+				return jsonResp(http.StatusOK, cpaext.QuotaReadResponseDTO{
+					Status:           "ok",
+					Complete:         true,
+					ObservedAtUnixMS: now.UnixMilli(),
+					Metadata:         map[string]any{"plan_type": "plus", "workspace_id": "ws-f05", "email": "demo@example.com"},
+					Metrics: []cpaext.QuotaMetricDTO{
+						{Key: "window.5h", Kind: "window", Period: "5h", UsedPercent: f64p(0), ResetAtMS: i64p(created.Add(5 * time.Hour).UnixMilli())},
+						{Key: "window.7d", Kind: "window", Period: "7d", UsedPercent: f64p(12), ResetAtMS: i64p(created.Add(7 * 24 * time.Hour).UnixMilli())},
+					},
+				})
+			},
+			reconcileVia:       "reconcile_only",
+			wantWindowState:    codexcontract.WindowStateActiveConfirmedZero,
+			wantConfirmedReset: func(created time.Time) int64 { return created.Add(5 * time.Hour).UnixMilli() },
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := newFakeClock(baseNow)
+			repo := newTestExtCodexRepo(t, true)
+			spy := &spyQuotaWriter{}
+			var quotaReads, diagPosts atomic.Int32
+			var allowConfirm atomic.Bool
+
+			auth := newDefaultFakeAuthority(func(_ context.Context, req cpaext.ManagementRequest) (cpaext.ManagementResponse, error) {
+				switch {
+				case req.Path == cpaRoutingTargetsPath:
+					return codexTargetsResp(target), nil
+				case req.Path == cpaQuotaReadPath:
+					n := quotaReads.Add(1)
+					if n == 1 {
+						return precheckResp(clk.Now()), nil
+					}
+					if !allowConfirm.Load() {
+						return tc.verifyFailure(clk.Now())
+					}
+					return tc.reconcileEvidence(clk.Now(), baseNow), nil
+				case req.Path == cpaDiagnosticRunsPath && req.Method == http.MethodPost:
+					diagPosts.Add(1)
+					var d cpaext.DiagnosticRunRequestDTO
+					_ = json.Unmarshal(req.Body, &d)
+					return jsonResp(http.StatusOK, cpaext.DiagnosticRunResponseDTO{
+						ID:              d.RunID,
+						RunID:           d.RunID,
+						StepID:          d.StepID,
+						Status:          cpaext.DiagnosticStatusSucceeded,
+						InnerHTTPStatus: 200,
+					}), nil
+				}
+				return jsonResp(http.StatusNotFound, nil), nil
+			})
+
+			svc := New(Config{Authority: auth, Store: repo, QuotaWriter: spy, Now: clk.Now, Sleep: clk.Sleep})
+			enableActivationSettings(t, svc)
+
+			// Step 1: Trigger activation; diagnostic succeeds but verification fails/is invalid.
+			res, err := svc.TriggerManual(ctx, codexcontract.ActivationTriggerRequest{AccountIDs: []string{target.TargetID}}, "sess")
+			if err != nil || len(res.Results) != 1 {
+				t.Fatalf("TriggerManual failed: res=%#v err=%v", res, err)
+			}
+			got := res.Results[0]
+			if got.Status != codexcontract.ActivationStatusUncertain {
+				t.Fatalf("status = %q, want %q when verification fails", got.Status, codexcontract.ActivationStatusUncertain)
+			}
+			if got.WindowState == codexcontract.WindowStateActiveConfirmedZero {
+				t.Fatalf("must never write fake WindowStateActiveConfirmedZero on unconfirmed verification")
+			}
+			if got.ConfirmedResetAtMS != 0 {
+				t.Fatalf("confirmed_reset_at_ms = %d, want 0 while unconfirmed", got.ConfirmedResetAtMS)
+			}
+			if got.SkipReason != taskStepStatusDiagnosticSucceeded {
+				t.Fatalf("skip_reason = %q, want %q to separate diagnostic success from confirmation", got.SkipReason, taskStepStatusDiagnosticSucceeded)
+			}
+			origRunID := got.RunID
+			if origRunID == "" {
+				t.Fatalf("expected original run_id to be retained on uncertain log")
+			}
+			if diagPosts.Load() != 1 || quotaReads.Load() != 2 {
+				t.Fatalf("diagPosts=%d quotaReads=%d, want 1 / 2", diagPosts.Load(), quotaReads.Load())
+			}
+
+			// Diagnostic step record must separately record diagnostic_succeeded.
+			step, _, sErr := repo.GetTaskStep(ctx, "srv-codex-1", origRunID, got.StepID)
+			if sErr != nil || step.Status != taskStepStatusDiagnosticSucceeded {
+				t.Fatalf("task step = %#v err=%v, want status=%q", step, sErr, taskStepStatusDiagnosticSucceeded)
+			}
+
+			// Pending reconciliation queue must contain the uncertain record; account anchor must not be faked.
+			pending, _, pErr := repo.ListUncertainActivationLogs(ctx, "srv-codex-1", 10)
+			if pErr != nil || len(pending) != 1 || pending[0].RunID != origRunID {
+				t.Fatalf("pending uncertain logs = %#v err=%v, want 1 item with run_id=%q", pending, pErr, origRunID)
+			}
+			pol, _, _ := repo.GetAccountPolicy(ctx, "srv-codex-1", target.TargetID)
+			if pol.LastConfirmedResetAtMS != 0 || pol.LastWindowState == codexcontract.WindowStateActiveConfirmedZero {
+				t.Fatalf("account policy must not record fake confirmed zero anchor: %#v", pol)
+			}
+			if len(spy.requests) != 0 {
+				t.Fatalf("must not write confirmed quota snapshot before 5h window is verified, got %d", len(spy.requests))
+			}
+
+			// Step 2: Reconcile while verification still fails -> must remain uncertain and never re-POST.
+			clk.Advance(30 * time.Second)
+			stillPending, err := svc.TriggerManual(ctx, codexcontract.ActivationTriggerRequest{ReconcileOnly: true}, "sess")
+			if err != nil || len(stillPending.Results) != 1 || stillPending.Results[0].Status != codexcontract.ActivationStatusUncertain {
+				t.Fatalf("reconcile while still unverified = (%#v, %v), want uncertain", stillPending, err)
+			}
+			if diagPosts.Load() != 1 {
+				t.Fatalf("reconcile MUST NOT re-POST diagnostic; diagPosts=%d", diagPosts.Load())
+			}
+
+			// Step 3: Valid 5h window evidence arrives -> read-only reconciliation confirms once.
+			allowConfirm.Store(true)
+			clk.Advance(30 * time.Second)
+			switch tc.reconcileVia {
+			case "reconcile_only":
+				recRes, recErr := svc.TriggerManual(ctx, codexcontract.ActivationTriggerRequest{ReconcileOnly: true}, "sess")
+				if recErr != nil || len(recRes.Results) != 1 {
+					t.Fatalf("reconcile_only failed: res=%#v err=%v", recRes, recErr)
+				}
+			case "manual_retry":
+				recRes, recErr := svc.TriggerManual(ctx, codexcontract.ActivationTriggerRequest{AccountIDs: []string{target.TargetID}}, "sess")
+				if recErr != nil || len(recRes.Results) != 1 {
+					t.Fatalf("manual_retry failed: res=%#v err=%v", recRes, recErr)
+				}
+			case "scheduler_tick":
+				svc.RunSchedulerTick(ctx)
+			}
+
+			if diagPosts.Load() != 1 {
+				t.Fatalf("total diagnostic POST count = %d, want exactly 1", diagPosts.Load())
+			}
+			pendingAfter, _, err := repo.ListUncertainActivationLogs(ctx, "srv-codex-1", 10)
+			if err != nil || len(pendingAfter) != 0 {
+				t.Fatalf("pending uncertain logs after confirmation = %#v err=%v, want 0", pendingAfter, err)
+			}
+			logs, _, err := repo.ListActivationLogs(ctx, "srv-codex-1", target.TargetID, 10)
+			if err != nil || len(logs) != 1 {
+				t.Fatalf("activation logs = %#v err=%v, want 1", logs, err)
+			}
+			confirmed := logs[0]
+			wantReset := tc.wantConfirmedReset(baseNow)
+			if confirmed.Status != codexcontract.ActivationStatusConfirmed ||
+				confirmed.RunID != origRunID ||
+				confirmed.WindowState != tc.wantWindowState ||
+				confirmed.ConfirmedResetAtMS != wantReset ||
+				confirmed.ErrorCode != "" ||
+				confirmed.SkipReason != "" {
+				t.Fatalf("confirmed log mismatch: %#v (want state=%q reset=%d)", confirmed, tc.wantWindowState, wantReset)
+			}
+			polAfter, _, _ := repo.GetAccountPolicy(ctx, "srv-codex-1", target.TargetID)
+			if polAfter.LastConfirmedResetAtMS != wantReset || polAfter.LastWindowState != tc.wantWindowState {
+				t.Fatalf("account policy after confirmation = %#v, want reset=%d state=%q", polAfter, wantReset, tc.wantWindowState)
+			}
+			if len(spy.requests) != 1 {
+				t.Fatalf("quotasnapshot write count = %d, want 1", len(spy.requests))
+			}
+
+			// Step 4: Subsequent reconcile_only is a no-op (confirmed only once, still 1 POST).
+			clk.Advance(30 * time.Second)
+			noopRes, err := svc.TriggerManual(ctx, codexcontract.ActivationTriggerRequest{ReconcileOnly: true}, "sess")
+			if err != nil || len(noopRes.Results) != 0 || len(spy.requests) != 1 || diagPosts.Load() != 1 {
+				t.Fatalf("second reconcile must be a no-op: res=%#v writes=%d posts=%d err=%v", noopRes, len(spy.requests), diagPosts.Load(), err)
+			}
+		})
+	}
+
+	t.Run("ValidNonZeroAndValidZeroUsageConfirmImmediately", func(t *testing.T) {
+		for _, sub := range []struct {
+			name      string
+			used      float64
+			wantState string
+		}{
+			{name: "valid_nonzero_usage", used: 3.0, wantState: codexcontract.WindowStateActiveInProgress},
+			{name: "valid_zero_usage", used: 0.0, wantState: codexcontract.WindowStateActiveConfirmedZero},
+		} {
+			t.Run(sub.name, func(t *testing.T) {
+				clk := newFakeClock(baseNow)
+				repo := newTestExtCodexRepo(t, true)
+				spy := &spyQuotaWriter{}
+				var quotaReads, diagPosts atomic.Int32
+				wantReset := baseNow.Add(5 * time.Hour).UnixMilli()
+
+				auth := newDefaultFakeAuthority(func(_ context.Context, req cpaext.ManagementRequest) (cpaext.ManagementResponse, error) {
+					switch req.Path {
+					case cpaRoutingTargetsPath:
+						return codexTargetsResp(target), nil
+					case cpaQuotaReadPath:
+						if quotaReads.Add(1) == 1 {
+							return precheckResp(clk.Now()), nil
+						}
+						return jsonResp(http.StatusOK, cpaext.QuotaReadResponseDTO{
+							Status:           "ok",
+							Complete:         true,
+							ObservedAtUnixMS: clk.Now().UnixMilli(),
+							Metadata:         map[string]any{"plan_type": "plus", "workspace_id": "ws-f05"},
+							Metrics: []cpaext.QuotaMetricDTO{
+								{Key: "window.5h", Kind: "window", Period: "5h", UsedPercent: f64p(sub.used), ResetAtMS: i64p(wantReset)},
+								{Key: "window.7d", Kind: "window", Period: "7d", UsedPercent: f64p(12), ResetAtMS: i64p(baseNow.Add(7 * 24 * time.Hour).UnixMilli())},
+							},
+						}), nil
+					case cpaDiagnosticRunsPath:
+						diagPosts.Add(1)
+						var d cpaext.DiagnosticRunRequestDTO
+						_ = json.Unmarshal(req.Body, &d)
+						return jsonResp(http.StatusOK, cpaext.DiagnosticRunResponseDTO{
+							ID: d.RunID, RunID: d.RunID, StepID: d.StepID,
+							Status: cpaext.DiagnosticStatusSucceeded, InnerHTTPStatus: 200,
+						}), nil
+					}
+					return jsonResp(http.StatusNotFound, nil), nil
+				})
+
+				svc := New(Config{Authority: auth, Store: repo, QuotaWriter: spy, Now: clk.Now, Sleep: clk.Sleep})
+				enableActivationSettings(t, svc)
+
+				res, err := svc.TriggerManual(ctx, codexcontract.ActivationTriggerRequest{AccountIDs: []string{target.TargetID}}, "sess")
+				if err != nil || len(res.Results) != 1 {
+					t.Fatalf("TriggerManual failed: res=%#v err=%v", res, err)
+				}
+				got := res.Results[0]
+				if got.Status != codexcontract.ActivationStatusConfirmed || got.WindowState != sub.wantState || got.ConfirmedResetAtMS != wantReset {
+					t.Fatalf("got=%#v, want confirmed state=%q reset=%d", got, sub.wantState, wantReset)
+				}
+				step, _, sErr := repo.GetTaskStep(ctx, "srv-codex-1", got.RunID, got.StepID)
+				if sErr != nil || step.Status != taskStepStatusDiagnosticSucceeded {
+					t.Fatalf("step = %#v err=%v, want status=%q", step, sErr, taskStepStatusDiagnosticSucceeded)
+				}
+				pending, _, _ := repo.ListUncertainActivationLogs(ctx, "srv-codex-1", 10)
+				if len(pending) != 0 || diagPosts.Load() != 1 || len(spy.requests) != 1 {
+					t.Fatalf("pending=%d posts=%d writes=%d, want 0/1/1", len(pending), diagPosts.Load(), len(spy.requests))
+				}
+			})
+		}
+	})
+
+	t.Run("Reconcile404FallbackUsesSharedStrictValidator", func(t *testing.T) {
+		clk := newFakeClock(baseNow)
+		repo := newTestExtCodexRepo(t, true)
+		spy := &spyQuotaWriter{}
+		var diagPosts atomic.Int32
+		var stage atomic.Int32
+
+		// Seed an uncertain dispatch whose CPA diagnostic run disappeared (404 after restart).
+		claimRes, err := repo.ClaimActivationDispatch(ctx, codexcontract.ClaimActivationDispatchInput{
+			Log: codexcontract.ActivationLog{
+				LogID:         "act-404-fallback",
+				ServerID:      "srv-codex-1",
+				BillingDomain: "codex",
+				AccountID:     target.TargetID,
+				WorkspaceID:   "ws-f05",
+				WindowScope:   "5h",
+				CycleBucket:   "5h:404",
+				DedupeKey:     "codex|auth-f05-1|ws-f05|5h|5h:404",
+				RunID:         "actrun_404_orig",
+				StepID:        "activate",
+				TriggerSource: "manual",
+				WindowState:   codexcontract.WindowStateUnactivatedReady,
+				CreatedAtMS:   baseNow.UnixMilli(),
+				UpdatedAtMS:   baseNow.UnixMilli(),
+			},
+			DailyBucket: "2026-12-28",
+			DailyLimit:  2,
+		})
+		if err != nil || !claimRes.Claimed {
+			t.Fatalf("seed claim: res=%#v err=%v", claimRes, err)
+		}
+		seeded := claimRes.ExistingLog
+		_ = seeded
+		logEntry := codexcontract.ActivationLog{
+			LogID:       "act-404-fallback",
+			RunID:       "actrun_404_orig",
+			StepID:      "activate",
+			WindowState: codexcontract.WindowStateUnknown,
+			Status:      codexcontract.ActivationStatusUncertain,
+			ErrorCode:   "dispatch_uncertain",
+			UpdatedAtMS: baseNow.UnixMilli(),
+		}
+		if err := repo.UpdateActivationLog(ctx, logEntry); err != nil {
+			t.Fatalf("mark uncertain: %v", err)
+		}
+
+		wantReset := baseNow.Add(5 * time.Hour).UnixMilli()
+		auth := newDefaultFakeAuthority(func(_ context.Context, req cpaext.ManagementRequest) (cpaext.ManagementResponse, error) {
+			switch {
+			case req.Path == cpaRoutingTargetsPath:
+				return codexTargetsResp(target), nil
+			case req.Path == cpaDiagnosticRunsPath && req.Method == http.MethodPost:
+				diagPosts.Add(1)
+				return jsonResp(http.StatusOK, nil), nil
+			case strings.HasPrefix(req.Path, cpaDiagnosticRunsPath+"/") && req.Method == http.MethodGet:
+				return jsonResp(http.StatusNotFound, nil), nil
+			case req.Path == cpaQuotaReadPath:
+				switch stage.Load() {
+				case 0:
+					// Expired reset_at_ms -> must stay uncertain.
+					return jsonResp(http.StatusOK, cpaext.QuotaReadResponseDTO{
+						Status: "ok", Complete: true, ObservedAtUnixMS: clk.Now().UnixMilli(),
+						Metadata: map[string]any{"plan_type": "plus", "workspace_id": "ws-f05"},
+						Metrics: []cpaext.QuotaMetricDTO{
+							{Key: "window.5h", Kind: "window", Period: "5h", UsedPercent: f64p(1), ResetAtMS: i64p(clk.Now().Add(-time.Minute).UnixMilli())},
+						},
+					}), nil
+				case 1:
+					// Missing UsedPercent -> must stay uncertain.
+					return jsonResp(http.StatusOK, cpaext.QuotaReadResponseDTO{
+						Status: "ok", Complete: true, ObservedAtUnixMS: clk.Now().UnixMilli(),
+						Metadata: map[string]any{"plan_type": "plus", "workspace_id": "ws-f05"},
+						Metrics: []cpaext.QuotaMetricDTO{
+							{Key: "window.5h", Kind: "window", Period: "5h", ResetAtMS: i64p(wantReset)},
+						},
+					}), nil
+				default:
+					// Valid zero usage matching createdAtMS + 5h -> confirms once.
+					return jsonResp(http.StatusOK, cpaext.QuotaReadResponseDTO{
+						Status: "ok", Complete: true, ObservedAtUnixMS: clk.Now().UnixMilli(),
+						Metadata: map[string]any{"plan_type": "plus", "workspace_id": "ws-f05"},
+						Metrics: []cpaext.QuotaMetricDTO{
+							{Key: "window.5h", Kind: "window", Period: "5h", UsedPercent: f64p(0), ResetAtMS: i64p(wantReset)},
+						},
+					}), nil
+				}
+			}
+			return jsonResp(http.StatusNotFound, nil), nil
+		})
+
+		svc := New(Config{Authority: auth, Store: repo, QuotaWriter: spy, Now: clk.Now, Sleep: clk.Sleep})
+		enableActivationSettings(t, svc)
+
+		clk.Advance(1 * time.Minute)
+		r0, err := svc.TriggerManual(ctx, codexcontract.ActivationTriggerRequest{ReconcileOnly: true}, "sess")
+		if err != nil || len(r0.Results) != 1 || r0.Results[0].Status != codexcontract.ActivationStatusUncertain {
+			t.Fatalf("expired 404 fallback = (%#v, %v), want uncertain", r0, err)
+		}
+
+		stage.Store(1)
+		clk.Advance(1 * time.Minute)
+		r1, err := svc.TriggerManual(ctx, codexcontract.ActivationTriggerRequest{ReconcileOnly: true}, "sess")
+		if err != nil || len(r1.Results) != 1 || r1.Results[0].Status != codexcontract.ActivationStatusUncertain {
+			t.Fatalf("missing used_percent 404 fallback = (%#v, %v), want uncertain", r1, err)
+		}
+
+		stage.Store(2)
+		clk.Advance(1 * time.Minute)
+		r2, err := svc.TriggerManual(ctx, codexcontract.ActivationTriggerRequest{ReconcileOnly: true}, "sess")
+		if err != nil || len(r2.Results) != 1 || r2.Results[0].Status != codexcontract.ActivationStatusConfirmed || r2.Results[0].ConfirmedResetAtMS != wantReset {
+			t.Fatalf("valid 404 fallback = (%#v, %v), want confirmed reset=%d", r2, err, wantReset)
+		}
+		if diagPosts.Load() != 0 || len(spy.requests) != 1 {
+			t.Fatalf("404 fallback must never POST diagnostic and must write snapshot once: posts=%d writes=%d", diagPosts.Load(), len(spy.requests))
 		}
 	})
 }

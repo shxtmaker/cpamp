@@ -435,6 +435,8 @@ func TestSchedulerSingleflightMax4Concurrency5sThrottle429BackoffAndABAGuard(t *
 				ObservedAtUnixMS: clk.Now().UnixMilli(),
 				Metrics:          []cpaext.QuotaMetricDTO{{Key: "balance.CNY", Kind: KindBalance, Currency: "CNY", Remaining: &rem, Status: MetricStatusNormal}},
 			})
+		default:
+			http.NotFound(w, r)
 		}
 	}))
 	defer cpaSrv.Close()
