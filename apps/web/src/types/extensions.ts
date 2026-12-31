@@ -83,6 +83,7 @@ export type ExtensionAllowedAction =
   | 'auto_recover'
   | 'group_write'
   | 'controlled_disable'
+  | 'oauth_write'
   | 'reconcile';
 
 export interface ExtensionCapabilitiesResponse {

@@ -189,24 +189,64 @@ func (h *Handler) proxyControlledCall(
 
 	headers := make(http.Header)
 	headers.Set(cpaext.HeaderClientSession, clientSession)
-	if snap.ConnectionEpoch > 0 {
-		headers.Set(cpaext.HeaderConnectionEpoch, strconv.FormatUint(snap.ConnectionEpoch, 10))
-	}
+	// 严格区分连接代次 0 与未提供：始终透传十进制 connection_epoch（包括 0）。
+	headers.Set(cpaext.HeaderConnectionEpoch, strconv.FormatUint(snap.ConnectionEpoch, 10))
 	if hasBody {
 		headers.Set("Content-Type", "application/json; charset=utf-8")
 	}
-	if requireWrite {
-		// 强制附加来自已核验权威快照的实例标识头，禁止浏览器请求头覆盖。
-		headers = cpaext.SanitizeWriteHeaders(headers, snap.ServerID, snap.BootID)
-	}
 
-	resp, errDo := h.authority.Do(r.Context(), cpaext.ManagementRequest{
-		Method:  method,
-		Path:    cpaPath,
-		Headers: headers,
-		Body:    body,
-	})
+	var (
+		resp  cpaext.ManagementResponse
+		errDo error
+	)
+	if requireWrite {
+		// 所有受控 OAuth 写路径强制通过统一 DoGuardedWrite 门禁：
+		// 在出站前（及 ExternalSavedCredentialGate 锁内）校验写冻结、observe 模式、
+		// CapOAuthExtensionsV1、实例身份、单调连接代次（含 0->1 与 A->B->A），并覆写不可伪造安全头。
+		resp, errDo = cpaext.DoGuardedWrite(r.Context(), h.authority, cpaext.WriteGuardSpec{
+			Action:                  cpaext.ActionOAuthWrite,
+			RequiredCapabilities:    []string{cpaext.CapOAuthExtensionsV1},
+			InstallationID:          snap.InstallationID,
+			ConnectionID:            snap.ConnectionID,
+			ExpectedServerID:        snap.ServerID,
+			ExpectedBootID:          snap.BootID,
+			ExpectedConnectionEpoch: cpaext.Uint64Ptr(snap.ConnectionEpoch),
+			RequirePersisted:        true,
+		}, cpaext.ManagementRequest{
+			Method:  method,
+			Path:    cpaPath,
+			Headers: headers,
+			Body:    body,
+		})
+	} else {
+		resp, errDo = h.authority.Do(r.Context(), cpaext.ManagementRequest{
+			Method:  method,
+			Path:    cpaPath,
+			Headers: headers,
+			Body:    body,
+		})
+	}
 	if errDo != nil {
+		if errors.Is(errDo, cpaext.ErrWriteFrozen) {
+			writeError(w, http.StatusServiceUnavailable, "upgrade_trial_verifying", "controlled OAuth write operations are paused during write freeze or trial hold")
+			return
+		}
+		if errors.Is(errDo, cpaext.ErrWriteModeObserve) {
+			writeError(w, http.StatusConflict, cpaext.ReasonWriteModeObserve, "controlled OAuth write operations are disabled in observe mode")
+			return
+		}
+		if errors.Is(errDo, cpaext.ErrWriteBlockedByPolicy) {
+			writeError(w, http.StatusConflict, "extension_write_disabled", "controlled OAuth write operations are disabled by write policy")
+			return
+		}
+		if errors.Is(errDo, cpaext.ErrGenerationMismatch) || errors.Is(errDo, cpaext.ErrIdentityNotPersisted) || errors.Is(errDo, cpaext.ErrExternalEpochReadFail) {
+			writeError(w, http.StatusConflict, "generation_mismatch", "gateway connection epoch or identity changed before OAuth write")
+			return
+		}
+		if errors.Is(errDo, cpaext.ErrRequiredCapability) {
+			writeError(w, http.StatusNotImplemented, "oauth_extensions_unsupported", "connected CLIProxyAPI does not support /v8/management/extensions/oauth/* (v0 fallback is forbidden)")
+			return
+		}
 		var statusErr *cpaext.ManagementStatusError
 		if errors.As(errDo, &statusErr) && statusErr.StatusCode >= 400 && statusErr.StatusCode < 600 {
 			if len(statusErr.Body) > 0 && json.Valid([]byte(statusErr.Body)) {

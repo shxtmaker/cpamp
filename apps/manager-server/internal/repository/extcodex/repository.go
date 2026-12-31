@@ -123,7 +123,7 @@ func (r *Repository) guardWrite(ctx context.Context) error {
 	return nil
 }
 
-func (r *Repository) withImmediateTx(ctx context.Context, fn func(conn *sql.Conn) error) error {
+func (r *Repository) withImmediateTx(ctx context.Context, fn func(txCtx context.Context, conn *sql.Conn) error) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -155,7 +155,7 @@ func (r *Repository) withImmediateTx(ctx context.Context, fn func(conn *sql.Conn
 	return lastErr
 }
 
-func (r *Repository) execImmediateTxOnce(ctx context.Context, fn func(conn *sql.Conn) error) error {
+func (r *Repository) execImmediateTxOnce(ctx context.Context, fn func(txCtx context.Context, conn *sql.Conn) error) error {
 	conn, err := r.db.Conn(ctx)
 	if err != nil {
 		return err
@@ -171,10 +171,11 @@ func (r *Repository) execImmediateTxOnce(ctx context.Context, fn func(conn *sql.
 			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
 		}
 	}()
-	if err := fn(conn); err != nil {
+	txCtx := sqliteutil.WithTxActive(ctx)
+	if err := fn(txCtx, conn); err != nil {
 		return err
 	}
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+	if _, err := conn.ExecContext(txCtx, `COMMIT`); err != nil {
 		return err
 	}
 	committed = true
@@ -492,12 +493,12 @@ func (r *Repository) ClaimActivationDispatch(ctx context.Context, input codexcon
 	entry.Status = codexcontract.ActivationStatusDispatching
 
 	var res codexcontract.ClaimActivationDispatchResult
-	txErr := r.withImmediateTx(ctx, func(conn *sql.Conn) error {
+	txErr := r.withImmediateTx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
 		// 0. 原子拦截该账号尚未收敛的 dispatching / uncertain 飞行任务，防止跨 5h 墙钟桶边界并发重发新 run_id。
-		if unresolved, uErr := queryUnresolvedActivationLogConn(ctx, conn, entry.ServerID, entry.AccountID); uErr == nil {
+		if unresolved, uErr := queryUnresolvedActivationLogConn(txCtx, conn, entry.ServerID, entry.AccountID); uErr == nil {
 			existingCopy := unresolved
 			var curUsed int
-			_ = conn.QueryRowContext(ctx,
+			_ = conn.QueryRowContext(txCtx,
 				`SELECT used_count FROM ext_cpa_task_budgets
 				 WHERE server_id = ? AND task_kind = 'activation' AND target_id = ? AND bucket_key = ?`,
 				entry.ServerID, entry.AccountID, input.DailyBucket,
@@ -515,7 +516,7 @@ func (r *Repository) ClaimActivationDispatch(ctx context.Context, input codexcon
 
 		// 1. 检查日预算
 		var usedCount, storedLimit int
-		budgetErr := conn.QueryRowContext(ctx,
+		budgetErr := conn.QueryRowContext(txCtx,
 			`SELECT used_count, limit_count FROM ext_cpa_task_budgets
 			 WHERE server_id = ? AND task_kind = 'activation' AND target_id = ? AND bucket_key = ?`,
 			entry.ServerID, entry.AccountID, input.DailyBucket,
@@ -537,7 +538,7 @@ func (r *Repository) ClaimActivationDispatch(ctx context.Context, input codexcon
 		}
 
 		// 2. 写入 status='dispatching' 与非空 dedupe_key，依赖唯一索引防并发重发
-		_, insErr := conn.ExecContext(ctx,
+		_, insErr := conn.ExecContext(txCtx,
 			`INSERT INTO ext_cpa_codex_activation_logs
 			 (log_id, server_id, billing_domain, account_id, workspace_id, window_scope, cycle_bucket,
 			  dedupe_key, run_id, step_id, trigger_source, schedule_mode, window_state, status,
@@ -555,7 +556,7 @@ func (r *Repository) ClaimActivationDispatch(ctx context.Context, input codexcon
 		)
 		if insErr != nil {
 			if isSQLiteUniqueConstraintError(insErr) {
-				existing, findErr := queryActivationLogByDedupeConn(ctx, conn, entry.ServerID, entry.DedupeKey)
+				existing, findErr := queryActivationLogByDedupeConn(txCtx, conn, entry.ServerID, entry.DedupeKey)
 				if findErr != nil && !errors.Is(findErr, sql.ErrNoRows) {
 					return findErr
 				}
@@ -581,7 +582,7 @@ func (r *Repository) ClaimActivationDispatch(ctx context.Context, input codexcon
 		if limitToStore <= 0 {
 			limitToStore = storedLimit
 		}
-		_, budUpsertErr := conn.ExecContext(ctx,
+		_, budUpsertErr := conn.ExecContext(txCtx,
 			`INSERT INTO ext_cpa_task_budgets
 			 (server_id, task_kind, target_id, bucket_key, used_count, limit_count, updated_at_ms)
 			 VALUES (?, 'activation', ?, ?, ?, ?, ?)
@@ -831,9 +832,9 @@ func (r *Repository) ReserveTaskBudget(ctx context.Context, serverID, taskKind, 
 		claimed bool
 		used    int
 	)
-	txErr := r.withImmediateTx(ctx, func(conn *sql.Conn) error {
+	txErr := r.withImmediateTx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
 		var curUsed, curLimit int
-		err := conn.QueryRowContext(ctx,
+		err := conn.QueryRowContext(txCtx,
 			`SELECT used_count, limit_count FROM ext_cpa_task_budgets
 			 WHERE server_id = ? AND task_kind = ? AND target_id = ? AND bucket_key = ?`,
 			serverID, taskKind, targetID, bucketKey,
@@ -851,7 +852,7 @@ func (r *Repository) ReserveTaskBudget(ctx context.Context, serverID, taskKind, 
 			return errExplicitRollback
 		}
 		nextUsed := curUsed + 1
-		_, err = conn.ExecContext(ctx,
+		_, err = conn.ExecContext(txCtx,
 			`INSERT INTO ext_cpa_task_budgets
 			 (server_id, task_kind, target_id, bucket_key, used_count, limit_count, updated_at_ms)
 			 VALUES (?, ?, ?, ?, ?, ?, ?)

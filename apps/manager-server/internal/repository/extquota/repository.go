@@ -13,6 +13,7 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/sqliteutil"
 )
 
 const (
@@ -345,11 +346,11 @@ func (r *Repository) ensureWindowStateTable(ctx context.Context) error {
 	if r.windowStateTableReady.Load() {
 		return nil
 	}
-	if err := r.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		if _, err := conn.ExecContext(ctx, createExtCPAProviderQuotaWindowStatesTable); err != nil {
+	if err := r.withImmediateTx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
+		if _, err := conn.ExecContext(txCtx, createExtCPAProviderQuotaWindowStatesTable); err != nil {
 			return err
 		}
-		if _, err := conn.ExecContext(ctx, createExtCPAProviderQuotaWindowStatesIndex); err != nil {
+		if _, err := conn.ExecContext(txCtx, createExtCPAProviderQuotaWindowStatesIndex); err != nil {
 			return err
 		}
 		return nil
@@ -381,7 +382,7 @@ func (r *Repository) guardWrite(ctx context.Context) error {
 	return r.guardRead(ctx)
 }
 
-func (r *Repository) withImmediateTx(ctx context.Context, fn func(conn *sql.Conn) error) error {
+func (r *Repository) withImmediateTx(ctx context.Context, fn func(txCtx context.Context, conn *sql.Conn) error) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -400,10 +401,11 @@ func (r *Repository) withImmediateTx(ctx context.Context, fn func(conn *sql.Conn
 			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
 		}
 	}()
-	if err := fn(conn); err != nil {
+	txCtx := sqliteutil.WithTxActive(ctx)
+	if err := fn(txCtx, conn); err != nil {
 		return err
 	}
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+	if _, err := conn.ExecContext(txCtx, `COMMIT`); err != nil {
 		return err
 	}
 	committed = true
@@ -630,15 +632,15 @@ func (r *Repository) BumpPolicyRev(ctx context.Context, installationID, connecti
 		nowMS = nowMillis()
 	}
 	var nextRev uint64
-	err := r.withImmediateTx(ctx, func(conn *sql.Conn) error {
+	err := r.withImmediateTx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
 		var cur int64
-		scanErr := conn.QueryRowContext(ctx,
+		scanErr := conn.QueryRowContext(txCtx,
 			`SELECT policy_rev FROM ext_cpa_control_epochs WHERE installation_id = ? AND connection_id = ?`,
 			installationID, connectionID,
 		).Scan(&cur)
 		if errors.Is(scanErr, sql.ErrNoRows) {
 			nextRev = 1
-			_, execErr := conn.ExecContext(ctx,
+			_, execErr := conn.ExecContext(txCtx,
 				`INSERT INTO ext_cpa_control_epochs
 				 (installation_id, connection_id, server_id, boot_id, connection_epoch, policy_rev,
 				  writer_epoch, writer_expires_at_ms, fenced_epoch, reconcile_status, updated_at_ms)
@@ -651,7 +653,7 @@ func (r *Repository) BumpPolicyRev(ctx context.Context, installationID, connecti
 			return scanErr
 		}
 		nextRev = uint64(max(0, cur)) + 1
-		_, execErr := conn.ExecContext(ctx,
+		_, execErr := conn.ExecContext(txCtx,
 			`UPDATE ext_cpa_control_epochs
 			 SET policy_rev = ?, updated_at_ms = ?
 			 WHERE installation_id = ? AND connection_id = ?`,
@@ -845,7 +847,7 @@ func (r *Repository) SaveQuotaConfigAndDisableOthers(
 	var disabledOut []QuotaConfigRecord
 	var totalCancelled int64
 
-	err := r.withImmediateTx(ctx, func(conn *sql.Conn) error {
+	err := r.withImmediateTx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
 		seenDisable := make(map[string]bool, len(disableKeys))
 		for _, dk := range disableKeys {
 			dkKind := strings.TrimSpace(dk.TargetKind)
@@ -868,7 +870,7 @@ func (r *Repository) SaveQuotaConfigAndDisableOthers(
 			var existing QuotaConfigRecord
 			var enabledInt int
 			var policyRev int64
-			scanErr := conn.QueryRowContext(ctx,
+			scanErr := conn.QueryRowContext(txCtx,
 				`SELECT server_id, target_kind, target_id, source, scope_key, enabled, poll_interval_sec,
 				        auto_action, threshold_json, secret_ref_id, custom_endpoint, extra_config_json, policy_rev, updated_at_ms
 				 FROM ext_cpa_provider_quota_configs
@@ -886,7 +888,7 @@ func (r *Repository) SaveQuotaConfigAndDisableOthers(
 				return scanErr
 			}
 
-			if _, err := conn.ExecContext(ctx,
+			if _, err := conn.ExecContext(txCtx,
 				`UPDATE ext_cpa_provider_quota_configs
 				 SET enabled = 0, auto_action = 'none', policy_rev = ?, updated_at_ms = ?
 				 WHERE server_id = ? AND target_kind = ? AND target_id = ? AND source = ? AND scope_key = ?`,
@@ -901,7 +903,7 @@ func (r *Repository) SaveQuotaConfigAndDisableOthers(
 			disabledOut = append(disabledOut, existing)
 		}
 
-		if _, err := conn.ExecContext(ctx,
+		if _, err := conn.ExecContext(txCtx,
 			`INSERT INTO ext_cpa_provider_quota_configs
 			 (server_id, target_kind, target_id, source, scope_key, enabled, poll_interval_sec,
 			  auto_action, threshold_json, secret_ref_id, custom_endpoint, extra_config_json, policy_rev, updated_at_ms)
@@ -931,7 +933,7 @@ func (r *Repository) SaveQuotaConfigAndDisableOthers(
 				continue
 			}
 			seenCancel[normSrc] = true
-			res, err := conn.ExecContext(ctx,
+			res, err := conn.ExecContext(txCtx,
 				`UPDATE ext_cpa_lease_outbox
 				 SET status = ?, last_error = 'source_disabled_or_replaced', next_retry_at_ms = 0, updated_at_ms = ?
 				 WHERE server_id = ? AND status = ? AND op = ?
@@ -1489,10 +1491,10 @@ func (r *Repository) AdvanceLeaseSlotAndEnqueueOutbox(
 
 	var outSlot LeaseSlotRecord
 	var outBox LeaseOutboxRecord
-	err := r.withImmediateTx(ctx, func(conn *sql.Conn) error {
+	err := r.withImmediateTx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
 		var curMaxRev int64
 		var curBootID string
-		scanErr := conn.QueryRowContext(ctx,
+		scanErr := conn.QueryRowContext(txCtx,
 			`SELECT max_revision, boot_id FROM ext_cpa_lease_slots WHERE server_id = ? AND slot_id = ?`,
 			slot.ServerID, slot.SlotID,
 		).Scan(&curMaxRev, &curBootID)
@@ -1520,7 +1522,7 @@ func (r *Repository) AdvanceLeaseSlotAndEnqueueOutbox(
 		}
 
 		// 若同一槽位已有未发出的更旧 pending 条目，将其标记为 cancelled，仅投递最新单调修订。
-		if _, err := conn.ExecContext(ctx,
+		if _, err := conn.ExecContext(txCtx,
 			`UPDATE ext_cpa_lease_outbox
 			 SET status = ?, updated_at_ms = ?
 			 WHERE server_id = ? AND slot_id = ? AND status = ? AND revision < ?`,
@@ -1529,7 +1531,7 @@ func (r *Repository) AdvanceLeaseSlotAndEnqueueOutbox(
 			return err
 		}
 
-		if _, err := conn.ExecContext(ctx,
+		if _, err := conn.ExecContext(txCtx,
 			`INSERT INTO ext_cpa_lease_slots
 			 (server_id, slot_id, boot_id, target_kind, target_id, binding_rev, model_scope,
 			  source, reason, constraint_id, action, desired_state, max_revision, writer_epoch,
@@ -1576,7 +1578,7 @@ func (r *Repository) AdvanceLeaseSlotAndEnqueueOutbox(
 			NextRetryAtMS: nowMS,
 			UpdatedAtMS:   nowMS,
 		}
-		if _, err := conn.ExecContext(ctx,
+		if _, err := conn.ExecContext(txCtx,
 			`INSERT INTO ext_cpa_lease_outbox
 			 (server_id, boot_id, slot_id, writer_epoch, revision, op, payload_json,
 			  status, attempts, last_error, next_retry_at_ms, acked_at_ms, updated_at_ms)
@@ -1693,9 +1695,9 @@ func (r *Repository) AckOutboxAndSyncSlotIfCurrent(
 		nowMS = nowMillis()
 	}
 	slotUpdated := false
-	err := r.withImmediateTx(ctx, func(conn *sql.Conn) error {
+	err := r.withImmediateTx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
 		var curStatus string
-		scanErr := conn.QueryRowContext(ctx,
+		scanErr := conn.QueryRowContext(txCtx,
 			`SELECT status FROM ext_cpa_lease_outbox
 			 WHERE server_id = ? AND boot_id = ? AND slot_id = ? AND writer_epoch = ? AND revision = ?`,
 			item.ServerID, item.BootID, item.SlotID, int64(item.WriterEpoch), int64(item.Revision),
@@ -1711,7 +1713,7 @@ func (r *Repository) AckOutboxAndSyncSlotIfCurrent(
 			return nil
 		}
 
-		resBox, err := conn.ExecContext(ctx,
+		resBox, err := conn.ExecContext(txCtx,
 			`UPDATE ext_cpa_lease_outbox
 			 SET status = ?, attempts = ?, last_error = ?, next_retry_at_ms = 0, acked_at_ms = ?, updated_at_ms = ?
 			 WHERE server_id = ? AND boot_id = ? AND slot_id = ? AND writer_epoch = ? AND revision = ?`,
@@ -1731,7 +1733,7 @@ func (r *Repository) AckOutboxAndSyncSlotIfCurrent(
 			return nil
 		}
 
-		resSlot, err := conn.ExecContext(ctx,
+		resSlot, err := conn.ExecContext(txCtx,
 			`UPDATE ext_cpa_lease_slots
 			 SET desired_state = ?, lease_expires_at_ms = ?, suppressed = ?, suppressed_reason = ?, updated_at_ms = ?
 			 WHERE server_id = ? AND slot_id = ? AND boot_id = ? AND writer_epoch = ? AND max_revision = ? AND desired_state = ?`,
@@ -1881,8 +1883,8 @@ func (r *Repository) CancelStalePendingOutboxPutIfCurrent(
 		nowMS = nowMillis()
 	}
 	cancelled := false
-	err := r.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		res, err := conn.ExecContext(ctx,
+	err := r.withImmediateTx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
+		res, err := conn.ExecContext(txCtx,
 			`UPDATE ext_cpa_lease_outbox
 			 SET status = ?, last_error = ?, next_retry_at_ms = 0, updated_at_ms = ?
 			 WHERE server_id = ? AND boot_id = ? AND slot_id = ? AND writer_epoch = ? AND revision = ?
@@ -1902,7 +1904,7 @@ func (r *Repository) CancelStalePendingOutboxPutIfCurrent(
 			return nil
 		}
 		cancelled = true
-		_, err = conn.ExecContext(ctx,
+		_, err = conn.ExecContext(txCtx,
 			`UPDATE ext_cpa_lease_slots
 			 SET desired_state = ?, lease_expires_at_ms = 0, suppressed = 0, suppressed_reason = '', updated_at_ms = ?
 			 WHERE server_id = ? AND slot_id = ? AND boot_id = ? AND writer_epoch = ? AND max_revision = ? AND desired_state = ?`,

@@ -279,6 +279,23 @@ func TestStage2_ResolveExtensionWritePolicyAndFreshUpgradeFailClosedWiring(t *te
 	if upgCapBody["write_mode"] != string(cpaext.WriteModeObserve) || upgCapBody["writable"] != false || upgCapBody["read_only_reason"] != cpaext.ReasonWriteModeObserve {
 		t.Fatalf("upgrade external default must be observe read-only, got %v", upgCapBody)
 	}
+
+	// 5. 验证 upgrade 外部连接模式下若凭据预检失败（例如连接凭据缺失/被移动），
+	// ResolvePosture 必须直接 fail-closed 报错，绝不回退暴露不同源的 op.Revision！
+	if err := stUpg.SaveManagerConfig(ctx, model.ManagerConfig{
+		CPAConnection: model.ManagerCPAConnectionConfig{
+			CPABaseURL:    "http://127.0.0.1:19999",
+			ManagementKey: extMgmtKey,
+		},
+	}); err != nil {
+		t.Fatalf("SaveManagerConfig(moved target): %v", err)
+	}
+	upgMovedReq := httptest.NewRequest(http.MethodGet, "/upg-s2-console/api/v2/extensions/capabilities", nil)
+	upgMovedRec := httptest.NewRecorder()
+	canonicalUpg.serveExtensions(upgMovedRec, upgMovedReq, model.UpgradeOperation{Stage: model.UpgradeStageComplete}, "capabilities")
+	if upgMovedRec.Code != http.StatusBadGateway {
+		t.Fatalf("upgrade external precheck failure must fail-closed (502), got %d body=%s", upgMovedRec.Code, upgMovedRec.Body.String())
+	}
 }
 
 func newTestUpgradeCanonicalApp(

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/sqliteutil"
 )
 
 const (
@@ -39,8 +40,9 @@ const (
 	ActionAutoRecover ExtAction = "auto_recover"
 	ActionGroupWrite  ExtAction = "group_write"
 
-	// 受控停用（封存撤销）与只读对账显式建模，同样受写冻结、身份与世代校验约束：
+	// 受控停用（封存撤销）、受控 OAuth 写入与只读对账显式建模，同样受写冻结、身份与世代校验约束：
 	ActionControlledDisable ExtAction = "controlled_disable"
+	ActionOAuthWrite        ExtAction = "oauth_write"
 	ActionReconcile         ExtAction = "reconcile"
 )
 
@@ -164,6 +166,10 @@ func (p WritePolicy) AllowsAction(action ExtAction) (bool, string) {
 			return true, ""
 		}
 		return false, ReasonActionNotEnabled
+	case ActionOAuthWrite:
+		// 受控 OAuth 会话/导入由操作员显式发起，在 guarded 模式下放行且受完整身份/代次/冻结门禁约束；
+		// observe 模式下已在上方统一阻断（零远端扩展写请求）。
+		return true, ""
 	case ActionQuotaAuto, ActionProbeAuto, ActionAutoRecover, ActionGroupWrite:
 		if norm.EnabledActions[action] {
 			return true, ""
@@ -200,6 +206,9 @@ func (p WritePolicy) ComputeAllowedActions(
 	if norm.AllowControlledDisable && caps.HasCapability(CapRuntimeLeaseV1) {
 		allowed = append(allowed, string(ActionControlledDisable))
 	}
+	if caps.HasCapability(CapOAuthExtensionsV1) {
+		allowed = append(allowed, string(ActionOAuthWrite))
+	}
 	if norm.EnabledActions[ActionQuotaAuto] && caps.HasCapability(CapQuotaReadV1) && caps.HasCapability(CapRuntimeLeaseV1) {
 		allowed = append(allowed, string(ActionQuotaAuto))
 	}
@@ -221,24 +230,15 @@ func Uint64Ptr(v uint64) *uint64 {
 	return &v
 }
 
-type sqliteTxActiveKey struct{}
-
 // WithSQLiteTxActive 标记当前 ctx 正在持有 SQLite 事务，禁止在其内调用 Authority.Do/DoGuardedWrite
-// 或重入 ExternalSavedCredentialGate 门禁锁。
+// 或重入 ExternalSavedCredentialGate 门禁锁（底层共享 sqliteutil.WithTxActive）。
 func WithSQLiteTxActive(ctx context.Context) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return context.WithValue(ctx, sqliteTxActiveKey{}, true)
+	return sqliteutil.WithTxActive(ctx)
 }
 
 // IsSQLiteTxActive 返回当前 ctx 是否标记为正持有 SQLite 事务。
 func IsSQLiteTxActive(ctx context.Context) bool {
-	if ctx == nil {
-		return false
-	}
-	active, _ := ctx.Value(sqliteTxActiveKey{}).(bool)
-	return active
+	return sqliteutil.IsTxActive(ctx)
 }
 
 // WriteGuardSpec 描述一次严格扩展写操作在发送前必须全部满足的门禁条件。

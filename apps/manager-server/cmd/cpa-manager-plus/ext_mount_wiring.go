@@ -326,15 +326,19 @@ func (u *upgradeCanonicalServer) initExtensions(ctx context.Context, cfg config.
 			case model.UpgradeTargetExternal:
 				state.Mode = cpaext.ModeExternal
 				state.ExternalGate = externalGate
-				if install, _, preErr := u.precheckExternalCredential(ctx); preErr == nil {
-					state.ConnectionEpoch = install.Checkpoint
+				// 外部连接模式下必须与 ExternalEpochInLockFn 严格同源（install.Checkpoint），
+				// 绝不暴露不同语义的 op.Revision；若外部凭据预检失败则直接返回错误 fail-closed。
+				install, _, preErr := u.precheckExternalCredential(ctx)
+				if preErr != nil {
+					return cpaext.PostureState{}, fmt.Errorf("read upgrade external connection epoch: %w", preErr)
 				}
+				state.ConnectionEpoch = install.Checkpoint
 				state.ExternalEpochInLockFn = func(callCtx context.Context) (uint64, error) {
-					install, _, preErr := u.precheckExternalCredential(callCtx)
-					if preErr != nil {
-						return 0, fmt.Errorf("read live upgrade external connection epoch: %w", preErr)
+					liveInstall, _, liveErr := u.precheckExternalCredential(callCtx)
+					if liveErr != nil {
+						return 0, fmt.Errorf("read live upgrade external connection epoch: %w", liveErr)
 					}
-					return install.Checkpoint, nil
+					return liveInstall.Checkpoint, nil
 				}
 			case model.UpgradeTargetManaged:
 				if cfg.IsLinuxUserExternal() {

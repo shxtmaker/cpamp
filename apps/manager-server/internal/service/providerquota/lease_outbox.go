@@ -1243,7 +1243,7 @@ func (w *LeaseOutboxWorker) FenceAndDisable(ctx context.Context, snap cpaext.Aut
 	nextEpoch.ConnectionID = connID
 	nextEpoch.ServerID = firstNonEmptyStr(fenceResp.ServerID, serverID)
 	nextEpoch.BootID = firstNonEmptyStr(fenceResp.BootID, snap.BootID, epoch.BootID)
-	if snap.ConnectionEpoch > 0 {
+	if snap.ServerID != "" || snap.BootID != "" || snap.ConnectionEpoch != 0 {
 		nextEpoch.ConnectionEpoch = snap.ConnectionEpoch
 	}
 	if fenceResp.FencedEpoch > nextEpoch.FencedEpoch {
@@ -1279,7 +1279,7 @@ func (w *LeaseOutboxWorker) markPendingReconcile(
 	nextEpoch.ConnectionID = connID
 	nextEpoch.ServerID = firstNonEmptyStr(serverID, epoch.ServerID)
 	nextEpoch.BootID = firstNonEmptyStr(snap.BootID, epoch.BootID)
-	if snap.ConnectionEpoch > 0 {
+	if snap.ServerID != "" || snap.BootID != "" || snap.ConnectionEpoch != 0 {
 		nextEpoch.ConnectionEpoch = snap.ConnectionEpoch
 	}
 	nextEpoch.ReconcileStatus = extquota.ReconcileStatusPendingReconcile
