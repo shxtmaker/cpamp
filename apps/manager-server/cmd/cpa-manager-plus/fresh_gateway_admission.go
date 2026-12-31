@@ -7,6 +7,7 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/freshbootstrap"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeyapply"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshrouting"
 )
@@ -42,6 +43,10 @@ type freshAuthorityReply struct {
 func (a *freshApplication) freshAuthority(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if status := freshrouting.AuthorizeControlRequest(r, a.cfg.IsLinuxUserExternal() || freshrouting.IngressControlTokenRequiredFromEnv()); status != 0 {
+		w.WriteHeader(status)
 		return
 	}
 	op, err := a.current(r.Context())
@@ -82,10 +87,15 @@ func (a *freshApplication) gatewayAdmissionProven(ctx context.Context) bool {
 }
 
 func (a *freshApplication) gatewayAdmissionProvenStamp(ctx context.Context) (bool, freshkeyapply.ManagedProofStamp) {
+	proven, stamp, _ := a.gatewayAdmissionProvenDetails(ctx)
+	return proven, stamp
+}
+
+func (a *freshApplication) gatewayAdmissionProvenDetails(ctx context.Context) (bool, freshkeyapply.ManagedProofStamp, *cpa.PostureMismatchError) {
 	if a == nil || a.keyApply == nil {
-		return false, freshkeyapply.ManagedProofStamp{}
+		return false, freshkeyapply.ManagedProofStamp{}, nil
 	}
-	return a.keyApply.DefaultInstallCPAAuthorityProvenStamp(ctx)
+	return a.keyApply.DefaultInstallCPAAuthorityProvenDetails(ctx)
 }
 
 // freshAuthorityReplyFor binds the posture to the checkpoint it was computed

@@ -11,6 +11,7 @@ import { FloatingActionDock } from '@/components/common/FloatingActionDock';
 import { LocalizedPaginationFooter } from '@/components/common/LocalizedPaginationFooter';
 import { PageControlBar } from '@/components/common/PageControlBar';
 import { WorkspaceListPanel } from '@/components/common/WorkspaceListPanel';
+import { ErrorActionLink } from '@/components/common/ErrorActionLink';
 import {
   DRAWER_WIDTH,
   DrawerActionFooter,
@@ -35,6 +36,11 @@ import { Modal } from '@/components/ui/Modal';
 import { Select } from '@/components/ui/Select';
 import { MultiSelect } from '@/components/ui/MultiSelect';
 import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedTabs';
+import {
+  MetricSummaryGridSkeleton,
+  WorkspaceCardsSkeleton,
+  WorkspaceTableSkeleton,
+} from '@/components/ui/Skeleton';
 import { SortControl } from '@/components/ui/SortControl';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import {
@@ -90,6 +96,7 @@ import {
 } from '@/hooks';
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
 import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
+import { useIsRouteActive } from '@/router/routeActivity';
 import {
   getAuthFileIcon,
   parseExcludedModelsText,
@@ -99,7 +106,10 @@ import {
   type AuthFilesCredentialMutation,
 } from '@/features/authFiles/hooks/useAuthFilesData';
 import { useAuthFilesOauth } from '@/features/authFiles/hooks/useAuthFilesOauth';
-import { useAuthFilesModels } from '@/features/authFiles/hooks/useAuthFilesModels';
+import {
+  getAuthFileModelsTargetKey,
+  useAuthFilesModels,
+} from '@/features/authFiles/hooks/useAuthFilesModels';
 import { useAuthFileConfigurationEditor } from '@/features/authFiles/hooks/useAuthFileConfigurationEditor';
 import {
   createCredentialInspectionSnapshotScopeKey,
@@ -144,6 +154,7 @@ import {
   isAccountCodexStatusFilter,
   normalizeAccountProvider,
   readAuthFileCredentialRefreshAtMs,
+  readAuthFileVerifiedAuthAtMs,
   readAuthFileUpdatedAtMs,
   sortAccountRows,
   type AccountQuotaBand,
@@ -177,6 +188,18 @@ import {
   type CodexCooldownTarget,
 } from '@/features/accounts/model/codexCooldownSync';
 import {
+  CLAUDE_COOLDOWN_OWNER,
+  classifyClaudeCooldownIdentity,
+  getClaudeCooldownTarget,
+  hasBlockingClaudeCooldownDiagnostics,
+  hasBlockingClaudeCredentialStatus,
+  hasSameClaudeCredentialIdentity,
+  isKnownHealthyClaudeQuota,
+  reconcileClaudeCooldown,
+  type ClaudeCooldownOutcome,
+  type ClaudeCooldownTarget,
+} from '@/features/accounts/model/claudeCooldownSync';
+import {
   getProxyCooldownClearAvailability,
   readProxyCooldownState,
 } from '@/features/accounts/model/proxyCooldown';
@@ -185,6 +208,13 @@ import {
   loadAccountCredentialEvidenceBoundaryState,
   saveAccountCredentialEvidenceBoundaryState,
 } from '@/features/accounts/model/accountCredentialEvidenceStorage';
+import {
+  buildSwrScopeKey,
+  captureSwrWriteToken,
+  invalidateSwr,
+  readSwrSnapshot,
+  writeSwrSnapshot,
+} from '@/services/cache/swrCache';
 import {
   acknowledgeAccountCredentialMutationMarkers,
   createAccountCredentialMutationBaseline,
@@ -213,14 +243,17 @@ import {
   buildAccountHistoryByRowKey,
   buildAccountHistoryTargetBatches,
   buildAccountHistoryTargetEntries,
+  partitionAccountHistoryTargetBatches,
   retainAccountHistoryRowKeys,
   type AccountHistoryTargetEntry,
 } from '@/features/accounts/model/accountHistoryRows';
 import { mapWithConcurrency } from '@/features/accounts/model/asyncPool';
+import { accountWindowUsageBatches } from '@/features/accounts/model/accountWindowUsageBatches';
 import {
   buildAccountWindowUsageByKey,
   buildAccountWindowUsageTargetEntries,
   filterAccountWindowUsageByTargetRanges,
+  type AccountWindowUsageTargetEntry,
 } from '@/features/accounts/model/accountWindowUsageRows';
 import {
   buildAccountQuotaDisplayWindows,
@@ -238,6 +271,7 @@ import {
   buildAccountQuotaSnapshotQueryAccounts,
   buildAccountQuotaSnapshotWriteEntries,
   extractPlanTypeFromQuotaSnapshots,
+  getConfirmedApiQueryQuotaSnapshotAtMs,
   mergeCodexResetCreditsFromQuotaSnapshots,
   mergeAccountQuotaSnapshotWindows,
   resolveGenericQuotaSnapshotLabel,
@@ -253,6 +287,8 @@ import { getClaudeResetsRemaining } from '@/utils/quota/claudeReset';
 import {
   buildAccountModelRuleDiff,
   buildAccountModelRuleProjection,
+  getAccountModelExclusionPriority,
+  type AccountModelRuleProjection,
 } from '@/features/accounts/model/accountModelRules';
 import {
   ACCOUNT_SORT_DEFAULT_DIRECTIONS,
@@ -288,7 +324,10 @@ import {
   buildAccountSubscriptionPresentation,
   resolveAccountListSubscriptionQuota,
 } from '@/features/accounts/model/accountSubscriptionPresentation';
-import { resolveAccountQuotaWindowUsageAndForecast } from '@/features/accounts/model/accountQuotaWindowUsagePresentation';
+import {
+  requiresConfirmedQuotaLifecycle,
+  resolveAccountQuotaWindowUsageAndForecast,
+} from '@/features/accounts/model/accountQuotaWindowUsagePresentation';
 import { formatCompactNumber, formatCompactUsd, formatUsd } from '@/utils/usage';
 import { formatDateTime } from '@/utils/format';
 import { resolveCredentialIdentity } from '@/utils/authFileCredentialIdentity';
@@ -302,6 +341,7 @@ import {
   getAuthFileCredentialStatusCodes,
   getAuthFileScopedCodexQuota,
   getFreshAuthFileCodexStatusSources,
+  hasActiveCodexInspectionAuthenticationFailure,
   hasPartialSharedAuthFileSelection,
   sanitizeSupersededAuthQuotaState,
   sanitizeSupersededAuthHeaderSnapshot,
@@ -331,6 +371,7 @@ import {
 } from '@/features/accounts/model/accountOperationalScope';
 import {
   getAccountRequestCredentialEvidence,
+  isAccountQuotaRefreshEvidenceSuperseded,
   isAccountInspectionStatusEvidenceCurrent,
   isAccountRequestCredentialEvidenceCurrent,
   resolveAccountAuthenticationProblemEvidence,
@@ -394,6 +435,7 @@ import {
   type MonitoringAnalyticsRecentFailure,
   type MonitoringAnalyticsSummary,
   type MonitoringAccountHistoryItem,
+  type MonitoringAccountHistoryResponse,
   type MonitoringAccountWindowUsageItem,
   type QuotaCooldownInfo,
   type UsageHeaderSnapshot,
@@ -497,6 +539,7 @@ import type {
   CredentialInspectionTarget,
 } from '@/features/monitoring/model/credentialInspectionSnapshot';
 import { getServerCredentialMutationSyncKey } from '@/features/monitoring/model/credentialInspectionSnapshot';
+import { resolveAntigravityActionLink } from '@/utils/antigravityErrorLinks';
 import styles from './AccountsPage.module.scss';
 
 const renderAccountDetailTrigger = ({
@@ -540,8 +583,36 @@ const renderAccountDetailTrigger = ({
 const MAX_CONCURRENT_QUOTA_REFRESHES_PER_PROVIDER = 1;
 const MAX_CONCURRENT_QUOTA_REFRESH_PROVIDERS = 3;
 const MAX_CONCURRENT_ACCOUNT_HISTORY_REQUESTS = 2;
+
+// Keep measurements for a window in the same read. Publish only after all
+// batches finish, so changing pages cannot mix two different as-of times.
+const loadWindowUsage = async (
+  base: string,
+  key: string | undefined,
+  entries: AccountWindowUsageTargetEntry[],
+  signal: AbortSignal
+) => {
+  const items: MonitoringAccountWindowUsageItem[] = [];
+  for (const windows of accountWindowUsageBatches(entries)) {
+    if (signal.aborted) return [];
+    const response = await monitoringAnalyticsApi.getAccountWindowUsage(
+      base, key, { windows }, signal
+    );
+    items.push(...(response.items ?? []));
+  }
+  return items;
+};
+
 const PASSIVE_ACCOUNTS_EVIDENCE_REFRESH_MS = 60_000;
 const CREDENTIAL_EVIDENCE_UNIQUE_FILE_NAME_BOUNDARY_PREFIX = 'unique-file-name\u0000';
+const ACCOUNT_HISTORY_SWR_PREFIX = 'accounts-history-map';
+
+type ScopedAccountHistory = {
+  item: MonitoringAccountHistoryItem;
+  identitySignature: string;
+};
+
+type AccountHistorySwrEntries = Array<[string, ScopedAccountHistory]>;
 const CREDENTIAL_EVIDENCE_SOURCE_FILE_BOUNDARY_PREFIX = 'source-file\u0000';
 const CREDENTIAL_EVIDENCE_PROVIDER_BOUNDARY_PREFIX = 'provider\u0000';
 const ANTIGRAVITY_MULTI_WINDOW_PLAN_TYPES = new Set(['pro', 'ultra', 'ultra-lite']);
@@ -551,6 +622,22 @@ type AccountQuotaRefreshMode = 'summary' | 'detail';
 
 const getAccountQuotaRefreshKey = (row: AccountRow): string =>
   `${row.provider}:${getQuotaCredentialStoreKey(row.raw)}`;
+
+const getQuotaWindowScopeIdentity = (
+  providerWindowId: string,
+  modelScope: AccountQuotaWindowDefinition['modelScope']
+): string => {
+  const normalizedModels = (modelScope.models ?? [])
+    .map((model) => model.trim().toLowerCase())
+    .filter(Boolean)
+    .sort();
+  return [
+    providerWindowId.trim(),
+    modelScope.kind.trim().toLowerCase(),
+    modelScope.key?.trim().toLowerCase() ?? '',
+    ...normalizedModels,
+  ].join('\u0000');
+};
 
 const getMainListQuotaWindowLimit = (
   layoutMode: AccountsLayoutMode,
@@ -593,7 +680,12 @@ const getCardQuotaWindowGroups = (
 };
 
 type AccountQuotaRefreshOutcome =
-  | { status: 'success'; rateLimited?: boolean; cooldownSyncFailed?: boolean }
+  | {
+      status: 'success';
+      rateLimited?: boolean;
+      cooldownSyncFailed?: boolean;
+      cooldownSyncProvider?: 'codex' | 'claude';
+    }
   | { status: 'error'; error: string; errorStatus?: number }
   | { status: 'skipped'; reason: 'provider_rate_limit' }
   | { status: 'ignored' };
@@ -1480,12 +1572,14 @@ export function AccountsPage() {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();
+  const isRouteActive = useIsRouteActive();
   const showNotification = useNotificationStore((state) => state.showNotification);
   const showConfirmation = useNotificationStore((state) => state.showConfirmation);
   const hideConfirmation = useNotificationStore((state) => state.hideConfirmation);
   const apiBase = useAuthStore((state) => state.apiBase);
   const managementKey = useAuthStore((state) => state.managementKey);
   const connectionStatus = useAuthStore((state) => state.connectionStatus);
+  const serverVersion = useAuthStore((state) => state.serverVersion);
   const supportsPlugin = useAuthStore((state) => state.supportsPlugin);
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
   const pluginsEnabled = usePluginCatalogStore((state) => state.pluginsEnabled);
@@ -1572,6 +1666,11 @@ export function AccountsPage() {
   );
   const modelsLoadKeyRef = useRef('');
   const modelRulesLoadKeyRef = useRef('');
+  const settledModelProjectionRef = useRef<{
+    scopeKey: string;
+    projection: AccountModelRuleProjection;
+    count: number | undefined;
+  } | null>(null);
   const connectionFingerprint = useMemo(
     () => createCodexInspectionConnectionFingerprint(apiBase, managementKey) ?? '',
     [apiBase, managementKey]
@@ -1651,13 +1750,14 @@ export function AccountsPage() {
   const {
     modelsLoading,
     modelsRefreshing,
+    modelsLoaded,
     modelsList,
     modelDefinitions,
     modelDefinitionsLoading,
     modelDefinitionsError,
     modelsFileName,
     modelsFileType,
-    modelsSelectionKey,
+    modelsTargetKey,
     modelsError,
     showModels,
     refreshModels,
@@ -1750,6 +1850,8 @@ export function AccountsPage() {
     () => typeof document === 'undefined' || document.visibilityState !== 'hidden'
   );
   const previousDocumentVisibleRef = useRef(documentVisible);
+  const previousRouteActiveRef = useRef(isRouteActive);
+  const lastPassiveRefreshAtRef = useRef<number | null>(null);
   const [healthMode, setHealthMode] = useState<CredentialHealthInspectionMode>(
     () => initialWorkspaceUrlState.healthMode
   );
@@ -1779,6 +1881,7 @@ export function AccountsPage() {
   const [historyRefreshing, setHistoryRefreshing] = useState(false);
   const [accountHistoryRefreshRevision, setAccountHistoryRefreshRevision] = useState(0);
   const [accountHistoryAutoRefreshRevision, setAccountHistoryAutoRefreshRevision] = useState(0);
+  const [accountHistoryManualRefreshRevision, setAccountHistoryManualRefreshRevision] = useState(0);
   const [accountQuotaRefreshRevision, setAccountQuotaRefreshRevision] = useState(0);
   const [listWindowUsageRefreshRevision, setListWindowUsageRefreshRevision] = useState(0);
   const [suppressedInspectionResultKeys, setSuppressedInspectionResultKeys] = useState<Set<string>>(
@@ -1792,6 +1895,8 @@ export function AccountsPage() {
   const [detailTab, setDetailTab] = useState<AccountDetailActiveTab>(
     () => initialWorkspaceUrlState.detailTab
   );
+  const [quotaDetailSnapshotDowngradeRevision, setQuotaDetailSnapshotDowngradeRevision] =
+    useState(0);
   const [providerFilter, setProviderFilter] = useState(
     () => initialWorkspaceUrlState.providerFilter
   );
@@ -1856,13 +1961,36 @@ export function AccountsPage() {
     () => initialWorkspaceUrlState.pageSize
   );
   const [usageRows, setUsageRows] = useState<UsageValueRow[]>([]);
-  type ScopedAccountHistory = {
-    item: MonitoringAccountHistoryItem;
-    identitySignature: string;
-  };
+  const accountHistorySwrScopeKey = buildSwrScopeKey([
+    apiBase,
+    featureAvailability.managerServiceBase,
+    managementKey,
+    connectionFingerprint,
+  ]);
+  const accountHistorySwrQueryKey = useMemo(
+    () => [ACCOUNT_HISTORY_SWR_PREFIX, featureAvailability.managerServiceBase ?? ''] as const,
+    [featureAvailability.managerServiceBase]
+  );
+  const canUseAccountHistorySwrCache = Boolean(
+    featureAvailability.requestMonitoringAvailable &&
+      featureAvailability.managerServiceBase &&
+      managementKey &&
+      connectionFingerprint
+  );
+  const accountHistorySwrScopeKeyRef = useRef(
+    canUseAccountHistorySwrCache ? accountHistorySwrScopeKey : ''
+  );
   const [accountHistoryByRowKey, setAccountHistoryByRowKey] = useState<
     Map<string, ScopedAccountHistory>
-  >(() => new Map());
+  >(() => {
+    if (!canUseAccountHistorySwrCache) return new Map();
+    const snapshot = readSwrSnapshot<AccountHistorySwrEntries>(
+      accountHistorySwrScopeKey,
+      accountHistorySwrQueryKey
+    );
+    return snapshot?.data?.length ? new Map(snapshot.data) : new Map();
+  });
+  const accountHistoryByRowKeyRef = useRef(accountHistoryByRowKey);
   const [accountHistoryLoading, setAccountHistoryLoading] = useState(false);
   const [accountHistoryErrorsByRowKey, setAccountHistoryErrorsByRowKey] = useState<
     Map<string, string>
@@ -1870,13 +1998,10 @@ export function AccountsPage() {
   const [accountWindowUsageByKey, setAccountWindowUsageByKey] = useState<
     Map<string, MonitoringAccountWindowUsageItem>
   >(() => new Map());
-  const [listWindowUsageByKey, setListWindowUsageByKey] = useState<
-    Map<string, MonitoringAccountWindowUsageItem>
-  >(() => new Map());
-  const [listWindowUsageQueryContext, setListWindowUsageQueryContext] = useState<{
-    pageKeys: string[];
+  const [listWindowUsageState, setListWindowUsageState] = useState<{
     identityByRowKey: Map<string, string>;
-    asOfMs: number;
+    asOfMsByRowKey: Map<string, number>;
+    usageByRowKey: Map<string, Map<string, MonitoringAccountWindowUsageItem>>;
   } | null>(null);
   const [accountWindowUsageQueryContext, setAccountWindowUsageQueryContext] = useState<{
     rowKey: string;
@@ -1894,6 +2019,9 @@ export function AccountsPage() {
     () => new Set()
   );
   const [clearingCodexCooldownKeys, setClearingCodexCooldownKeys] = useState<ReadonlySet<string>>(
+    () => new Set()
+  );
+  const [clearingClaudeCooldownKeys, setClearingClaudeCooldownKeys] = useState<ReadonlySet<string>>(
     () => new Set()
   );
   const [clearingProxyCooldownKeys, setClearingProxyCooldownKeys] = useState<ReadonlySet<string>>(
@@ -2066,10 +2194,23 @@ export function AccountsPage() {
   const accountHistoryAutoRequestContextKeyRef = useRef<string | null>(null);
   const accountWindowUsageReqIdRef = useRef(0);
   const accountWindowUsageAbortRef = useRef<AbortController | null>(null);
-  const accountWindowUsageAutoLoadKeyRef = useRef<string | null>(null);
+  const accountWindowUsageLoadRef = useRef<{
+    scope: string;
+    header: string;
+    poll: number;
+    pendingRefresh: boolean;
+  } | null>(null);
+  const [windowUsageCatchUpRevision, setWindowUsageCatchUpRevision] = useState(0);
+  const isQuotaDetailDrawerOpenRef = useRef(false);
+  const selectedDetailRowKeyRef = useRef<string | null>(null);
+  isQuotaDetailDrawerOpenRef.current = detailTab === 'quota' && Boolean(selectedRowKey);
+  selectedDetailRowKeyRef.current = selectedRowKey;
   const listWindowUsageReqIdRef = useRef(0);
   const listWindowUsageAbortRef = useRef<AbortController | null>(null);
   const listWindowUsageAutoLoadKeyRef = useRef<string | null>(null);
+  const listCodexSnapshotReadyKeyRef = useRef<string | null>(null);
+  const listCodexSnapshotReqIdRef = useRef(0);
+  const listCodexSnapshotAbortRef = useRef<AbortController | null>(null);
   const quotaSnapshotConnectionGenRef = useRef(0);
   const quotaSnapshotSyncTokenRef = useRef(0);
   const quotaSnapshotInFlightRef = useRef<
@@ -2079,6 +2220,7 @@ export function AccountsPage() {
         connectionGen: number;
         startToken: number;
         signature: string;
+        includePreviousPeriodEvidence: boolean;
         batchAbortController: AbortController;
         batchEntries: Array<{ waiters: Set<symbol> }>;
         waiters: Set<symbol>;
@@ -2101,6 +2243,7 @@ export function AccountsPage() {
       }
     >
   >(new Map());
+  const quotaSnapshotLastWrittenSigRef = useRef<Map<string, string>>(new Map());
   const quotaRefreshBatchRef = useRef<{
     connectionFingerprint: string;
     generation: number;
@@ -2169,7 +2312,8 @@ export function AccountsPage() {
   // router off this route, and writing the workspace search back afterwards
   // would restore the accounts URL and strand the legacy redirect.
   const accountsRoutePathnameRef = useRef(location.pathname);
-  const hasProcessedInitialWorkspaceLocationRef = useRef(false);
+  const workspaceLocationPhaseRef = useRef<'initial' | 'active' | 'parked'>('initial');
+  const lastAppliedLocationSearchRef = useRef<string | null>(null);
   const currentHashHistoryStateRef = useRef<unknown>(
     typeof window === 'undefined' ? null : window.history?.state
   );
@@ -2181,6 +2325,7 @@ export function AccountsPage() {
   const activeCodexResetLocksRef = useRef<Map<string, CodexResetCreditLockHandle>>(new Map());
   const activeCodexResetTxRef = useRef<ActiveCodexResetTransaction | null>(null);
   const clearingCodexCooldownKeysRef = useRef<Set<string>>(new Set());
+  const clearingClaudeCooldownKeysRef = useRef<Set<string>>(new Set());
   const clearingProxyCooldownKeysRef = useRef<Set<string>>(new Set());
   const connectionEpochRef = useRef(0);
   const cooldownScopeGenerationRef = useRef(0);
@@ -2229,6 +2374,7 @@ export function AccountsPage() {
     const activeLocks = activeCodexResetLocksRef.current;
     const resettingKeys = resettingQuotaKeysRef.current;
     const clearingKeys = clearingCodexCooldownKeysRef.current;
+    const clearingClaudeKeys = clearingClaudeCooldownKeysRef.current;
     const clearingProxyKeys = clearingProxyCooldownKeysRef.current;
     return () => {
       isMountedRef.current = false;
@@ -2240,12 +2386,13 @@ export function AccountsPage() {
       activeCodexResetTxRef.current = null;
       resettingKeys.clear();
       clearingKeys.clear();
+      clearingClaudeKeys.clear();
       clearingProxyKeys.clear();
     };
   }, []);
 
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (!isRouteActive || typeof window === 'undefined') return undefined;
     const bump = () => setCooldownLockTick((current) => current + 1);
     const handleStorage = (event: StorageEvent) => {
       if (event.key === null || event.key.startsWith('cpamp:codex-reset')) {
@@ -2258,7 +2405,7 @@ export function AccountsPage() {
       window.removeEventListener('storage', handleStorage);
       window.removeEventListener('focus', bump);
     };
-  }, []);
+  }, [isRouteActive]);
 
   useLayoutEffect(() => {
     const previousConnectionFingerprint = oauthEditorConnectionFingerprintRef.current;
@@ -2288,6 +2435,8 @@ export function AccountsPage() {
     setResettingQuotaKeys(new Set());
     clearingCodexCooldownKeysRef.current.clear();
     setClearingCodexCooldownKeys(new Set());
+    clearingClaudeCooldownKeysRef.current.clear();
+    setClearingClaudeCooldownKeys(new Set());
     clearingProxyCooldownKeysRef.current.clear();
     setClearingProxyCooldownKeys(new Set());
     hideConfirmation();
@@ -2777,6 +2926,13 @@ export function AccountsPage() {
       setHistoryRefreshing(false);
       return;
     }
+    const prevAccountHistorySwrScopeKey = accountHistorySwrScopeKeyRef.current;
+    accountHistorySwrScopeKeyRef.current = canUseAccountHistorySwrCache
+      ? accountHistorySwrScopeKey
+      : '';
+    if (prevAccountHistorySwrScopeKey) {
+      invalidateSwr(ACCOUNT_HISTORY_SWR_PREFIX, prevAccountHistorySwrScopeKey);
+    }
     quotaCooldownRequestIdRef.current += 1;
     accountHistoryAutoAbortRef.current?.abort();
     accountHistoryAutoAbortRef.current = null;
@@ -2809,9 +2965,14 @@ export function AccountsPage() {
     });
     quotaSnapshotInFlightRef.current.clear();
     lastCommittedQuotaSnapshotRef.current.clear();
+    quotaSnapshotLastWrittenSigRef.current.clear();
     accountActionCandidatesRef.current = [];
-    accountWindowUsageAutoLoadKeyRef.current = null;
+    accountWindowUsageLoadRef.current = null;
     listWindowUsageAutoLoadKeyRef.current = null;
+    listCodexSnapshotReadyKeyRef.current = null;
+    listCodexSnapshotReqIdRef.current += 1;
+    listCodexSnapshotAbortRef.current?.abort();
+    listCodexSnapshotAbortRef.current = null;
     usageValuesRequestIdRef.current += 1;
     usageValuesAutoLoadKeyRef.current = null;
     detailEventsRequestIdRef.current += 1;
@@ -2820,6 +2981,7 @@ export function AccountsPage() {
     setQuotaCooldowns(new Map());
     setAccountActionCandidates([]);
     setHeaderSnapshotLoadedKey('');
+    accountHistoryByRowKeyRef.current = new Map();
     setAccountHistoryByRowKey((current) => (current.size === 0 ? current : new Map()));
     setAccountHistoryLoading(false);
     setAccountHistoryErrorsByRowKey((current) => (current.size === 0 ? current : new Map()));
@@ -2827,9 +2989,8 @@ export function AccountsPage() {
     setQuotaSnapshotWindowsByRowKey((current) => (current.size === 0 ? current : new Map()));
     setQuotaSnapshotDegradedRowKeys((current) => (current.size === 0 ? current : new Set()));
     setAccountWindowUsageByKey((current) => (current.size === 0 ? current : new Map()));
-    setListWindowUsageByKey((current) => (current.size === 0 ? current : new Map()));
     setAccountWindowUsageQueryContext(null);
-    setListWindowUsageQueryContext(null);
+    setListWindowUsageState(null);
     setAccountWindowUsageError('');
     setUsageRows([]);
     setDetailEventsRowKey(null);
@@ -2846,6 +3007,8 @@ export function AccountsPage() {
     setDetailEventsError('');
     setSuppressedInspectionResultKeys(readCompletedAccountReauthResultKeys(connectionFingerprint));
   }, [
+    accountHistorySwrScopeKey,
+    canUseAccountHistorySwrCache,
     connectionFingerprint,
     featureAvailability.checking,
     featureAvailability.managerServiceBase,
@@ -2859,11 +3022,13 @@ export function AccountsPage() {
       accountHistoryTargetAbortRef.current?.abort();
       accountWindowUsageAbortRef.current?.abort();
       listWindowUsageAbortRef.current?.abort();
+      listCodexSnapshotAbortRef.current?.abort();
       quotaSnapshotConnectionGenRef.current += 1;
       quotaSnapshotInFlightRef.current.forEach((entry) => {
         entry.batchAbortController.abort();
       });
       quotaSnapshotInFlightRef.current.clear();
+      quotaSnapshotLastWrittenSigRef.current.clear();
     },
     []
   );
@@ -2897,11 +3062,19 @@ export function AccountsPage() {
         ? Promise.resolve()
         : synchronizedDirectReauth || synchronizedExternalArtifacts
           ? Promise.resolve()
-          : loadFiles(),
+          : loadFiles({ force: true }),
       loadHeaderSnapshots(),
     ]);
-    setAccountHistoryAutoRefreshRevision((current) => current + 1);
+    if (activeCredentialEvidenceScopeKeyRef.current === refreshScopeKey) {
+      if (canUseAccountHistorySwrCache) {
+        invalidateSwr(ACCOUNT_HISTORY_SWR_PREFIX, accountHistorySwrScopeKey);
+      }
+      setAccountHistoryManualRefreshRevision((current) => current + 1);
+      setAccountHistoryAutoRefreshRevision((current) => current + 1);
+    }
   }, [
+    accountHistorySwrScopeKey,
+    canUseAccountHistorySwrCache,
     credentialEvidenceScopeKey,
     loadFiles,
     loadHeaderSnapshots,
@@ -2936,6 +3109,7 @@ export function AccountsPage() {
   const canPassivelyRefreshAuthFilesRef = useRef(canPassivelyRefreshAuthFiles);
   canPassivelyRefreshAuthFilesRef.current = canPassivelyRefreshAuthFiles;
   const refreshPassiveAccountsEvidence = useCallback(async () => {
+    lastPassiveRefreshAtRef.current = Date.now();
     const refreshScopeKey = credentialEvidenceScopeKey;
     const refreshId = ++passiveAccountsRefreshIdRef.current;
     const isCurrentPassiveRefresh = () =>
@@ -3006,15 +3180,57 @@ export function AccountsPage() {
   useEffect(() => {
     const regainedVisibility = documentVisible && !previousDocumentVisibleRef.current;
     previousDocumentVisibleRef.current = documentVisible;
-    if (!regainedVisibility || activeView !== 'accounts' || !canPassivelyRefreshAccounts) return;
+    if (
+      !isRouteActive ||
+      !regainedVisibility ||
+      activeView !== 'accounts' ||
+      !canPassivelyRefreshAccounts
+    ) {
+      return;
+    }
     void refreshPassiveAccountsEvidence();
-  }, [activeView, canPassivelyRefreshAccounts, documentVisible, refreshPassiveAccountsEvidence]);
+  }, [
+    activeView,
+    canPassivelyRefreshAccounts,
+    documentVisible,
+    isRouteActive,
+    refreshPassiveAccountsEvidence,
+  ]);
+
+  useEffect(() => {
+    const regainedRouteActivity = isRouteActive && !previousRouteActiveRef.current;
+    previousRouteActiveRef.current = isRouteActive;
+    if (!isRouteActive) return;
+    const now = Date.now();
+    if (lastPassiveRefreshAtRef.current === null) {
+      lastPassiveRefreshAtRef.current = now;
+      return;
+    }
+    if (
+      !regainedRouteActivity ||
+      !documentVisible ||
+      activeView !== 'accounts' ||
+      !canPassivelyRefreshAccounts
+    ) {
+      return;
+    }
+    if (now - lastPassiveRefreshAtRef.current < PASSIVE_ACCOUNTS_EVIDENCE_REFRESH_MS) {
+      return;
+    }
+    void refreshPassiveAccountsEvidence();
+  }, [
+    activeView,
+    canPassivelyRefreshAccounts,
+    documentVisible,
+    isRouteActive,
+    refreshPassiveAccountsEvidence,
+  ]);
 
   useInterval(
     () => {
       void refreshPassiveAccountsEvidence();
     },
-    activeView === 'accounts' && documentVisible && canPassivelyRefreshAccounts
+    isRouteActive && activeView === 'accounts' && documentVisible && canPassivelyRefreshAccounts
       ? PASSIVE_ACCOUNTS_EVIDENCE_REFRESH_MS
       : null
   );
@@ -4324,6 +4540,39 @@ export function AccountsPage() {
     },
     [requestEvidenceBySelectionKey]
   );
+  const persistedQuotaAuthAtMsByRowKeyRef = useRef<Map<string, number>>(new Map());
+  const persistedQuotaAuthAtMsByRowKey = useMemo(() => {
+    const prev = persistedQuotaAuthAtMsByRowKeyRef.current;
+    const next = new Map<string, number>();
+    quotaSnapshotWindowsByRowKey.forEach((windows, rowKey) => {
+      const confirmedAtMs = getConfirmedApiQueryQuotaSnapshotAtMs(windows);
+      if (confirmedAtMs > 0) {
+        next.set(rowKey, confirmedAtMs);
+      }
+    });
+    if (next.size === prev.size) {
+      let same = true;
+      for (const [key, value] of next.entries()) {
+        if (prev.get(key) !== value) {
+          same = false;
+          break;
+        }
+      }
+      if (same) {
+        return prev;
+      }
+    }
+    persistedQuotaAuthAtMsByRowKeyRef.current = next;
+    return next;
+  }, [quotaSnapshotWindowsByRowKey]);
+  const getDatedAuthProofAtMs = useCallback(
+    (file: AuthFileItem): number =>
+      Math.max(
+        persistedQuotaAuthAtMsByRowKey.get(getAuthFileSelectionKey(file)) ?? 0,
+        readAuthFileVerifiedAuthAtMs(file) ?? 0
+      ),
+    [persistedQuotaAuthAtMsByRowKey]
+  );
   const getEffectiveCodexHeaderSnapshot = useCallback(
     (file: AuthFileItem): UsageHeaderSnapshot | undefined => {
       const selectionKey = getAuthFileSelectionKey(file);
@@ -4331,7 +4580,7 @@ export function AccountsPage() {
         getCredentialEvidenceBoundary(file).authenticationAtMs,
         credentialStatusBoundaries.get(selectionKey)?.authenticationAtMs ?? 0
       );
-      const authenticationAtMs = Math.max(
+      const baseAuthenticationAtMs = Math.max(
         getAccountCredentialEvidenceCutoffs({
           providerQuota: getActiveCodexQuota(file),
           inspection: accountInspectionBySelectionKey.get(selectionKey),
@@ -4340,16 +4589,36 @@ export function AccountsPage() {
         }).authenticationAtMs,
         getLatestPositiveRequestAtMs(file) ?? 0
       );
-      return sanitizeSupersededAuthHeaderSnapshot(
+      const baseSnapshot = sanitizeSupersededAuthHeaderSnapshot(
         getFreshCodexHeaderSnapshot(file),
-        authenticationAtMs > 0 ? authenticationAtMs : undefined
+        baseAuthenticationAtMs > 0 ? baseAuthenticationAtMs : undefined
       );
+      if (!baseSnapshot) return undefined;
+      const datedAuthProofAtMs = getDatedAuthProofAtMs(file);
+      const effectiveDatedAuthProofAtMs =
+        datedAuthProofAtMs > 0 &&
+        (authenticationBoundaryAtMs <= 0 || datedAuthProofAtMs > authenticationBoundaryAtMs)
+          ? datedAuthProofAtMs
+          : 0;
+      if (
+        effectiveDatedAuthProofAtMs > 0 &&
+        baseSnapshot.timestamp_ms <= effectiveDatedAuthProofAtMs &&
+        (Boolean(baseSnapshot.response_metadata?.errors?.authorization_error?.trim()) ||
+          isObservedCodexAuthenticationError(
+            getHeaderSnapshotErrorKind(baseSnapshot),
+            getHeaderSnapshotErrorCode(baseSnapshot)
+          ))
+      ) {
+        return undefined;
+      }
+      return baseSnapshot;
     },
     [
       accountInspectionBySelectionKey,
       credentialStatusBoundaries,
       getActiveCodexQuota,
       getCredentialEvidenceBoundary,
+      getDatedAuthProofAtMs,
       getFreshCodexHeaderSnapshot,
       getLatestPositiveRequestAtMs,
     ]
@@ -4403,19 +4672,25 @@ export function AccountsPage() {
         boundary.authenticationAtMs,
         credentialStatusBoundaries.get(selectionKey)?.authenticationAtMs ?? 0
       );
+      const providerQuota = getActiveCodexQuota(file);
+      const credentialRefreshAtMs = readAuthFileCredentialRefreshAtMs(file) ?? 0;
+      const datedAuthProofAtMs = getDatedAuthProofAtMs(file);
       const reconciled = reconcileCodexQuotaEvidence({
-        providerQuota: getActiveCodexQuota(file),
+        providerQuota,
         headerQuota,
         inspectionQuota,
         authenticationBoundaryAtMs,
-        credentialRefreshAtMs: readAuthFileCredentialRefreshAtMs(file) ?? 0,
+        credentialRefreshAtMs,
+        datedAuthProofAtMs,
       });
       return (
         reconciled ??
         (boundary.localAtMs > 0 ||
         boundary.inspectionAtMs > 0 ||
         boundary.headerAtMs > 0 ||
-        authenticationBoundaryAtMs > 0
+        authenticationBoundaryAtMs > 0 ||
+        (providerQuota?.status === 'error' &&
+          (credentialRefreshAtMs > 0 || datedAuthProofAtMs > 0))
           ? { status: 'idle', windows: [] }
           : undefined)
       );
@@ -4426,6 +4701,7 @@ export function AccountsPage() {
       getActiveCodexQuota,
       getCredentialEvidenceBoundary,
       getFreshCodexHeaderQuota,
+      getDatedAuthProofAtMs,
     ]
   );
   const getDisplayCodexResetEvidenceQuota = useCallback(
@@ -4595,7 +4871,24 @@ export function AccountsPage() {
         providerQuota?.status === 'error' && providerQuota.errorStatus === 401
           ? getCodexQuotaEvidenceAtMs(providerQuota)
           : null;
-      if (Math.max(cutoffs.authenticationAtMs, provider401AtMs ?? 0) >= inspection.createdAtMs) {
+      const authenticationBoundaryAtMs = Math.max(
+        getCredentialEvidenceBoundary(file).authenticationAtMs,
+        credentialStatusBoundaries.get(selectionKey)?.authenticationAtMs ?? 0
+      );
+      const datedAuthProofAtMs = getDatedAuthProofAtMs(file);
+      const datedAuthInspectionCutoffAtMs =
+        hasActiveCodexInspectionAuthenticationFailure(inspection) &&
+        datedAuthProofAtMs > 0 &&
+        (authenticationBoundaryAtMs <= 0 || datedAuthProofAtMs > authenticationBoundaryAtMs)
+          ? datedAuthProofAtMs
+          : 0;
+      if (
+        Math.max(
+          cutoffs.authenticationAtMs,
+          provider401AtMs ?? 0,
+          datedAuthInspectionCutoffAtMs
+        ) >= inspection.createdAtMs
+      ) {
         fresh.delete(selectionKey);
       }
     });
@@ -4605,7 +4898,9 @@ export function AccountsPage() {
     credentialStatusBoundaries,
     files,
     getActiveCodexQuota,
+    getCredentialEvidenceBoundary,
     getFreshCodexHeaderQuota,
+    getDatedAuthProofAtMs,
   ]);
   const accountQuotaOverrides = useMemo(() => {
     const codexQuotaBySelectionKey = new Map<string, CodexQuotaState>();
@@ -4621,8 +4916,13 @@ export function AccountsPage() {
         codexQuotaBySelectionKey.set(selectionKey, quota);
       }
     });
-    return { codexQuotaBySelectionKey, codexHeaderSnapshotBySelectionKey };
-  }, [files, getDisplayCodexHeaderSnapshot, getDisplayCodexQuota]);
+    return {
+      codexQuotaBySelectionKey,
+      codexHeaderSnapshotBySelectionKey,
+      claudeQuotaSnapshotsBySelectionKey: quotaSnapshotWindowsByRowKey,
+      quotaSnapshotsBySelectionKey: quotaSnapshotWindowsByRowKey,
+    };
+  }, [files, getDisplayCodexHeaderSnapshot, getDisplayCodexQuota, quotaSnapshotWindowsByRowKey]);
 
   const rows = useMemo(
     () =>
@@ -4712,6 +5012,7 @@ export function AccountsPage() {
           statusBoundary?.authenticationAtMs ?? 0
         ),
         credentialRefreshAtMs: readAuthFileCredentialRefreshAtMs(row.raw) ?? 0,
+        datedAuthProofAtMs: getDatedAuthProofAtMs(row.raw),
       });
       const effectiveInspectionAction = getEffectiveAccountInspectionAction(row.inspection);
       const executedInspectionAction = row.inspection?.executedAction?.trim().toLowerCase() ?? '';
@@ -4792,11 +5093,17 @@ export function AccountsPage() {
     getActiveCodexQuota,
     getCredentialEvidenceBoundary,
     getFreshCodexHeaderQuota,
+    getDatedAuthProofAtMs,
     rows,
   ]);
   const quotaCooldownsByRowKey = useMemo(() => {
     const itemsByRowKey = buildAccountOperationalItemsByRowKey(
-      rows.filter((row) => row.provider === CODEX_CONFIG.type || row.provider === XAI_CONFIG.type),
+      rows.filter(
+        (row) =>
+          row.provider === CODEX_CONFIG.type ||
+          row.provider === CLAUDE_CONFIG.type ||
+          row.provider === XAI_CONFIG.type
+      ),
       Array.from(quotaCooldowns.values())
     );
     rows.forEach((row) => {
@@ -4823,6 +5130,14 @@ export function AccountsPage() {
           ) {
             return false;
           }
+          if (
+            row.provider === CLAUDE_CONFIG.type &&
+            (cooldown.owner !== CLAUDE_COOLDOWN_OWNER ||
+              cooldown.provider !== CLAUDE_CONFIG.type ||
+              classifyClaudeCooldownIdentity(row.raw, cooldown) !== 'matching')
+          ) {
+            return false;
+          }
           const cooldownUsesFileNameFallback =
             getAccountOperationalItemIdentityKey(cooldown) ===
             getAuthFileCodexInspectionKeyForIdentity({ fileName: cooldown.authFileName });
@@ -4838,7 +5153,8 @@ export function AccountsPage() {
           return !isEvidenceOlderThan(
             Math.max(cooldown.disabledAtMs ?? 0, cooldown.createdAtMs ?? 0),
             Math.max(
-              row.provider === CODEX_CONFIG.type && cooldown.owner === CODEX_COOLDOWN_OWNER
+              (row.provider === CODEX_CONFIG.type && cooldown.owner === CODEX_COOLDOWN_OWNER) ||
+              (row.provider === CLAUDE_CONFIG.type && cooldown.owner === CLAUDE_COOLDOWN_OWNER)
                 ? 0
                 : cutoffs.healthyQuotaAtMs,
               evidenceBoundary.cooldownAtMs,
@@ -5058,10 +5374,12 @@ export function AccountsPage() {
         managerServiceBase: featureAvailability.managerServiceBase,
         managementKey,
         managerConnectionFingerprint,
+        manualRefreshRevision: accountHistoryManualRefreshRevision,
         requestMonitoringAvailable: featureAvailability.requestMonitoringAvailable,
         targets: accountHistoryTargets.map((entry) => entry.target),
       }),
     [
+      accountHistoryManualRefreshRevision,
       accountHistoryTargets,
       connectionFingerprint,
       featureAvailability.checking,
@@ -5081,6 +5399,7 @@ export function AccountsPage() {
         managerConnectionFingerprint,
         requestMonitoringAvailable: featureAvailability.requestMonitoringAvailable,
         selectedRowKey: selectedRow?.selectionKey ?? selectedRowKey,
+        selectedProvider: selectedRow ? normalizeAccountProvider(selectedRow.raw) : '',
       }),
     [
       accountHistoryRefreshRevision,
@@ -5100,6 +5419,7 @@ export function AccountsPage() {
         managerConnectionFingerprint,
         requestMonitoringAvailable: featureAvailability.requestMonitoringAvailable,
         selectedRowKey: selectedRow?.selectionKey ?? selectedRowKey,
+        selectedProvider: selectedRow ? normalizeAccountProvider(selectedRow.raw) : '',
       }),
     [
       connectionFingerprint,
@@ -5116,19 +5436,19 @@ export function AccountsPage() {
     return files.filter((file) => String(file.name ?? '').trim() === fileName).length;
   }, [files, selectedRow?.fileName]);
   const disableControls = connectionStatus !== 'connected';
+  const selectedModelsTargetKey = selectedRow ? getAuthFileModelsTargetKey(selectedRow.raw) : '';
+  const selectedModelsScopeKey =
+    selectedModelsTargetKey && activeView === 'accounts'
+      ? `${connectionFingerprint}\u0000${selectedModelsTargetKey}`
+      : '';
+  const [savedModelsScope, setSavedModelsScope] = useState('');
   const handleConfigurationSaved = useCallback(() => {
-    if (!selectedRow) return;
-    invalidateModels(selectedRow.raw);
-    if (detailTab === 'models') {
-      void refreshModels(selectedRow.raw);
-    }
-  }, [detailTab, invalidateModels, refreshModels, selectedRow]);
+    // Wait for the reconciliation render before deciding which target to reload.
+    setSavedModelsScope(selectedModelsScopeKey);
+  }, [selectedModelsScopeKey]);
   const configurationEditor = useAuthFileConfigurationEditor({
     file: selectedRow && !selectedRow.runtimeOnly ? selectedRow.raw : null,
-    enabled:
-      activeView === 'accounts' &&
-      (detailTab === 'config' || detailTab === 'models') &&
-      Boolean(selectedRow),
+    enabled: activeView === 'accounts' && Boolean(selectedRow),
     disableControls,
     sourceMemberCount: selectedSourceMemberCount,
     connectionKey: connectionFingerprint,
@@ -5503,19 +5823,30 @@ export function AccountsPage() {
   }, [loadInspectionSummaryAndSynchronize, needsInspectionSummary]);
 
   useEffect(() => {
-    if (activeView !== 'accounts' || detailTab !== 'models' || !selectedRow) {
+    if (activeView !== 'accounts' || !selectedRow) {
       modelsLoadKeyRef.current = '';
       return;
     }
 
-    const loadKey = `${connectionFingerprint ?? ''}\u0000${selectedRow.selectionKey}`;
-    if (modelsLoadKeyRef.current === loadKey) return;
-    modelsLoadKeyRef.current = loadKey;
-    void showModels(selectedRow.raw);
-  }, [activeView, connectionFingerprint, detailTab, selectedRow, showModels]);
+    if (modelsLoadKeyRef.current === selectedModelsScopeKey) return;
+    modelsLoadKeyRef.current = selectedModelsScopeKey;
+    if (detailTab === 'models') {
+      void showModels(selectedRow.raw);
+    } else {
+      void showModels(selectedRow.raw, { silent: true });
+    }
+  }, [activeView, detailTab, selectedModelsScopeKey, selectedRow, showModels]);
 
   useEffect(() => {
-    if (activeView !== 'accounts' || detailTab !== 'models' || !selectedRow) {
+    if (!savedModelsScope) return;
+    setSavedModelsScope('');
+    if (!selectedRow || savedModelsScope !== selectedModelsScopeKey) return;
+    invalidateModels(selectedRow.raw);
+    void refreshModels(selectedRow.raw, { silent: true });
+  }, [invalidateModels, refreshModels, savedModelsScope, selectedModelsScopeKey, selectedRow]);
+
+  useEffect(() => {
+    if (activeView !== 'accounts' || !selectedRow) {
       modelRulesLoadKeyRef.current = '';
       return;
     }
@@ -5527,11 +5858,82 @@ export function AccountsPage() {
   }, [
     activeView,
     connectionFingerprint,
-    detailTab,
     loadOauthExcluded,
     loadOauthModelAlias,
     selectedRow,
   ]);
+
+  const selectedModelsTargetMatches = Boolean(
+    selectedModelsTargetKey && modelsTargetKey === selectedModelsTargetKey
+  );
+  const selectedModelExclusionPriority = useMemo(
+    () => getAccountModelExclusionPriority(serverVersion),
+    [serverVersion]
+  );
+  const selectedModelPreview = useMemo(() => {
+    if (!selectedRow || !selectedModelsTargetMatches) return null;
+    return buildAccountModelRuleProjection({
+      provider: modelsFileType || selectedRow.provider,
+      runtimeModels: modelsList,
+      modelDefinitions,
+      credentialRules: parseExcludedModelsText(
+        configurationEditor.draft?.excludedModelsText ?? ''
+      ),
+      globalRules: oauthState.excludedError === 'ready' ? oauthState.excluded : {},
+      globalRulesKnown: oauthState.excludedError === 'ready',
+      credentialRulesShared: configurationEditor.sharedSourceReadOnly,
+      credentialPrefix: configurationEditor.state?.originalDraft?.prefix ?? '',
+      exclusionPriority: selectedModelExclusionPriority,
+    });
+  }, [
+    configurationEditor.draft?.excludedModelsText,
+    configurationEditor.sharedSourceReadOnly,
+    configurationEditor.state?.originalDraft?.prefix,
+    modelDefinitions,
+    modelsFileType,
+    modelsList,
+    oauthState.excluded,
+    oauthState.excludedError,
+    selectedModelExclusionPriority,
+    selectedModelsTargetMatches,
+    selectedRow,
+  ]);
+  const modelInputsPending = Boolean(
+    !selectedModelsTargetMatches ||
+      modelsLoading ||
+      modelsRefreshing ||
+      modelDefinitionsLoading ||
+      oauthState.excludedError === 'loading' ||
+      (!selectedRow?.runtimeOnly &&
+        (!configurationEditor.state || configurationEditor.state.loading))
+  );
+  const previousModels =
+    settledModelProjectionRef.current?.scopeKey === selectedModelsScopeKey
+      ? settledModelProjectionRef.current
+      : null;
+  const liveModelsCount = selectedModelPreview?.rows.length;
+  const canConfirmEmptyModels =
+    modelsLoaded &&
+    modelsError === null &&
+    modelDefinitionsError !== 'failed' &&
+    oauthState.excludedError !== 'error' &&
+    (selectedRow?.runtimeOnly ||
+      Boolean(configurationEditor.state?.record && !configurationEditor.state.error));
+  const settledModelsCount =
+    liveModelsCount !== 0 || canConfirmEmptyModels ? liveModelsCount : undefined;
+  const selectedModelsTabCount = modelInputsPending ? previousModels?.count : settledModelsCount;
+
+  useEffect(() => {
+    if (!selectedModelsScopeKey) {
+      settledModelProjectionRef.current = null;
+    } else if (!modelInputsPending && selectedModelPreview) {
+      settledModelProjectionRef.current = {
+        scopeKey: selectedModelsScopeKey,
+        projection: selectedModelPreview,
+        count: settledModelsCount,
+      };
+    }
+  }, [modelInputsPending, selectedModelPreview, selectedModelsScopeKey, settledModelsCount]);
 
   const handleAccountCardClick = useCallback(
     (row: AccountRow) => {
@@ -5608,14 +6010,30 @@ export function AccountsPage() {
     (
       provider: string | undefined,
       definitions: AccountQuotaWindowDefinition[],
-      snapshots: AccountQuotaSnapshotWindow[]
+      snapshots: AccountQuotaSnapshotWindow[],
+      snapshotUnavailable = false
     ): AccountQuotaWindowDefinition[] =>
       mergeAccountQuotaSnapshotWindows(definitions, snapshots, {
         provider,
         locale: i18n.language,
+        snapshotUnavailable,
         getLabel: (snapshot) => {
-          if (provider === 'claude' && snapshot.provider_window_id === 'extra-usage') {
-            return t('claude_quota.extra_usage_label');
+          if (provider === 'claude') {
+            if (snapshot.provider_window_id === 'extra-usage') {
+              return t('claude_quota.extra_usage_label');
+            }
+            if (
+              snapshot.provider_window_id === 'five-hour' &&
+              (snapshot.model_scope_kind?.trim().toLowerCase() || 'all') === 'all'
+            ) {
+              return t('claude_quota.five_hour');
+            }
+            if (
+              snapshot.provider_window_id === 'seven-day' &&
+              (snapshot.model_scope_kind?.trim().toLowerCase() || 'all') === 'all'
+            ) {
+              return t('claude_quota.seven_day');
+            }
           }
           if (
             snapshot.provider_window_id.startsWith('generic:') ||
@@ -5646,14 +6064,20 @@ export function AccountsPage() {
     }
     const result = new Map<string, AccountQuotaWindowDefinition[]>();
     quotaWindowDefinitionsByRowKey.forEach((definitions, rowKey) => {
+      const provider = providerByRowKey.get(rowKey);
+      const snapshotWindows = quotaSnapshotWindowsByRowKey.get(rowKey) ?? [];
+      const isDegraded = quotaSnapshotDegradedRowKeys.has(rowKey);
+      const shouldMarkSnapshotUnavailable =
+        isDegraded && (requiresConfirmedQuotaLifecycle(provider) || snapshotWindows.length > 0);
       const merged = mergeQuotaSnapshotWindowsForRow(
-        providerByRowKey.get(rowKey),
+        provider,
         definitions,
-        quotaSnapshotWindowsByRowKey.get(rowKey) ?? []
+        snapshotWindows,
+        shouldMarkSnapshotUnavailable
       );
       result.set(
         rowKey,
-        quotaSnapshotDegradedRowKeys.has(rowKey)
+        shouldMarkSnapshotUnavailable
           ? merged.map((definition) => ({ ...definition, snapshotUnavailable: true }))
           : merged
       );
@@ -5705,40 +6129,29 @@ export function AccountsPage() {
     const snapshot = getEffectiveCodexHeaderSnapshot(selectedRow.raw);
     return snapshot ? `${snapshot.event_hash}\u0000${snapshot.timestamp_ms}` : '';
   }, [getEffectiveCodexHeaderSnapshot, selectedRow]);
-  const accountWindowUsageAutoLoadKey = useMemo(
-    () =>
-      JSON.stringify({
-        checking: featureAvailability.checking,
-        managerConnectionFingerprint,
-        requestMonitoringAvailable: featureAvailability.requestMonitoringAvailable,
-        selectedRowKey: selectedRow?.selectionKey ?? selectedRowKey,
-        selectedRowIdentitySignature,
-        selectedHeaderSnapshotRevision,
-        historyRevision: accountHistoryRefreshRevision,
-        historyAutoRevision: accountHistoryAutoRefreshRevision,
-        quotaRevision: accountQuotaRefreshRevision,
-      }),
-    [
-      accountHistoryAutoRefreshRevision,
-      accountHistoryRefreshRevision,
-      accountQuotaRefreshRevision,
-      featureAvailability.checking,
-      featureAvailability.requestMonitoringAvailable,
-      managerConnectionFingerprint,
-      selectedRow,
-      selectedHeaderSnapshotRevision,
-      selectedRowIdentitySignature,
-      selectedRowKey,
-    ]
-  );
+  const accountWindowUsageScope = JSON.stringify({
+    checking: featureAvailability.checking,
+    headerSnapshotLoadKey,
+    selectedRowKey,
+    provider: selectedRow?.provider,
+    selectedRowIdentitySignature,
+    credentialRevision: selectedRow
+      ? getCredentialEvidenceBoundary(selectedRow.raw).localAtMs
+      : null,
+    historyRevision: accountHistoryRefreshRevision,
+    quotaRevision: accountQuotaRefreshRevision,
+    workspaceRevision: accountHistoryManualRefreshRevision,
+  });
   const selectEffectiveListDefinitions = useCallback(
     (
       row: AccountRow,
-      localDefinitions: AccountQuotaWindowDefinition[],
+      liveDisplayWindows: AccountQuotaDisplayWindow[],
+      allLiveDefinitions: AccountQuotaWindowDefinition[],
+      fallbackLocalListDefinitions: AccountQuotaWindowDefinition[],
       effectiveDefinitions: AccountQuotaWindowDefinition[] | undefined
     ): AccountQuotaWindowDefinition[] => {
       if (!effectiveDefinitions || effectiveDefinitions.length === 0) {
-        return localDefinitions;
+        return fallbackLocalListDefinitions;
       }
       const activeEffectiveDefinitions = effectiveDefinitions.filter(
         (definition) =>
@@ -5746,33 +6159,64 @@ export function AccountsPage() {
       );
       const candidateDefinitions =
         activeEffectiveDefinitions.length > 0 ? activeEffectiveDefinitions : effectiveDefinitions;
-      const selectedKeys = new Set(localDefinitions.map((definition) => definition.key));
-      const selectedProviderWindowIds = new Set(
-        localDefinitions.map((definition) => definition.providerWindowId)
-      );
-      const matched = candidateDefinitions.filter(
-        (definition) =>
-          selectedKeys.has(definition.key) ||
-          selectedKeys.has(definition.display?.key) ||
-          selectedProviderWindowIds.has(definition.providerWindowId)
-      );
-      if (matched.length > 0) return matched;
-      // When live quota windows are absent, mirror resolveAccountRowContext and
-      // select the main-list windows directly from persisted snapshot definitions.
-      const mergedDisplayWindows = candidateDefinitions.map((definition) => ({
-        ...definition.display,
-        resetAtMs: definition.cycleEndMs ?? definition.display.resetAtMs,
-      }));
+      const mergedByKey = new Map<string, AccountQuotaDisplayWindow>();
+      const consumedKeys = new Set<string>();
+      for (const definition of candidateDefinitions) {
+        mergedByKey.set(definition.display.key, {
+          ...definition.display,
+          resetAtMs: definition.cycleEndMs ?? definition.display.resetAtMs,
+        });
+      }
+      const orderedWindows: AccountQuotaDisplayWindow[] = [];
+      for (const liveWindow of liveDisplayWindows) {
+        const mergedWindow = mergedByKey.get(liveWindow.key);
+        if (mergedWindow) {
+          orderedWindows.push(mergedWindow);
+          consumedKeys.add(liveWindow.key);
+        }
+      }
+      for (const definition of candidateDefinitions) {
+        if (consumedKeys.has(definition.display.key)) continue;
+        const mergedWindow = mergedByKey.get(definition.display.key);
+        if (mergedWindow) {
+          orderedWindows.push(mergedWindow);
+        }
+      }
       const mainListWindows = selectAccountQuotaMainListWindows(
         row,
-        mergedDisplayWindows,
+        orderedWindows,
         getMainListQuotaWindowLimit(effectiveLayoutMode, row)
       );
-      const mainKeys = new Set(mainListWindows.map((window) => window.key));
-      const selectedFromSnapshots = candidateDefinitions.filter(
-        (definition) => mainKeys.has(definition.display.key) || mainKeys.has(definition.key)
-      );
-      return selectedFromSnapshots.length > 0 ? selectedFromSnapshots : localDefinitions;
+      const matched: AccountQuotaWindowDefinition[] = [];
+      const seenDefinitions = new Set<AccountQuotaWindowDefinition>();
+      for (const selectedWindow of mainListWindows) {
+        const selectedScopeIdentity = selectedWindow.modelScope
+          ? getQuotaWindowScopeIdentity(selectedWindow.key, selectedWindow.modelScope)
+          : null;
+        const resolved =
+          candidateDefinitions.find(
+            (definition) =>
+              definition.key === selectedWindow.key || definition.display?.key === selectedWindow.key
+          ) ??
+          (selectedScopeIdentity
+            ? candidateDefinitions.find(
+                (definition) =>
+                  getQuotaWindowScopeIdentity(definition.providerWindowId, definition.modelScope) ===
+                  selectedScopeIdentity
+              )
+            : candidateDefinitions.find(
+                (definition) => definition.providerWindowId === selectedWindow.key
+              )) ??
+          allLiveDefinitions.find(
+            (definition) =>
+              definition.key === selectedWindow.key || definition.display?.key === selectedWindow.key
+          );
+        if (resolved && !seenDefinitions.has(resolved)) {
+          seenDefinitions.add(resolved);
+          matched.push(resolved);
+        }
+      }
+      return matched.length > 0 ? matched : fallbackLocalListDefinitions;
     },
     [effectiveLayoutMode]
   );
@@ -5807,23 +6251,39 @@ export function AccountsPage() {
     quotaDisplayWindowsByRowKey,
     quotaWindowDefinitionsByRowKey,
   ]);
+  const shouldSyncListQuotaSnapshots = useCallback(
+    (row: AccountRow): boolean =>
+      requiresConfirmedQuotaLifecycle(row.provider) ||
+      row.provider === CODEX_CONFIG.type ||
+      (!isNativeQuotaProvider(row.provider) && isCredentialQuotaSupported(row)),
+    []
+  );
   const listQuotaWindowsByRowKey = useMemo(() => {
     const result = new Map<string, AccountQuotaWindowDefinition[]>();
     for (const row of pageRows) {
-      const localDefinitions = localListQuotaWindowsByRowKey.get(row.selectionKey) ?? [];
-      // Claude list rows consume the same merged lifecycle as the detail
-      // quota tab so current-cycle usage and forecast share one generation.
-      if (row.provider === CLAUDE_CONFIG.type) {
+      const localListDefinitions = localListQuotaWindowsByRowKey.get(row.selectionKey) ?? [];
+      const allLiveDefinitions =
+        quotaWindowDefinitionsByRowKey.get(row.selectionKey) ?? localListDefinitions;
+      const liveDisplayWindows =
+        quotaDisplayWindowsByRowKey.get(row.selectionKey) ??
+        allLiveDefinitions.map((definition) => definition.display);
+      // Claude, Antigravity, Codex, and quota-capable generic plugin list rows
+      // consume the same merged snapshot lifecycle as the detail quota tab so
+      // persisted plugin descriptions, idle Codex boundary suppression, and
+      // current-cycle usage stay consistent on initial list load and reload.
+      if (shouldSyncListQuotaSnapshots(row)) {
         result.set(
           row.selectionKey,
           selectEffectiveListDefinitions(
             row,
-            localDefinitions,
+            liveDisplayWindows,
+            allLiveDefinitions,
+            localListDefinitions,
             effectiveQuotaWindowDefinitionsByRowKey.get(row.selectionKey)
           )
         );
       } else {
-        result.set(row.selectionKey, localDefinitions);
+        result.set(row.selectionKey, localListDefinitions);
       }
     }
     return result;
@@ -5831,15 +6291,17 @@ export function AccountsPage() {
     effectiveQuotaWindowDefinitionsByRowKey,
     localListQuotaWindowsByRowKey,
     pageRows,
+    quotaDisplayWindowsByRowKey,
+    quotaWindowDefinitionsByRowKey,
     selectEffectiveListDefinitions,
+    shouldSyncListQuotaSnapshots,
   ]);
-  const isListQueryContextMatching = useMemo(() => {
-    if (!listWindowUsageQueryContext) return false;
-    if (listWindowUsageQueryContext.pageKeys.length !== pageRows.length) return false;
-    return pageRows.every(
-      (row, idx) => listWindowUsageQueryContext.pageKeys[idx] === row.selectionKey
-    );
-  }, [listWindowUsageQueryContext, pageRows]);
+  const currentPageRowKeySet = useMemo(
+    () => new Set(pageRows.map((row) => row.selectionKey)),
+    [pageRows]
+  );
+  const currentPageRowKeySetRef = useRef<Set<string>>(currentPageRowKeySet);
+  currentPageRowKeySetRef.current = currentPageRowKeySet;
   // The auth index can stay unchanged while the credential account changes.
   // Only reuse a window-usage snapshot for the exact identity it queried.
   const listWindowUsageIdentityByRowKey = useMemo(
@@ -5852,82 +6314,145 @@ export function AccountsPage() {
       ),
     [pageRows]
   );
-  const listWindowUsageIdentitySignature = JSON.stringify(
-    Array.from(listWindowUsageIdentityByRowKey)
-  );
   const listWindowUsageTargets = useMemo(() => {
     if (pageRows.length === 0) return [];
-    const asOfMs = isListQueryContextMatching
-      ? listWindowUsageQueryContext!.asOfMs
-      : undefined;
-    return buildAccountWindowUsageTargetEntries(pageRows, listQuotaWindowsByRowKey, asOfMs);
-  }, [isListQueryContextMatching, listQuotaWindowsByRowKey, listWindowUsageQueryContext, pageRows]);
-  const matchingListWindowUsageByKey = useMemo(
-    () =>
-      isListQueryContextMatching
-        ? filterAccountWindowUsageByTargetRanges(
-            listWindowUsageTargets.filter(
-              (entry) =>
-                listWindowUsageQueryContext?.identityByRowKey.get(entry.rowKey) ===
-                listWindowUsageIdentityByRowKey.get(entry.rowKey)
-            ),
-            listWindowUsageByKey
-          )
-        : new Map<string, MonitoringAccountWindowUsageItem>(),
+    return pageRows.flatMap((row) => {
+      const asOfMs = listWindowUsageState?.asOfMsByRowKey.get(row.selectionKey);
+      return buildAccountWindowUsageTargetEntries([row], listQuotaWindowsByRowKey, asOfMs);
+    });
+  }, [listQuotaWindowsByRowKey, listWindowUsageState, pageRows]);
+  const matchingListWindowUsageByKey = useMemo(() => {
+    if (!listWindowUsageState) {
+      return new Map<string, MonitoringAccountWindowUsageItem>();
+    }
+    const flattenedUsageByKey = new Map<string, MonitoringAccountWindowUsageItem>();
+    listWindowUsageState.usageByRowKey.forEach((rowMap, rowKey) => {
+      if (!currentPageRowKeySet.has(rowKey)) return;
+      rowMap.forEach((item, requestKey) => {
+        flattenedUsageByKey.set(requestKey, item);
+      });
+    });
+    return filterAccountWindowUsageByTargetRanges(
+      listWindowUsageTargets.filter(
+        (entry) =>
+          listWindowUsageState.asOfMsByRowKey.has(entry.rowKey) &&
+          listWindowUsageState.identityByRowKey.get(entry.rowKey) ===
+            listWindowUsageIdentityByRowKey.get(entry.rowKey)
+      ),
+      flattenedUsageByKey
+    );
+  }, [
+    currentPageRowKeySet,
+    listWindowUsageIdentityByRowKey,
+    listWindowUsageState,
+    listWindowUsageTargets,
+  ]);
+  const nonCodexPageRows = useMemo(
+    () => pageRows.filter((row) => row.provider !== CODEX_CONFIG.type),
+    [pageRows]
+  );
+  const codexPageRows = useMemo(
+    () => pageRows.filter((row) => row.provider === CODEX_CONFIG.type),
+    [pageRows]
+  );
+  const buildListScopeDefinitionsSignature = useCallback(
+    (rows: AccountRow[]) =>
+      JSON.stringify(
+        rows.map((row) => {
+          const definitions = localListQuotaWindowsByRowKey.get(row.selectionKey) ?? [];
+          const tracksListSnapshots = shouldSyncListQuotaSnapshots(row);
+          const fullDefinitions = tracksListSnapshots
+            ? (quotaWindowDefinitionsByRowKey.get(row.selectionKey) ?? definitions)
+            : null;
+          return {
+            rowKey: row.selectionKey,
+            ...(tracksListSnapshots
+              ? { layoutLimit: getMainListQuotaWindowLimit(effectiveLayoutMode, row) }
+              : {}),
+            definitions: definitions.map((def) => ({
+              key: def.key,
+              providerWindowId: def.providerWindowId,
+              windowMode: def.windowMode,
+              modelScope: def.modelScope,
+              boundaryAccuracy: def.boundaryAccuracy,
+              cycleStartMs: def.cycleStartMs,
+              cycleEndMs: def.cycleEndMs,
+              durationSeconds: def.durationSeconds,
+              stale: def.stale,
+              availability: def.availability,
+              // Track usedPercent (and generic bucket description) without observedAtMs
+              // so batch quota refreshes persist value updates without N+1 sync bursts.
+              ...(tracksListSnapshots
+                ? {
+                    usedPercent: def.usedPercent,
+                    description: def.display.description,
+                  }
+                : {}),
+            })),
+            // Track full local definitions (e.g. hidden weekly buckets on compact
+            // cards) so non-visible quota counter changes still persist snapshots.
+            ...(fullDefinitions
+              ? {
+                  lifecycleDefinitions: fullDefinitions.map((def) => ({
+                    key: def.key,
+                    providerWindowId: def.providerWindowId,
+                    modelScope: def.modelScope,
+                    cycleStartMs: def.cycleStartMs,
+                    cycleEndMs: def.cycleEndMs,
+                    usedPercent: def.usedPercent,
+                    description: def.display.description,
+                  })),
+                }
+              : {}),
+          };
+        })
+      ),
     [
-      isListQueryContextMatching,
-      listWindowUsageByKey,
-      listWindowUsageIdentityByRowKey,
-      listWindowUsageQueryContext,
-      listWindowUsageTargets,
+      effectiveLayoutMode,
+      localListQuotaWindowsByRowKey,
+      quotaWindowDefinitionsByRowKey,
+      shouldSyncListQuotaSnapshots,
     ]
   );
-  const listWindowUsageDefinitionsSignature = useMemo(() => {
-    const payload = pageRows.map((row) => {
-      const definitions = localListQuotaWindowsByRowKey.get(row.selectionKey) ?? [];
-      const isClaude = row.provider === CLAUDE_CONFIG.type;
-      return {
-        rowKey: row.selectionKey,
-        definitions: definitions.map((def) => ({
-          key: def.key,
-          providerWindowId: def.providerWindowId,
-          windowMode: def.windowMode,
-          modelScope: def.modelScope,
-          boundaryAccuracy: def.boundaryAccuracy,
-          cycleStartMs: def.cycleStartMs,
-          cycleEndMs: def.cycleEndMs,
-          durationSeconds: def.durationSeconds,
-          stale: def.stale,
-          availability: def.availability,
-          // Claude reset grants can drop usedPercent within the same natural
-          // reset boundary; track usedPercent without observedAtMs so batch
-          // quota refreshes do not trigger redundant N+1 snapshot sync bursts.
-          ...(isClaude ? { usedPercent: def.usedPercent } : {}),
-        })),
-      };
-    });
-    return JSON.stringify(payload);
-  }, [localListQuotaWindowsByRowKey, pageRows]);
-  const listWindowUsageAutoContextKey = useMemo(
-    () =>
-      JSON.stringify({
+  const buildListScopeAutoLoadKey = useCallback(
+    (scopeRows: AccountRow[]) => {
+      if (scopeRows.length === 0) return '';
+      const sortedRows = [...scopeRows].sort((a, b) =>
+        a.selectionKey.localeCompare(b.selectionKey)
+      );
+      const contextKey = JSON.stringify({
         checking: featureAvailability.checking,
         managerConnectionFingerprint,
         requestMonitoringAvailable: featureAvailability.requestMonitoringAvailable,
-        pageKeys: pageRows.map((r) => r.selectionKey),
-        identitySignature: listWindowUsageIdentitySignature,
-        definitionsSignature: listWindowUsageDefinitionsSignature,
-      }),
+        scopeKeys: sortedRows.map((r) => r.selectionKey),
+        identitySignature: JSON.stringify(
+          sortedRows.map((r) => [
+            r.selectionKey,
+            listWindowUsageIdentityByRowKey.get(r.selectionKey) ?? '',
+          ])
+        ),
+        definitionsSignature: buildListScopeDefinitionsSignature(sortedRows),
+      });
+      return `${contextKey}\u0000${accountHistoryAutoRefreshRevision}\u0000${listWindowUsageRefreshRevision}`;
+    },
     [
+      accountHistoryAutoRefreshRevision,
+      buildListScopeDefinitionsSignature,
       featureAvailability.checking,
       featureAvailability.requestMonitoringAvailable,
-      listWindowUsageDefinitionsSignature,
-      listWindowUsageIdentitySignature,
+      listWindowUsageIdentityByRowKey,
+      listWindowUsageRefreshRevision,
       managerConnectionFingerprint,
-      pageRows,
     ]
   );
-  const listWindowUsageAutoLoadKey = `${listWindowUsageAutoContextKey}\u0000${accountHistoryAutoRefreshRevision}\u0000${listWindowUsageRefreshRevision}`;
+  const nonCodexListAutoLoadKey = useMemo(
+    () => buildListScopeAutoLoadKey(nonCodexPageRows),
+    [buildListScopeAutoLoadKey, nonCodexPageRows]
+  );
+  const codexListAutoLoadKey = useMemo(
+    () => buildListScopeAutoLoadKey(codexPageRows),
+    [buildListScopeAutoLoadKey, codexPageRows]
+  );
   const accountDisplayHint = t(
     accountDisplayMode === 'masked'
       ? 'accounts.show_full_credentials_hint'
@@ -6313,20 +6838,42 @@ export function AccountsPage() {
 
   useEffect(() => {
     const pendingSearches = pendingWorkspaceSearchesRef.current;
+    if (!isRouteActive) {
+      // A parked route no longer owns any outstanding URL writes.
+      pendingSearches.length = 0;
+      workspaceLocationPhaseRef.current = 'parked';
+      return;
+    }
+    const phase = workspaceLocationPhaseRef.current;
+    workspaceLocationPhaseRef.current = 'active';
     const echoIndex = pendingSearches.indexOf(location.search);
     if (echoIndex >= 0) {
       // A URL this page wrote from its own state. The state may already be newer
       // (fast typing), so re-applying this older URL would drop the latest input.
       pendingSearches.splice(0, echoIndex + 1);
+      lastAppliedLocationSearchRef.current = location.search;
       return;
     }
     pendingSearches.length = 0;
-    const fallback = hasProcessedInitialWorkspaceLocationRef.current
-      ? DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE
-      : initialWorkspaceUiState;
-    hasProcessedInitialWorkspaceLocationRef.current = true;
+    if (lastAppliedLocationSearchRef.current === location.search) return;
+
+    lastAppliedLocationSearchRef.current = location.search;
+    let fallback = DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE;
+    if (phase === 'initial') {
+      fallback = initialWorkspaceUiState;
+    } else if (phase === 'parked' && !location.search) {
+      // On sidebar return, let the list write its URL without reapplying filters
+      // (which resets pagination). Only transient views need to be closed.
+      const current = workspaceUrlStateRef.current;
+      if (current.view === 'accounts' && !current.account && !current.editor) {
+        lastWorkspaceNavigationRef.current = null;
+        syncingWorkspaceLocationRef.current = false;
+        return;
+      }
+      fallback = current;
+    }
     applyWorkspaceUrlState(location.search, fallback);
-  }, [applyWorkspaceUrlState, initialWorkspaceUiState, location.search]);
+  }, [applyWorkspaceUrlState, initialWorkspaceUiState, isRouteActive, location.search]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -6335,7 +6882,7 @@ export function AccountsPage() {
 
   useEffect(() => {
     // Write URL state back only while this page still owns the route.
-    if (location.pathname !== accountsRoutePathnameRef.current) return;
+    if (!isRouteActive || location.pathname !== accountsRoutePathnameRef.current) return;
     if (syncingWorkspaceLocationRef.current) {
       syncingWorkspaceLocationRef.current = false;
       return;
@@ -6353,10 +6900,10 @@ export function AccountsPage() {
     lastWorkspaceNavigationRef.current = nextSearch;
     pendingWorkspaceSearchesRef.current.push(nextSearch);
     navigate({ pathname: location.pathname, search: nextSearch }, { replace: true });
-  }, [location.pathname, location.search, navigate, workspaceUrlState]);
+  }, [isRouteActive, location.pathname, location.search, navigate, workspaceUrlState]);
 
   useEffect(() => {
-    if (typeof window === 'undefined') return undefined;
+    if (!isRouteActive || typeof window === 'undefined') return undefined;
     const syncWorkspaceFromHash = () => {
       if (configurationEditor.dirty || configurationEditor.state?.saving) return;
       applyWorkspaceUrlState(
@@ -6366,10 +6913,16 @@ export function AccountsPage() {
     };
     window.addEventListener('hashchange', syncWorkspaceFromHash);
     return () => window.removeEventListener('hashchange', syncWorkspaceFromHash);
-  }, [applyWorkspaceUrlState, configurationEditor.dirty, configurationEditor.state?.saving]);
+  }, [
+    applyWorkspaceUrlState,
+    configurationEditor.dirty,
+    configurationEditor.state?.saving,
+    isRouteActive,
+  ]);
 
   useEffect(() => {
     if (
+      !isRouteActive ||
       typeof window === 'undefined' ||
       !window.history ||
       typeof window.history.replaceState !== 'function'
@@ -6425,6 +6978,7 @@ export function AccountsPage() {
     configurationEditor.dirty,
     configurationSaving,
     confirmConfigurationDiscard,
+    isRouteActive,
     location.hash,
     location.pathname,
     location.search,
@@ -6667,7 +7221,7 @@ export function AccountsPage() {
     setHistoryRefreshing(false);
     usageValuesRequestIdRef.current += 1;
     usageValuesAutoLoadKeyRef.current = null;
-    accountWindowUsageAutoLoadKeyRef.current = null;
+    accountWindowUsageLoadRef.current = null;
     setAccountWindowUsageQueryContext(null);
     detailEventsRequestIdRef.current += 1;
     detailEventsAutoLoadKeyRef.current = null;
@@ -6903,11 +7457,14 @@ export function AccountsPage() {
     async (
       rows: AccountRow[],
       controller: AbortController,
-      isCurrentRequest: () => boolean
+      isCurrentRequest: () => boolean,
+      options: { includePreviousPeriodEvidence?: boolean; allowUpgrade?: boolean } = {}
     ): Promise<{
       windowsByRowKey: Map<string, AccountQuotaSnapshotWindow[]>;
       degradedRowKeys: Set<string>;
     } | null> => {
+      const includePreviousPeriodEvidence = options.includePreviousPeriodEvidence !== false;
+      const allowUpgrade = options.allowUpgrade !== false;
       const MAX_WRITE_ENTRIES = 400;
       const MAX_WRITE_MUTATIONS = 400;
       const MAX_QUERY_ACCOUNTS = 200;
@@ -6997,6 +7554,7 @@ export function AccountsPage() {
         connectionGen: number;
         startToken: number;
         signature: string;
+        includePreviousPeriodEvidence: boolean;
         batchAbortController: AbortController;
         batchEntries: Array<{ waiters: Set<symbol> }>;
         waiters: Set<symbol>;
@@ -7012,10 +7570,16 @@ export function AccountsPage() {
       const batchAbortController = new AbortController();
       const batchEntries: Array<{ waiters: Set<symbol> }> = [];
 
+      const rowWriteSigByKey = new Map<string, string>();
       for (const row of uniqueRows) {
         const rowKey = row.selectionKey;
+        const writeEntries = rowWriteEntriesByKey.get(rowKey) ?? [];
+        const writeSig = writeEntries.length > 0 ? JSON.stringify(writeEntries) : '';
+        if (writeSig) {
+          rowWriteSigByKey.set(rowKey, writeSig);
+        }
         const signature = JSON.stringify({
-          writeEntries: rowWriteEntriesByKey.get(rowKey) ?? [],
+          writeEntries,
           queryAccount: queryAccountByRowKey.get(rowKey) ?? null,
         });
         const existing = quotaSnapshotInFlightRef.current.get(rowKey);
@@ -7039,6 +7603,7 @@ export function AccountsPage() {
           connectionGen,
           startToken,
           signature,
+          includePreviousPeriodEvidence,
           batchAbortController,
           batchEntries,
           waiters: new Set([waiterToken]),
@@ -7074,14 +7639,25 @@ export function AccountsPage() {
         void (async () => {
           const batchSignal = batchAbortController.signal;
           const isBatchActive = () => isBatchConnectionCurrent() && !batchSignal.aborted;
-          const batchWriteEntries = newRows.flatMap(
-            (row) => rowWriteEntriesByKey.get(row.selectionKey) ?? []
-          );
+          const rowsNeedingWrite = newRows.filter((row) => {
+            const writeSig = rowWriteSigByKey.get(row.selectionKey);
+            if (!writeSig) return false;
+            return quotaSnapshotLastWrittenSigRef.current.get(row.selectionKey) !== writeSig;
+          });
+          const expectedWriteEntriesByRowKey = new Map<string, number>();
+          const succeededWriteEntriesByRowKey = new Map<string, number>();
+          const rowHasWriteWindows = new Set<string>();
+          newRows.forEach((row) => {
+            const entries = rowWriteEntriesByKey.get(row.selectionKey) ?? [];
+            if (entries.some((entry) => entry.windows.length > 0)) {
+              rowHasWriteWindows.add(row.selectionKey);
+            }
+          });
           const failedWriteRowKeys = new Set<string>();
           const outcomes = new Map<string, Exclude<RowOutcome, null>>();
 
           try {
-            if (batchWriteEntries.length > 0) {
+            if (rowsNeedingWrite.length > 0) {
               let batch: AccountQuotaSnapshotWriteEntry[] = [];
               let batchMutations = 0;
               const flushWriteBatch = async () => {
@@ -7096,6 +7672,14 @@ export function AccountsPage() {
                     currentBatch,
                     batchSignal
                   );
+                  if (!isBatchActive()) return;
+                  currentBatch.forEach((entry) => {
+                    if (!entry.row_key) return;
+                    succeededWriteEntriesByRowKey.set(
+                      entry.row_key,
+                      (succeededWriteEntriesByRowKey.get(entry.row_key) ?? 0) + 1
+                    );
+                  });
                 } catch {
                   if (!isBatchActive()) return;
                   currentBatch.forEach((entry) => {
@@ -7107,24 +7691,55 @@ export function AccountsPage() {
                   // block reading previously persisted lifecycle evidence.
                 }
               };
-              for (const entry of batchWriteEntries) {
-                const entryMutations = Math.max(
-                  1,
-                  entry.windows.length + (entry.removed_windows?.length ?? 0)
+              for (const row of rowsNeedingWrite) {
+                const rowEntries = rowWriteEntriesByKey.get(row.selectionKey) ?? [];
+                if (rowEntries.length === 0) continue;
+                expectedWriteEntriesByRowKey.set(row.selectionKey, rowEntries.length);
+                const rowMutations = rowEntries.reduce(
+                  (sum, entry) =>
+                    sum + Math.max(1, entry.windows.length + (entry.removed_windows?.length ?? 0)),
+                  0
                 );
                 if (
                   batch.length > 0 &&
-                  (batch.length >= MAX_WRITE_ENTRIES ||
-                    batchMutations + entryMutations > MAX_WRITE_MUTATIONS)
+                  rowEntries.length <= MAX_WRITE_ENTRIES &&
+                  rowMutations <= MAX_WRITE_MUTATIONS &&
+                  (batch.length + rowEntries.length > MAX_WRITE_ENTRIES ||
+                    batchMutations + rowMutations > MAX_WRITE_MUTATIONS)
                 ) {
                   await flushWriteBatch();
                   if (!isBatchActive()) return;
                 }
-                batch.push(entry);
-                batchMutations += entryMutations;
+                for (const entry of rowEntries) {
+                  const entryMutations = Math.max(
+                    1,
+                    entry.windows.length + (entry.removed_windows?.length ?? 0)
+                  );
+                  if (
+                    batch.length > 0 &&
+                    (batch.length >= MAX_WRITE_ENTRIES ||
+                      batchMutations + entryMutations > MAX_WRITE_MUTATIONS)
+                  ) {
+                    await flushWriteBatch();
+                    if (!isBatchActive()) return;
+                  }
+                  batch.push(entry);
+                  batchMutations += entryMutations;
+                }
               }
               await flushWriteBatch();
               if (!isBatchActive()) return;
+              rowsNeedingWrite.forEach((row) => {
+                const rowKey = row.selectionKey;
+                const writeSig = rowWriteSigByKey.get(rowKey);
+                const expected = expectedWriteEntriesByRowKey.get(rowKey) ?? 0;
+                const succeeded = succeededWriteEntriesByRowKey.get(rowKey) ?? 0;
+                if (writeSig && expected > 0 && succeeded === expected && !failedWriteRowKeys.has(rowKey)) {
+                  quotaSnapshotLastWrittenSigRef.current.set(rowKey, writeSig);
+                } else {
+                  quotaSnapshotLastWrittenSigRef.current.delete(rowKey);
+                }
+              });
             }
 
             const batchQueryAccounts = newRows
@@ -7135,11 +7750,14 @@ export function AccountsPage() {
             for (let offset = 0; offset < batchQueryAccounts.length; offset += MAX_QUERY_ACCOUNTS) {
               const batch = batchQueryAccounts.slice(offset, offset + MAX_QUERY_ACCOUNTS);
               try {
+                const queryOptions = includePreviousPeriodEvidence
+                  ? { includeInactive: true }
+                  : { includeInactive: true, includePreviousPeriodEvidence: false };
                 const snapshotResponse = await accountQuotaSnapshotApi.query(
                   featureAvailability.managerServiceBase,
                   managementKey,
                   batch,
-                  { includeInactive: true },
+                  queryOptions,
                   batchSignal
                 );
                 if (!isBatchActive()) return;
@@ -7148,12 +7766,18 @@ export function AccountsPage() {
                     (candidate) => candidate.row_key === account.row_key
                   );
                   if (item) {
+                    if (item.windows.length === 0 && rowHasWriteWindows.has(account.row_key)) {
+                      quotaSnapshotLastWrittenSigRef.current.delete(account.row_key);
+                    }
                     outcomes.set(account.row_key, {
                       windows: item.windows,
                       hasItem: true,
                       degraded: failedWriteRowKeys.has(account.row_key),
                     });
                   } else {
+                    if (rowHasWriteWindows.has(account.row_key)) {
+                      quotaSnapshotLastWrittenSigRef.current.delete(account.row_key);
+                    }
                     // Missing row item preserves any cached evidence while
                     // preventing unverified extrapolation from reopening.
                     outcomes.set(account.row_key, {
@@ -7191,6 +7815,7 @@ export function AccountsPage() {
             const degradedDelta = new Map<string, boolean>();
             const resolvedOutcomes = new Map<string, RowOutcome>();
 
+            let downgradedSelectedDetailRow = false;
             newRowEntries.forEach(({ entry }, rowKey) => {
               const outcome = outcomes.get(rowKey);
               if (!outcome) {
@@ -7209,8 +7834,15 @@ export function AccountsPage() {
                   hasWindows,
                   degraded: outcome.degraded,
                 });
-                if (outcome.hasItem && outcome.windows) {
-                  windowsToCommit.set(rowKey, outcome.windows);
+                if (outcome.hasItem && resolvedWindows) {
+                  windowsToCommit.set(rowKey, resolvedWindows);
+                  if (
+                    !includePreviousPeriodEvidence &&
+                    rowKey === selectedDetailRowKeyRef.current
+                  ) {
+                    accountWindowUsageLoadRef.current = null;
+                    downgradedSelectedDetailRow = true;
+                  }
                 }
                 degradedDelta.set(rowKey, outcome.degraded);
                 resolvedOutcomes.set(rowKey, {
@@ -7233,12 +7865,21 @@ export function AccountsPage() {
 
             if (windowsToCommit.size > 0) {
               setQuotaSnapshotWindowsByRowKey((current) => {
+                let changed = false;
                 const next = new Map(current);
                 windowsToCommit.forEach((windows, rowKey) => {
+                  const existing = current.get(rowKey);
+                  if (existing && JSON.stringify(existing) === JSON.stringify(windows)) {
+                    return;
+                  }
+                  changed = true;
                   next.set(rowKey, windows);
                 });
-                return next;
+                return changed ? next : current;
               });
+            }
+            if (downgradedSelectedDetailRow) {
+              setQuotaDetailSnapshotDowngradeRevision((rev) => rev + 1);
             }
             if (degradedDelta.size > 0) {
               setQuotaSnapshotDegradedRowKeys((current) => {
@@ -7293,6 +7934,35 @@ export function AccountsPage() {
             degradedRowKeys.add(rowKey);
           }
         });
+        if (includePreviousPeriodEvidence && allowUpgrade) {
+          const rowsNeedingPreviousPeriod = uniqueRows.filter((row) =>
+            joinedEntries.some(
+              ({ rowKey, entry }) =>
+                rowKey === row.selectionKey && !entry.includePreviousPeriodEvidence
+            )
+          );
+          if (rowsNeedingPreviousPeriod.length > 0) {
+            const upgraded = await synchronizeAccountQuotaSnapshots(
+              rowsNeedingPreviousPeriod,
+              controller,
+              isCurrentRequest,
+              { includePreviousPeriodEvidence: true, allowUpgrade: false }
+            );
+            if (!upgraded || !isCurrentRequest() || !isBatchConnectionCurrent()) {
+              return null;
+            }
+            upgraded.windowsByRowKey.forEach((windows, rowKey) => {
+              windowsByRowKey.set(rowKey, windows);
+            });
+            rowsNeedingPreviousPeriod.forEach((row) => {
+              if (upgraded.degradedRowKeys.has(row.selectionKey)) {
+                degradedRowKeys.add(row.selectionKey);
+              } else {
+                degradedRowKeys.delete(row.selectionKey);
+              }
+            });
+          }
+        }
         return { windowsByRowKey, degradedRowKeys };
       } finally {
         controller.signal.removeEventListener('abort', releaseWaiter);
@@ -7357,7 +8027,8 @@ export function AccountsPage() {
         const mergedDefinitions = mergeQuotaSnapshotWindowsForRow(
           selectedRow.provider,
           localDefinitions,
-          snapshotWindows
+          snapshotWindows,
+          snapshotSync?.degradedRowKeys.has(selectedRow.selectionKey) ?? false
         );
         entries = buildAccountWindowUsageTargetEntries(
           [selectedRow],
@@ -7377,12 +8048,10 @@ export function AccountsPage() {
         setAccountWindowUsageByKey(new Map());
         return;
       }
-      const response = await monitoringAnalyticsApi.getAccountWindowUsage(
+      const items = await loadWindowUsage(
         featureAvailability.managerServiceBase,
         managementKey,
-        {
-          windows: entries.map((entry) => entry.target),
-        },
+        entries,
         controller.signal
       );
       if (!isCurrentRequest()) return;
@@ -7391,16 +8060,17 @@ export function AccountsPage() {
         identitySignature: selectedRowIdentitySignature,
         asOfMs: queryAsOfMs,
       });
-      setAccountWindowUsageByKey(buildAccountWindowUsageByKey(entries, response.items ?? []));
+      setAccountWindowUsageByKey(buildAccountWindowUsageByKey(entries, items));
     } catch (err: unknown) {
       if (!isCurrentRequest()) return;
       setAccountWindowUsageError(
         err instanceof Error ? err.message : t('notification.load_failed')
       );
     } finally {
-      if (accountWindowUsageReqIdRef.current === requestId) {
-        if (accountWindowUsageAbortRef.current === controller) {
-          accountWindowUsageAbortRef.current = null;
+      if (isCurrentRequest() && accountWindowUsageAbortRef.current === controller) {
+        accountWindowUsageAbortRef.current = null;
+        if (accountWindowUsageLoadRef.current?.pendingRefresh) {
+          setWindowUsageCatchUpRevision((current) => current + 1);
         }
       }
     }
@@ -7445,6 +8115,7 @@ export function AccountsPage() {
     try {
       const toMs = Date.now();
       const authIndex = selectedRow.authIndex ? String(selectedRow.authIndex) : '';
+      const provider = selectedRow.provider?.trim();
       const response = await monitoringAnalyticsApi.getAnalytics(
         featureAvailability.managerServiceBase,
         managementKey,
@@ -7455,6 +8126,7 @@ export function AccountsPage() {
           filters: {
             auth_files: [selectedRow.fileName],
             ...(authIndex ? { auth_indices: [authIndex] } : {}),
+            ...(provider && provider !== 'unknown' ? { providers: [provider] } : {}),
           },
           include: {
             summary: true,
@@ -7495,6 +8167,9 @@ export function AccountsPage() {
       const mergeResult = targetEntries !== undefined;
       const controllerRef = mergeResult ? accountHistoryTargetAbortRef : accountHistoryAutoAbortRef;
       const managerServiceBase = featureAvailability.managerServiceBase;
+      const capturedSwrScopeKey = accountHistorySwrScopeKey;
+      const capturedSwrQueryKey = accountHistorySwrQueryKey;
+      const capturedCanUseSwrCache = canUseAccountHistorySwrCache;
       const outcomes = new Map<string, AccountHistoryLoadOutcome>();
       if (!mergeResult) {
         const activeRowKeys = new Set(entries.map((entry) => entry.rowKey));
@@ -7502,6 +8177,11 @@ export function AccountsPage() {
           accountHistoryRequestVersionsRef.current,
           activeRowKeys
         );
+        const retainedHistory = retainAccountHistoryRowKeys(
+          accountHistoryByRowKeyRef.current,
+          activeRowKeys
+        );
+        accountHistoryByRowKeyRef.current = retainedHistory;
         setAccountHistoryByRowKey((current) => retainAccountHistoryRowKeys(current, activeRowKeys));
         setAccountHistoryErrorsByRowKey((current) =>
           retainAccountHistoryRowKeys(current, activeRowKeys)
@@ -7530,6 +8210,7 @@ export function AccountsPage() {
         // A temporary monitoring capability check must not blank already loaded
         // history. Connection changes are cleared by the connection-scope effect.
         if (!mergeResult && entries.length === 0) {
+          accountHistoryByRowKeyRef.current = new Map();
           setAccountHistoryByRowKey((current) => (current.size === 0 ? current : new Map()));
         }
         setAccountHistoryLoading(accountHistoryPendingRequestsRef.current.size > 0);
@@ -7561,100 +8242,124 @@ export function AccountsPage() {
         entries.forEach((entry) => next.delete(entry.rowKey));
         return next.size === current.size ? current : next;
       });
+      const swrWriteToken = capturedCanUseSwrCache
+        ? captureSwrWriteToken(capturedSwrScopeKey, capturedSwrQueryKey)
+        : undefined;
       try {
-        const batches = buildAccountHistoryTargetBatches(entries);
-        const batchResults = await mapWithConcurrency(
-          batches,
-          MAX_CONCURRENT_ACCOUNT_HISTORY_REQUESTS,
-          async (batch) => {
-            try {
-              const response = await monitoringAnalyticsApi.getAccountHistory(
-                managerServiceBase,
-                managementKey,
-                {
-                  accounts: batch.map((entry) => entry.target),
-                },
-                controller.signal
-              );
-              return { batch, response, error: '' };
-            } catch (err: unknown) {
-              if (controller.signal.aborted) throw err;
-              return {
-                batch,
-                response: null,
-                error:
-                  err instanceof Error && err.message ? err.message : t('notification.load_failed'),
-              };
+        const priorityRowKeys = (() => {
+          const detailKey = selectedDetailRowKeyRef.current;
+          if (!detailKey || currentPageRowKeySetRef.current.has(detailKey)) {
+            return currentPageRowKeySetRef.current;
+          }
+          const combined = new Set(currentPageRowKeySetRef.current);
+          combined.add(detailKey);
+          return combined;
+        })();
+        const { visibleBatches, backgroundBatches } = mergeResult
+          ? {
+              visibleBatches: buildAccountHistoryTargetBatches(entries),
+              backgroundBatches: [] as AccountHistoryTargetEntry[][],
             }
-          }
-        );
-        if (controller.signal.aborted) return outcomes;
-        const nextHistory = new Map<string, MonitoringAccountHistoryItem>();
-        const failedRows = new Map<string, string>();
-        batchResults.forEach(({ batch, response, error }) => {
-          if (!response) {
-            batch.forEach((entry) => failedRows.set(entry.rowKey, error));
-            return;
-          }
-          buildAccountHistoryByRowKey(batch, response.items, response.generated_at_ms).forEach(
-            (item, rowKey) => nextHistory.set(rowKey, item)
-          );
-        });
-        setAccountHistoryByRowKey((current) => {
-          const merged = mergeResult
-            ? new Map(current)
-            : new Map<string, ScopedAccountHistory>();
-          entries.forEach((entry) => {
+          : partitionAccountHistoryTargetBatches(entries, priorityRowKeys);
+        const commitBatchOutcome = (
+          batch: AccountHistoryTargetEntry[],
+          response: MonitoringAccountHistoryResponse | null,
+          error: string
+        ) => {
+          if (controller.signal.aborted) return;
+          const batchHistory = response
+            ? buildAccountHistoryByRowKey(batch, response.items, response.generated_at_ms)
+            : null;
+          const currentHistory = accountHistoryByRowKeyRef.current;
+          const nextHistory = new Map(currentHistory);
+          let historyChanged = false;
+          batch.forEach((entry) => {
             const requestVersion = requestVersions.get(entry.rowKey);
             if (accountHistoryRequestVersionsRef.current.get(entry.rowKey) !== requestVersion) {
-              if (!mergeResult) {
-                const currentItem = current.get(entry.rowKey);
-                if (currentItem) merged.set(entry.rowKey, currentItem);
-              }
               return;
             }
-            if (failedRows.has(entry.rowKey)) {
-              if (!mergeResult) {
-                const currentItem = current.get(entry.rowKey);
-                if (currentItem) merged.set(entry.rowKey, currentItem);
-              }
+            if (!batchHistory) {
+              outcomes.set(entry.rowKey, { status: 'error', error });
               return;
             }
-            merged.delete(entry.rowKey);
-            const nextItem = nextHistory.get(entry.rowKey);
+            outcomes.set(entry.rowKey, { status: 'success' });
+            const nextItem = batchHistory.get(entry.rowKey);
             if (nextItem) {
-              merged.set(entry.rowKey, {
+              nextHistory.set(entry.rowKey, {
                 item: nextItem,
                 identitySignature: accountHistoryIdentityByRowKey.get(entry.rowKey) ?? '',
               });
+              historyChanged = true;
+            } else if (nextHistory.delete(entry.rowKey)) {
+              historyChanged = true;
             }
           });
-          return merged;
-        });
-        setAccountHistoryErrorsByRowKey((current) => {
-          const next = new Map(current);
-          entries.forEach((entry) => {
-            const requestVersion = requestVersions.get(entry.rowKey);
-            if (accountHistoryRequestVersionsRef.current.get(entry.rowKey) !== requestVersion) {
-              return;
-            }
-            const error = failedRows.get(entry.rowKey);
-            if (error) {
-              next.set(entry.rowKey, error);
-            } else {
-              next.delete(entry.rowKey);
-            }
-          });
-          return next;
-        });
-        entries.forEach((entry) => {
-          const requestVersion = requestVersions.get(entry.rowKey);
-          if (accountHistoryRequestVersionsRef.current.get(entry.rowKey) !== requestVersion) {
-            return;
+          if (historyChanged) {
+            accountHistoryByRowKeyRef.current = nextHistory;
+            setAccountHistoryByRowKey(nextHistory);
           }
-          const error = failedRows.get(entry.rowKey);
-          outcomes.set(entry.rowKey, error ? { status: 'error', error } : { status: 'success' });
-        });
+          setAccountHistoryErrorsByRowKey((current) => {
+            let changed = false;
+            const next = new Map(current);
+            batch.forEach((entry) => {
+              const requestVersion = requestVersions.get(entry.rowKey);
+              if (accountHistoryRequestVersionsRef.current.get(entry.rowKey) !== requestVersion) {
+                return;
+              }
+              if (!batchHistory) {
+                if (next.get(entry.rowKey) !== error) {
+                  next.set(entry.rowKey, error);
+                  changed = true;
+                }
+              } else if (next.delete(entry.rowKey)) {
+                changed = true;
+              }
+            });
+            return changed ? next : current;
+          });
+        };
+        const runBatches = async (targetBatches: AccountHistoryTargetEntry[][]) => {
+          if (targetBatches.length === 0 || controller.signal.aborted) return;
+          await mapWithConcurrency(
+            targetBatches,
+            MAX_CONCURRENT_ACCOUNT_HISTORY_REQUESTS,
+            async (batch) => {
+              try {
+                const response = await monitoringAnalyticsApi.getAccountHistory(
+                  managerServiceBase,
+                  managementKey,
+                  {
+                    accounts: batch.map((entry) => entry.target),
+                  },
+                  controller.signal
+                );
+                commitBatchOutcome(batch, response, '');
+              } catch (err: unknown) {
+                if (controller.signal.aborted) throw err;
+                const error =
+                  err instanceof Error && err.message ? err.message : t('notification.load_failed');
+                commitBatchOutcome(batch, null, error);
+              }
+            }
+          );
+        };
+        await runBatches(visibleBatches);
+        await runBatches(backgroundBatches);
+        if (controller.signal.aborted) return outcomes;
+        const merged = accountHistoryByRowKeyRef.current;
+        if (
+          capturedCanUseSwrCache &&
+          merged.size > 0 &&
+          isMountedRef.current &&
+          accountHistorySwrScopeKeyRef.current === capturedSwrScopeKey
+        ) {
+          writeSwrSnapshot<AccountHistorySwrEntries>(
+            capturedSwrScopeKey,
+            capturedSwrQueryKey,
+            Array.from(merged.entries()),
+            swrWriteToken
+          );
+        }
         return outcomes;
       } catch (err: unknown) {
         const requestWasAborted = controller.signal.aborted;
@@ -7693,7 +8398,10 @@ export function AccountsPage() {
     [
       accountHistoryAutoContextKey,
       accountHistoryIdentityByRowKey,
+      accountHistorySwrQueryKey,
+      accountHistorySwrScopeKey,
       accountHistoryTargets,
+      canUseAccountHistorySwrCache,
       featureAvailability.checking,
       featureAvailability.managerServiceBase,
       featureAvailability.requestMonitoringAvailable,
@@ -7752,6 +8460,7 @@ export function AccountsPage() {
       try {
         const toMs = Date.now();
         const authIndex = row.authIndex ? String(row.authIndex) : '';
+        const provider = row.provider?.trim();
         const response = await monitoringAnalyticsApi.getAnalytics(
           featureAvailability.managerServiceBase,
           managementKey,
@@ -7762,6 +8471,7 @@ export function AccountsPage() {
             filters: {
               auth_files: [row.fileName],
               ...(authIndex ? { auth_indices: [authIndex] } : {}),
+              ...(provider && provider !== 'unknown' ? { providers: [provider] } : {}),
             },
             include: {
               summary: true,
@@ -8372,6 +9082,416 @@ export function AccountsPage() {
     ]
   );
 
+  const readClaudeCooldownBaseline = useCallback(
+    async (row: AccountRow): Promise<ClaudeCooldownTarget | null> => {
+      const authIndex = normalizeAuthIndex(row.authIndex);
+      if (
+        row.provider !== CLAUDE_CONFIG.type ||
+        row.runtimeOnly ||
+        !authIndex ||
+        hasBlockingClaudeCredentialStatus(row.raw)
+      ) {
+        return null;
+      }
+      const { managerServiceBase, managementKey: currentManagementKey } =
+        cooldownContextRef.current;
+      const hasCachedCooldown =
+        row.raw.disabled === true ||
+        Array.from(quotaCooldownsRef.current.values()).some(
+          (cooldown) =>
+            cooldown.owner === CLAUDE_COOLDOWN_OWNER &&
+            cooldown.provider === CLAUDE_CONFIG.type &&
+            cooldown.authFileName === row.fileName &&
+            normalizeAuthIndex(cooldown.authIndex) === authIndex
+        );
+      if (!hasCachedCooldown && (quotaCooldownsLoadedRef.current || !managerServiceBase)) {
+        return null;
+      }
+      if (!managerServiceBase) return null;
+      const [liveFiles, liveCooldowns] = await Promise.all([
+        authFilesApi.list(authFilesRequestScope).then((res) => (Array.isArray(res?.files) ? res.files : [])),
+        readCodexCooldowns(managerServiceBase, currentManagementKey),
+      ]);
+      const matches = liveFiles.filter(
+        (file) => resolveCredentialIdentity(file).authIndex === authIndex
+      );
+      if (matches.length !== 1 || !hasSameClaudeCredentialIdentity(row.raw, matches[0])) {
+        return null;
+      }
+      return getClaudeCooldownTarget(matches[0], liveCooldowns);
+    },
+    [authFilesRequestScope, readCodexCooldowns]
+  );
+
+  const syncClaudeCooldown = useCallback(
+    async (params: {
+      target: ClaudeCooldownTarget;
+      capturedConnectionFingerprint: string;
+      capturedConnectionEpoch: number;
+      capturedScopeGeneration: number;
+      skipReload?: boolean;
+      extraIsCurrent?: () => boolean;
+    }): Promise<{ outcome: ClaudeCooldownOutcome; reloadSucceeded: boolean }> => {
+      const {
+        target,
+        capturedConnectionFingerprint,
+        capturedConnectionEpoch,
+        capturedScopeGeneration,
+        skipReload = false,
+        extraIsCurrent,
+      } = params;
+      const { managerServiceBase: capturedManagerServiceBase, managementKey: capturedManagementKey } =
+        cooldownContextRef.current;
+      const capturedRequestScope = authFilesRequestScope;
+      const isScopeCurrent = () => {
+        const current = cooldownContextRef.current;
+        return (
+          isMountedRef.current &&
+          connectionEpochRef.current === capturedConnectionEpoch &&
+          cooldownScopeGenerationRef.current === capturedScopeGeneration &&
+          current.connectionFingerprint === capturedConnectionFingerprint &&
+          current.managerServiceBase === capturedManagerServiceBase &&
+          current.managementKey === capturedManagementKey &&
+          (extraIsCurrent ? extraIsCurrent() : true)
+        );
+      };
+
+      const outcome = await reconcileClaudeCooldown({
+        target,
+        isCurrent: isScopeCurrent,
+        readInventory: () =>
+          authFilesApi.list(capturedRequestScope).then((res) => (Array.isArray(res?.files) ? res.files : [])),
+        readCooldowns: () => readCodexCooldowns(capturedManagerServiceBase, capturedManagementKey),
+        recoverManager: async (record) => {
+          if (
+            !capturedManagerServiceBase ||
+            typeof record.cooldownId !== 'number' ||
+            typeof record.updatedAtMs !== 'number'
+          ) {
+            return { recovered: false, reason: 'stale_generation' };
+          }
+          const response = await usageServiceApi.recoverQuotaCooldown(
+            capturedManagerServiceBase,
+            capturedManagementKey,
+            {
+              authFileName: record.authFileName,
+              authIndex: target.authIndex,
+              provider: 'claude',
+              mode: 'conditional',
+              cooldownId: record.cooldownId,
+              updatedAtMs: record.updatedAtMs,
+              ...(target.accountSnapshot
+                ? { expectedAccountSnapshot: target.accountSnapshot }
+                : {}),
+            }
+          );
+          return {
+            recovered: response?.recovered === true,
+            ...(response?.reason ? { reason: response.reason } : {}),
+          };
+        },
+      });
+
+      let reloadSucceeded = true;
+      if (!skipReload && outcome.manager !== 'not_attempted' && isScopeCurrent()) {
+        reloadSucceeded = await reloadCooldownState({
+          files: outcome.status === 'complete_success',
+          cooldowns: Boolean(capturedManagerServiceBase),
+          silent: true,
+        });
+      }
+      return { outcome, reloadSucceeded };
+    },
+    [authFilesRequestScope, readCodexCooldowns, reloadCooldownState]
+  );
+
+  const clearClaudeCooldown = useCallback(
+    (row: AccountRow) => {
+      if (row.provider !== CLAUDE_CONFIG.type || row.runtimeOnly) return;
+      const authIndex = normalizeAuthIndex(row.authIndex);
+      const storeKey = CLAUDE_CONFIG.getStoreKey?.(row.raw) ?? row.fileName;
+      const requestKey = `${CLAUDE_CONFIG.type}:${storeKey}`;
+      if (
+        clearingClaudeCooldownKeysRef.current.has(requestKey) ||
+        disableControls ||
+        configurationSaving ||
+        statusUpdating ||
+        batchFieldsUpdating
+      ) {
+        return;
+      }
+      const rawName = row.accountLabel || row.fileName;
+      const displayName = accountDisplayMode === 'full' ? rawName : maskQuotaAccountText(rawName);
+
+      showConfirmation({
+        title: t('claude_quota.cooldown_clear_confirm_title'),
+        message: t('claude_quota.cooldown_clear_confirm_message', { name: displayName }),
+        confirmText: t('claude_quota.cooldown_clear_button'),
+        cancelText: t('common.cancel'),
+        onConfirm: () => {
+          if (clearingClaudeCooldownKeysRef.current.has(requestKey)) return;
+          const {
+            managerServiceBase: capturedManagerServiceBase,
+            managementKey: capturedManagementKey,
+            connectionFingerprint: capturedConnectionFingerprint,
+          } = cooldownContextRef.current;
+          const capturedConnectionEpoch = connectionEpochRef.current;
+          const capturedScopeGeneration = cooldownScopeGenerationRef.current;
+          const capturedRequestScope = authFilesRequestScope;
+          const isClearContextCurrent = () => {
+            const current = cooldownContextRef.current;
+            return (
+              isMountedRef.current &&
+              connectionEpochRef.current === capturedConnectionEpoch &&
+              cooldownScopeGenerationRef.current === capturedScopeGeneration &&
+              current.connectionFingerprint === capturedConnectionFingerprint &&
+              current.managerServiceBase === capturedManagerServiceBase &&
+              current.managementKey === capturedManagementKey
+            );
+          };
+
+          clearingClaudeCooldownKeysRef.current.add(requestKey);
+          setClearingClaudeCooldownKeys((prev) => new Set(prev).add(requestKey));
+          void (async () => {
+            try {
+              if (!authIndex || !capturedManagerServiceBase) {
+                showNotification(
+                  t('claude_quota.cooldown_clear_blocked_identity', { name: displayName }),
+                  'warning'
+                );
+                return;
+              }
+              const [liveFiles, liveCooldowns] = await Promise.all([
+                authFilesApi
+                  .list(capturedRequestScope)
+                  .then((res) => (Array.isArray(res?.files) ? res.files : [])),
+                readCodexCooldowns(capturedManagerServiceBase, capturedManagementKey),
+              ]);
+              if (!isClearContextCurrent()) return;
+
+              const matchedFiles = liveFiles.filter(
+                (file) => resolveCredentialIdentity(file).authIndex === authIndex
+              );
+              if (
+                matchedFiles.length !== 1 ||
+                !hasSameClaudeCredentialIdentity(row.raw, matchedFiles[0])
+              ) {
+                showNotification(
+                  t('claude_quota.cooldown_clear_blocked_identity', { name: displayName }),
+                  'warning'
+                );
+                return;
+              }
+              const liveFile = matchedFiles[0];
+              const matchingManagerCooldowns = liveCooldowns.filter(
+                (cooldown) =>
+                  cooldown.owner === CLAUDE_COOLDOWN_OWNER &&
+                  cooldown.provider === CLAUDE_CONFIG.type &&
+                  cooldown.authFileName === liveFile.name &&
+                  normalizeAuthIndex(cooldown.authIndex) === authIndex
+              );
+              if (matchingManagerCooldowns.some((cooldown) => cooldown.earlyRecoveryBlocked)) {
+                showNotification(
+                  t('claude_quota.cooldown_clear_blocked_pre_disabled', { name: displayName }),
+                  'warning'
+                );
+                return;
+              }
+              if (
+                matchingManagerCooldowns.length > 1 ||
+                (matchingManagerCooldowns.length === 1 &&
+                  classifyClaudeCooldownIdentity(liveFile, matchingManagerCooldowns[0]) !==
+                    'matching')
+              ) {
+                showNotification(
+                  t('claude_quota.cooldown_clear_blocked_identity', { name: displayName }),
+                  'warning'
+                );
+                return;
+              }
+              if (hasBlockingClaudeCredentialStatus(liveFile)) {
+                showNotification(
+                  t('claude_quota.cooldown_clear_blocked_status', { name: displayName }),
+                  'warning'
+                );
+                return;
+              }
+              const baselineTarget = getClaudeCooldownTarget(liveFile, liveCooldowns);
+              if (!baselineTarget) {
+                await reloadCooldownState({
+                  files: true,
+                  cooldowns: true,
+                  silent: true,
+                });
+                if (isClearContextCurrent()) {
+                  showNotification(
+                    t('claude_quota.cooldown_clear_no_longer_active', { name: displayName }),
+                    'warning'
+                  );
+                }
+                return;
+              }
+
+              const refreshStartedAtMs = Date.now();
+              const isClaudeQuotaRequestCurrent = beginAccountQuotaRequest(
+                quotaRequestVersionsRef.current,
+                `${CLAUDE_CONFIG.type}:${storeKey}`
+              );
+              const quotaResult = await refreshQuotaWithConfig({
+                config: CLAUDE_CONFIG,
+                file: liveFile,
+                setQuota: setClaudeQuota,
+                t,
+                isCurrent: isClaudeQuotaRequestCurrent,
+                requestScope: capturedRequestScope,
+                currentState: getScopedQuotaState(CLAUDE_CONFIG, baseQuotaStores.claudeQuota, liveFile),
+              });
+              if (!isClearContextCurrent() || !isClaudeQuotaRequestCurrent()) return;
+              if (!quotaResult || quotaResult.status !== 'success') {
+                showNotification(
+                  t('claude_quota.cooldown_clear_failed', {
+                    name: displayName,
+                    message:
+                      quotaResult?.status === 'error'
+                        ? quotaResult.error
+                        : t('common.unknown_error'),
+                  }),
+                  'error'
+                );
+                return;
+              }
+
+              const rowWithLiveQuota: AccountRow = {
+                ...row,
+                raw: liveFile,
+                quota: {
+                  ...row.quota,
+                  status: 'ok',
+                  fetchedAtMs: quotaResult.state.fetchedAtMs ?? row.quota.fetchedAtMs,
+                  failedAtMs: undefined,
+                  errorStatus: undefined,
+                  error: undefined,
+                },
+              };
+              if (
+                hasBlockingClaudeCooldownDiagnostics(
+                  rowWithLiveQuota,
+                  requestEvidenceBySelectionKey.get(row.selectionKey),
+                  refreshStartedAtMs
+                )
+              ) {
+                showNotification(
+                  t('claude_quota.cooldown_clear_blocked_status', { name: displayName }),
+                  'warning'
+                );
+                return;
+              }
+              if (!isKnownHealthyClaudeQuota(quotaResult.state)) {
+                showNotification(
+                  t('claude_quota.cooldown_clear_still_exhausted', { name: displayName }),
+                  'warning'
+                );
+                return;
+              }
+
+              const { outcome, reloadSucceeded } = await syncClaudeCooldown({
+                target: baselineTarget,
+                capturedConnectionFingerprint,
+                capturedConnectionEpoch,
+                capturedScopeGeneration,
+              });
+              if (!isClearContextCurrent()) return;
+
+              if (outcome.status === 'complete_success') {
+                setListWindowUsageRefreshRevision((current) => current + 1);
+                if (selectedRowKeyRef.current === row.selectionKey) {
+                  setAccountQuotaRefreshRevision((current) => current + 1);
+                }
+                showNotification(
+                  reloadSucceeded
+                    ? t('claude_quota.cooldown_clear_success', { name: displayName })
+                    : t('claude_quota.quota_refreshed_still_paused', { name: displayName }),
+                  reloadSucceeded ? 'success' : 'warning'
+                );
+                return;
+              }
+
+              if (outcome.status === 'stale_cancelled') {
+                await reloadCooldownState({
+                  files: true,
+                  cooldowns: true,
+                  silent: true,
+                });
+                if (isClearContextCurrent()) {
+                  const reason = outcome.reason ?? '';
+                  const messageKey =
+                    reason === 'early_recovery_blocked' || reason === 'pre_disabled'
+                      ? 'claude_quota.cooldown_clear_blocked_pre_disabled'
+                      : reason === 'identity_mismatch' ||
+                          reason === 'identity_conflict' ||
+                          reason === 'missing_identity'
+                        ? 'claude_quota.cooldown_clear_blocked_identity'
+                        : reason === 'still_exhausted' || reason === 'quota_exhausted'
+                          ? 'claude_quota.cooldown_clear_still_exhausted'
+                          : reason === 'status_blocked' || reason === 'credential_failure'
+                            ? 'claude_quota.cooldown_clear_blocked_status'
+                            : 'claude_quota.cooldown_clear_no_longer_active';
+                  showNotification(t(messageKey, { name: displayName }), 'warning');
+                }
+                return;
+              }
+
+              showNotification(
+                t('claude_quota.cooldown_clear_failed', {
+                  name: displayName,
+                  message: t('common.unknown_error'),
+                }),
+                'error'
+              );
+            } catch (err: unknown) {
+              if (!isClearContextCurrent()) return;
+              const message = err instanceof Error ? err.message : t('common.unknown_error');
+              showNotification(
+                t('claude_quota.cooldown_clear_failed', { name: displayName, message }),
+                'error'
+              );
+            } finally {
+              if (
+                isMountedRef.current &&
+                connectionEpochRef.current === capturedConnectionEpoch
+              ) {
+                clearingClaudeCooldownKeysRef.current.delete(requestKey);
+                setClearingClaudeCooldownKeys((prev) => {
+                  if (!prev.has(requestKey)) return prev;
+                  const next = new Set(prev);
+                  next.delete(requestKey);
+                  return next;
+                });
+              }
+            }
+          })();
+        },
+      });
+    },
+    [
+      accountDisplayMode,
+      authFilesRequestScope,
+      baseQuotaStores.claudeQuota,
+      batchFieldsUpdating,
+      configurationSaving,
+      disableControls,
+      readCodexCooldowns,
+      reloadCooldownState,
+      requestEvidenceBySelectionKey,
+      setClaudeQuota,
+      showConfirmation,
+      showNotification,
+      statusUpdating,
+      syncClaudeCooldown,
+      t,
+    ]
+  );
+
   const clearProxyCooldown = useCallback(
     (row: AccountRow) => {
       if (row.runtimeOnly) return;
@@ -8734,6 +9854,7 @@ export function AccountsPage() {
       mode: AccountQuotaRefreshMode = 'summary',
       options: {
         batchCooldown?: { reloadFiles: boolean; reloadCooldowns: boolean };
+        reconcileClaudeCooldown?: boolean;
       } = {}
     ): Promise<AccountQuotaRefreshOutcome> => {
       const capability = resolveCredentialQuotaCapability(row);
@@ -8927,14 +10048,80 @@ export function AccountsPage() {
             ? { ...outcome, cooldownSyncFailed: true }
             : outcome;
         }
-        case CLAUDE_CONFIG.type:
-          return toAccountQuotaRefreshOutcome(
-            await refreshWithConfig(
-              CLAUDE_CONFIG,
-              setClaudeQuota,
-              getScopedQuotaState(CLAUDE_CONFIG, baseQuotaStores.claudeQuota, row.raw)
-            )
+        case CLAUDE_CONFIG.type: {
+          const shouldReconcileClaudeCooldown = options.reconcileClaudeCooldown !== false;
+          const refreshStartedAtMs = Date.now();
+          const capturedConnectionFingerprint = connectionFingerprint;
+          const capturedConnectionEpoch = connectionEpochRef.current;
+          const capturedScopeGeneration = cooldownScopeGenerationRef.current;
+          const cooldownBaseline = shouldReconcileClaudeCooldown
+            ? await readClaudeCooldownBaseline(row).catch(() => null)
+            : null;
+          const claudeStoreKey = CLAUDE_CONFIG.getStoreKey?.(row.raw) ?? row.fileName;
+          const isClaudeQuotaRequestCurrent = beginAccountQuotaRequest(
+            quotaRequestVersionsRef.current,
+            `${CLAUDE_CONFIG.type}:${claudeStoreKey}`
           );
+          const result = await refreshQuotaWithConfig({
+            config: CLAUDE_CONFIG,
+            file: row.raw,
+            setQuota: setClaudeQuota,
+            t,
+            isCurrent: isClaudeQuotaRequestCurrent,
+            requestScope: authFilesRequestScope,
+            currentState: getScopedQuotaState(CLAUDE_CONFIG, baseQuotaStores.claudeQuota, row.raw),
+          });
+          const outcome = toAccountQuotaRefreshOutcome(result);
+          if (
+            !result ||
+            result.status !== 'success' ||
+            !shouldReconcileClaudeCooldown ||
+            !isClaudeQuotaRequestCurrent()
+          ) {
+            return outcome;
+          }
+          const rowWithRefreshedQuota: AccountRow = {
+            ...row,
+            quota: {
+              ...row.quota,
+              status: 'ok',
+              fetchedAtMs: result.state.fetchedAtMs ?? row.quota.fetchedAtMs,
+              failedAtMs: undefined,
+              errorStatus: undefined,
+              error: undefined,
+            },
+          };
+          if (
+            cooldownBaseline &&
+            isKnownHealthyClaudeQuota(result.state) &&
+            !hasBlockingClaudeCooldownDiagnostics(
+              rowWithRefreshedQuota,
+              requestEvidenceBySelectionKey.get(row.selectionKey),
+              refreshStartedAtMs
+            )
+          ) {
+            const cooldownSyncResult = await syncClaudeCooldown({
+              target: cooldownBaseline,
+              capturedConnectionFingerprint,
+              capturedConnectionEpoch,
+              capturedScopeGeneration,
+              skipReload: options.batchCooldown !== undefined,
+            });
+            if (options.batchCooldown && cooldownSyncResult.outcome.manager !== 'not_attempted') {
+              options.batchCooldown.reloadFiles = true;
+              if (featureAvailability.managerServiceBase) {
+                options.batchCooldown.reloadCooldowns = true;
+              }
+            }
+            const cooldownSyncFailed =
+              cooldownSyncResult.outcome.status !== 'complete_success' ||
+              !cooldownSyncResult.reloadSucceeded;
+            return cooldownSyncFailed && outcome.status === 'success'
+              ? { ...outcome, cooldownSyncFailed: true, cooldownSyncProvider: 'claude' }
+              : outcome;
+          }
+          return outcome;
+        }
         case ANTIGRAVITY_CONFIG.type:
           return toAccountQuotaRefreshOutcome(
             await refreshWithConfig(
@@ -9030,6 +10217,7 @@ export function AccountsPage() {
       managementKey,
       managerStorageAvailable,
       readCodexCooldownBaseline,
+      readClaudeCooldownBaseline,
       requestEvidenceBySelectionKey,
       setAntigravityQuota,
       setClaudeQuota,
@@ -9038,6 +10226,7 @@ export function AccountsPage() {
       setKimiQuota,
       setXaiQuota,
       syncCodexCooldown,
+      syncClaudeCooldown,
       t,
     ]
   );
@@ -9146,11 +10335,18 @@ export function AccountsPage() {
                 'error'
               );
             } else if (cooldownSyncFailedCount > 0 || batchCooldownReloadFailed) {
+              const singleResult = currentResults[0];
+              const isClaudeSyncWarning =
+                account.provider === CLAUDE_CONFIG.type ||
+                (singleResult?.status === 'success' &&
+                  singleResult.cooldownSyncProvider === 'claude');
               showNotification(
-                t('codex_quota.cooldown_clear_failed', {
-                  name,
-                  message: t('notification.refresh_failed'),
-                }),
+                isClaudeSyncWarning
+                  ? t('claude_quota.quota_refreshed_still_paused', { name })
+                  : t('codex_quota.cooldown_clear_failed', {
+                      name,
+                      message: t('notification.refresh_failed'),
+                    }),
                 'warning'
               );
             } else {
@@ -9261,10 +10457,12 @@ export function AccountsPage() {
           const isRateLimited = result.rateLimited === true;
           if (result.cooldownSyncFailed === true) {
             showNotification(
-              t('codex_quota.cooldown_clear_failed', {
-                name,
-                message: t('notification.refresh_failed'),
-              }),
+              result.cooldownSyncProvider === 'claude'
+                ? t('claude_quota.quota_refreshed_still_paused', { name })
+                : t('codex_quota.cooldown_clear_failed', {
+                    name,
+                    message: t('notification.refresh_failed'),
+                  }),
               'warning'
             );
           } else {
@@ -9329,6 +10527,9 @@ export function AccountsPage() {
         };
         setHistoryRefreshing(true);
         try {
+          if (canUseAccountHistorySwrCache) {
+            invalidateSwr(ACCOUNT_HISTORY_SWR_PREFIX, accountHistorySwrScopeKey);
+          }
           const outcomes = await loadAccountHistory(buildAccountHistoryTargetEntries([row]));
           if (!isCurrentContext()) return;
           if (row.provider === CODEX_CONFIG.type) {
@@ -9357,6 +10558,8 @@ export function AccountsPage() {
       return refreshPromise;
     },
     [
+      accountHistorySwrScopeKey,
+      canUseAccountHistorySwrCache,
       connectionFingerprint,
       featureAvailability.checking,
       featureAvailability.managerServiceBase,
@@ -9377,7 +10580,7 @@ export function AccountsPage() {
       accountWindowUsageAbortRef.current?.abort();
       accountWindowUsageAbortRef.current = null;
       if (hadInFlightRequest || !selectedRow || !selectedRowKey) {
-        accountWindowUsageAutoLoadKeyRef.current = null;
+        accountWindowUsageLoadRef.current = null;
       }
       return;
     }
@@ -9388,145 +10591,266 @@ export function AccountsPage() {
     ) {
       return;
     }
-    if (accountWindowUsageAutoLoadKeyRef.current === accountWindowUsageAutoLoadKey) return;
-    accountWindowUsageAutoLoadKeyRef.current = accountWindowUsageAutoLoadKey;
+    const last = accountWindowUsageLoadRef.current;
+    if (last?.scope === accountWindowUsageScope) {
+      if (
+        last.header === selectedHeaderSnapshotRevision &&
+        last.poll === accountHistoryAutoRefreshRevision
+      ) {
+        return;
+      }
+      // A poll can update usage without changing headers. Coalesce both signals
+      // until the active read settles, keeping its original revisions intact.
+      if (accountWindowUsageAbortRef.current) {
+        last.pendingRefresh = true;
+        return;
+      }
+    }
+    accountWindowUsageLoadRef.current = {
+      scope: accountWindowUsageScope,
+      header: selectedHeaderSnapshotRevision,
+      poll: accountHistoryAutoRefreshRevision,
+      pendingRefresh: false,
+    };
     void loadAccountWindowUsage();
   }, [
-    accountWindowUsageAutoLoadKey,
+    accountHistoryAutoRefreshRevision,
+    accountWindowUsageScope,
+    selectedHeaderSnapshotRevision,
+    windowUsageCatchUpRevision,
     activeView,
     canLoadHeaderSnapshots,
     detailTab,
     headerSnapshotLoadKey,
     headerSnapshotLoadedKey,
     loadAccountWindowUsage,
+    quotaDetailSnapshotDowngradeRevision,
     selectedRow,
     selectedRowKey,
   ]);
 
-  const loadListWindowUsage = useCallback(async () => {
-    const requestId = listWindowUsageReqIdRef.current + 1;
-    listWindowUsageReqIdRef.current = requestId;
-    listWindowUsageAbortRef.current?.abort();
-    listWindowUsageAbortRef.current = null;
+  const runScopedListWindowUsage = useCallback(
+    async (
+      scopeRows: AccountRow[],
+      reqIdRef: { current: number },
+      abortRef: { current: AbortController | null }
+    ) => {
+      const requestId = reqIdRef.current + 1;
+      reqIdRef.current = requestId;
+      abortRef.current?.abort();
+      abortRef.current = null;
 
-    // Same as the detail loader: checking is a re-check, not a scope change,
-    // and `managerStorageAvailable` is false during it.
-    if (featureAvailability.checking) return;
-    if (
-      !managerStorageAvailable ||
-      !featureAvailability.requestMonitoringAvailable ||
-      pageRows.length === 0
-    ) {
-      setListWindowUsageByKey((current) => (current.size === 0 ? current : new Map()));
-      setListWindowUsageQueryContext(null);
-      return;
-    }
-
-    const controller = new AbortController();
-    listWindowUsageAbortRef.current = controller;
-    const isCurrentRequest = () =>
-      listWindowUsageReqIdRef.current === requestId && !controller.signal.aborted;
-    const currentPageKeys = pageRows.map((r) => r.selectionKey);
-
-    try {
-      // Reuse the detail quota-snapshot coordination for Claude list rows only,
-      // keeping request volume bounded to the visible page and existing refresh
-      // triggers without adding independent background polling.
-      const claudeRows = pageRows.filter((row) => row.provider === CLAUDE_CONFIG.type);
-      const effectiveListDefinitionsByRowKey = new Map(listQuotaWindowsByRowKey);
-      if (claudeRows.length > 0) {
-        const snapshotSync = await synchronizeAccountQuotaSnapshots(
-          claudeRows,
-          controller,
-          isCurrentRequest
-        );
-        if (!isCurrentRequest()) return;
-        if (snapshotSync) {
-          for (const row of claudeRows) {
-            const localDefinitions = quotaWindowDefinitionsByRowKey.get(row.selectionKey) ?? [];
-            const localListDefinitions =
-              localListQuotaWindowsByRowKey.get(row.selectionKey) ?? [];
-            const snapshotWindows =
-              snapshotSync.windowsByRowKey.get(row.selectionKey) ??
-              quotaSnapshotWindowsByRowKey.get(row.selectionKey) ??
-              [];
-            const merged = mergeQuotaSnapshotWindowsForRow(
-              row.provider,
-              localDefinitions,
-              snapshotWindows
-            );
-            const effectiveDefinitions = snapshotSync.degradedRowKeys.has(row.selectionKey)
-              ? merged.map((definition) => ({ ...definition, snapshotUnavailable: true }))
-              : merged;
-            effectiveListDefinitionsByRowKey.set(
-              row.selectionKey,
-              selectEffectiveListDefinitions(row, localListDefinitions, effectiveDefinitions)
-            );
-          }
+      // Same as the detail loader: checking is a re-check, not a scope change,
+      // and `managerStorageAvailable` is false during it.
+      if (featureAvailability.checking) return;
+      if (!managerStorageAvailable || pageRows.length === 0 || scopeRows.length === 0) {
+        if (!managerStorageAvailable || pageRows.length === 0) {
+          setListWindowUsageState(null);
         }
-      }
-
-      const queryAsOfMs = Date.now();
-      const queryTargets = buildAccountWindowUsageTargetEntries(
-        pageRows,
-        effectiveListDefinitionsByRowKey,
-        queryAsOfMs
-      );
-      if (queryTargets.length === 0) {
-        if (!isCurrentRequest()) return;
-        setListWindowUsageByKey((current) => (current.size === 0 ? current : new Map()));
-        setListWindowUsageQueryContext({
-          pageKeys: currentPageKeys,
-          identityByRowKey: new Map(listWindowUsageIdentityByRowKey),
-          asOfMs: queryAsOfMs,
-        });
         return;
       }
 
-      const response = await monitoringAnalyticsApi.getAccountWindowUsage(
-        featureAvailability.managerServiceBase,
-        managementKey,
-        {
-          windows: queryTargets.map((entry) => entry.target),
-        },
-        controller.signal
-      );
-      if (!isCurrentRequest()) return;
-      setListWindowUsageQueryContext({
-        pageKeys: currentPageKeys,
-        identityByRowKey: new Map(listWindowUsageIdentityByRowKey),
-        asOfMs: queryAsOfMs,
-      });
-      setListWindowUsageByKey(
-        buildAccountWindowUsageByKey(queryTargets, response.items ?? [])
-      );
-    } catch {
-      // Keep the last successful usage while this refresh fails. The existing
-      // target-range and identity filters still reject changed credentials or
-      // quota cycles, so stale scope data cannot resurface.
-    } finally {
-      if (listWindowUsageReqIdRef.current === requestId) {
-        if (listWindowUsageAbortRef.current === controller) {
-          listWindowUsageAbortRef.current = null;
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const isCurrentRequest = () => reqIdRef.current === requestId && !controller.signal.aborted;
+      const commitScopedUsage = (
+        queryTargets: ReturnType<typeof buildAccountWindowUsageTargetEntries>,
+        responseItems: MonitoringAccountWindowUsageItem[],
+        queryAsOfMs: number
+      ) => {
+        const usageByRequestKey = buildAccountWindowUsageByKey(queryTargets, responseItems);
+        const nextUsageByRowKey = new Map<string, Map<string, MonitoringAccountWindowUsageItem>>();
+        for (const entry of queryTargets) {
+          const matched = usageByRequestKey.get(entry.requestKey);
+          if (!matched) continue;
+          let rowMap = nextUsageByRowKey.get(entry.rowKey);
+          if (!rowMap) {
+            rowMap = new Map();
+            nextUsageByRowKey.set(entry.rowKey, rowMap);
+          }
+          rowMap.set(entry.requestKey, matched);
+        }
+
+        setListWindowUsageState((prev) => {
+          const identityByRowKey = prev
+            ? new Map(prev.identityByRowKey)
+            : new Map<string, string>();
+          const asOfMsByRowKey = prev ? new Map(prev.asOfMsByRowKey) : new Map<string, number>();
+          const usageByRowKey = prev
+            ? new Map(prev.usageByRowKey)
+            : new Map<string, Map<string, MonitoringAccountWindowUsageItem>>();
+          const livePageKeySet = currentPageRowKeySetRef.current;
+          for (const row of scopeRows) {
+            if (!livePageKeySet.has(row.selectionKey)) {
+              identityByRowKey.delete(row.selectionKey);
+              asOfMsByRowKey.delete(row.selectionKey);
+              usageByRowKey.delete(row.selectionKey);
+              continue;
+            }
+            const identity = listWindowUsageIdentityByRowKey.get(row.selectionKey);
+            if (identity !== undefined) {
+              identityByRowKey.set(row.selectionKey, identity);
+            } else {
+              identityByRowKey.delete(row.selectionKey);
+            }
+            asOfMsByRowKey.set(row.selectionKey, queryAsOfMs);
+            const rowUsage = nextUsageByRowKey.get(row.selectionKey);
+            if (rowUsage && rowUsage.size > 0) {
+              usageByRowKey.set(row.selectionKey, rowUsage);
+            } else {
+              usageByRowKey.delete(row.selectionKey);
+            }
+          }
+          return {
+            identityByRowKey,
+            asOfMsByRowKey,
+            usageByRowKey,
+          };
+        });
+      };
+
+      try {
+        // Reuse the detail quota-snapshot coordination for Claude, Antigravity,
+        // Codex, and quota-capable generic plugin list rows, keeping request
+        // volume bounded to the visible page and disjoint provider scopes.
+        const listSnapshotSyncRows = scopeRows.filter((row) => shouldSyncListQuotaSnapshots(row));
+        const effectiveListDefinitionsByRowKey = new Map(listQuotaWindowsByRowKey);
+        if (listSnapshotSyncRows.length > 0) {
+          const activeQuotaDetailRowKey = isQuotaDetailDrawerOpenRef.current
+            ? selectedDetailRowKeyRef.current
+            : null;
+          const detailListRows = activeQuotaDetailRowKey
+            ? listSnapshotSyncRows.filter((row) => row.selectionKey === activeQuotaDetailRowKey)
+            : [];
+          const lightListRows = activeQuotaDetailRowKey
+            ? listSnapshotSyncRows.filter((row) => row.selectionKey !== activeQuotaDetailRowKey)
+            : listSnapshotSyncRows;
+          let snapshotSync: {
+            windowsByRowKey: Map<string, AccountQuotaSnapshotWindow[]>;
+            degradedRowKeys: Set<string>;
+          } | null = null;
+          if (detailListRows.length > 0 && lightListRows.length > 0) {
+            const [lightSync, detailSync] = await Promise.all([
+              synchronizeAccountQuotaSnapshots(lightListRows, controller, isCurrentRequest, {
+                includePreviousPeriodEvidence: false,
+              }),
+              synchronizeAccountQuotaSnapshots(detailListRows, controller, isCurrentRequest, {
+                includePreviousPeriodEvidence: true,
+              }),
+            ]);
+            if (!isCurrentRequest()) return;
+            if (lightSync || detailSync) {
+              const windowsByRowKey = new Map<string, AccountQuotaSnapshotWindow[]>();
+              const degradedRowKeys = new Set<string>();
+              lightSync?.windowsByRowKey.forEach((windows, key) => windowsByRowKey.set(key, windows));
+              detailSync?.windowsByRowKey.forEach((windows, key) => windowsByRowKey.set(key, windows));
+              lightSync?.degradedRowKeys.forEach((key) => degradedRowKeys.add(key));
+              detailSync?.degradedRowKeys.forEach((key) => degradedRowKeys.add(key));
+              snapshotSync = { windowsByRowKey, degradedRowKeys };
+            }
+          } else {
+            snapshotSync = await synchronizeAccountQuotaSnapshots(
+              listSnapshotSyncRows,
+              controller,
+              isCurrentRequest,
+              { includePreviousPeriodEvidence: detailListRows.length > 0 }
+            );
+          }
+          if (!isCurrentRequest()) return;
+          if (snapshotSync) {
+            for (const row of listSnapshotSyncRows) {
+              const localDefinitions = quotaWindowDefinitionsByRowKey.get(row.selectionKey) ?? [];
+              const localListDefinitions =
+                localListQuotaWindowsByRowKey.get(row.selectionKey) ?? [];
+              const liveDisplayWindows =
+                quotaDisplayWindowsByRowKey.get(row.selectionKey) ??
+                localDefinitions.map((definition) => definition.display);
+              const snapshotWindows =
+                snapshotSync.windowsByRowKey.get(row.selectionKey) ??
+                quotaSnapshotWindowsByRowKey.get(row.selectionKey) ??
+                [];
+              const isDegraded = snapshotSync.degradedRowKeys.has(row.selectionKey);
+              const shouldMarkSnapshotUnavailable =
+                isDegraded &&
+                (requiresConfirmedQuotaLifecycle(row.provider) || snapshotWindows.length > 0);
+              const merged = mergeQuotaSnapshotWindowsForRow(
+                row.provider,
+                localDefinitions,
+                snapshotWindows,
+                shouldMarkSnapshotUnavailable
+              );
+              const effectiveDefinitions = shouldMarkSnapshotUnavailable
+                ? merged.map((definition) => ({ ...definition, snapshotUnavailable: true }))
+                : merged;
+              effectiveListDefinitionsByRowKey.set(
+                row.selectionKey,
+                selectEffectiveListDefinitions(
+                  row,
+                  liveDisplayWindows,
+                  localDefinitions,
+                  localListDefinitions,
+                  effectiveDefinitions
+                )
+              );
+            }
+          }
+        }
+
+        if (!featureAvailability.requestMonitoringAvailable) {
+          if (!isCurrentRequest()) return;
+          setListWindowUsageState(null);
+          return;
+        }
+
+        const queryAsOfMs = Date.now();
+        const queryTargets = buildAccountWindowUsageTargetEntries(
+          scopeRows,
+          effectiveListDefinitionsByRowKey,
+          queryAsOfMs
+        );
+        if (queryTargets.length === 0) {
+          if (!isCurrentRequest()) return;
+          commitScopedUsage([], [], queryAsOfMs);
+          return;
+        }
+
+        const items = await loadWindowUsage(
+          featureAvailability.managerServiceBase,
+          managementKey,
+          queryTargets,
+          controller.signal
+        );
+        if (!isCurrentRequest()) return;
+        commitScopedUsage(queryTargets, items, queryAsOfMs);
+      } catch {
+        // Keep the last successful usage while this refresh fails. The existing
+        // target-range and identity filters still reject changed credentials or
+        // quota cycles, so stale scope data cannot resurface.
+      } finally {
+        if (reqIdRef.current === requestId && abortRef.current === controller) {
+          abortRef.current = null;
         }
       }
-    }
-  }, [
-    featureAvailability.checking,
-    featureAvailability.managerServiceBase,
-    featureAvailability.requestMonitoringAvailable,
-    listQuotaWindowsByRowKey,
-    listWindowUsageIdentityByRowKey,
-    localListQuotaWindowsByRowKey,
-    managementKey,
-    managerStorageAvailable,
-    mergeQuotaSnapshotWindowsForRow,
-    pageRows,
-    quotaSnapshotWindowsByRowKey,
-    quotaWindowDefinitionsByRowKey,
-    selectEffectiveListDefinitions,
-    synchronizeAccountQuotaSnapshots,
-  ]);
+    },
+    [
+      featureAvailability.checking,
+      featureAvailability.managerServiceBase,
+      featureAvailability.requestMonitoringAvailable,
+      listQuotaWindowsByRowKey,
+      listWindowUsageIdentityByRowKey,
+      localListQuotaWindowsByRowKey,
+      managementKey,
+      managerStorageAvailable,
+      mergeQuotaSnapshotWindowsForRow,
+      pageRows.length,
+      quotaDisplayWindowsByRowKey,
+      quotaSnapshotWindowsByRowKey,
+      quotaWindowDefinitionsByRowKey,
+      selectEffectiveListDefinitions,
+      shouldSyncListQuotaSnapshots,
+      synchronizeAccountQuotaSnapshots,
+    ]
+  );
 
   useEffect(() => {
     if (activeView !== 'accounts') {
@@ -9534,12 +10858,116 @@ export function AccountsPage() {
       listWindowUsageReqIdRef.current += 1;
       listWindowUsageAbortRef.current?.abort();
       listWindowUsageAbortRef.current = null;
+      listCodexSnapshotReadyKeyRef.current = null;
+      listCodexSnapshotReqIdRef.current += 1;
+      listCodexSnapshotAbortRef.current?.abort();
+      listCodexSnapshotAbortRef.current = null;
       return;
     }
-    if (listWindowUsageAutoLoadKeyRef.current === listWindowUsageAutoLoadKey) return;
-    listWindowUsageAutoLoadKeyRef.current = listWindowUsageAutoLoadKey;
-    void loadListWindowUsage();
-  }, [activeView, listWindowUsageAutoLoadKey, loadListWindowUsage]);
+    if (!managerStorageAvailable || pageRows.length === 0) {
+      listWindowUsageAutoLoadKeyRef.current = null;
+      listWindowUsageReqIdRef.current += 1;
+      listWindowUsageAbortRef.current?.abort();
+      listWindowUsageAbortRef.current = null;
+      listCodexSnapshotReadyKeyRef.current = null;
+      listCodexSnapshotReqIdRef.current += 1;
+      listCodexSnapshotAbortRef.current?.abort();
+      listCodexSnapshotAbortRef.current = null;
+      if (!featureAvailability.checking) {
+        setListWindowUsageState(null);
+      }
+      return;
+    }
+    setListWindowUsageState((prev) => {
+      if (!prev) return prev;
+      let hasOffPageKey = false;
+      prev.identityByRowKey.forEach((_value, key) => {
+        if (!currentPageRowKeySet.has(key)) hasOffPageKey = true;
+      });
+      if (!hasOffPageKey) {
+        prev.asOfMsByRowKey.forEach((_value, key) => {
+          if (!currentPageRowKeySet.has(key)) hasOffPageKey = true;
+        });
+      }
+      if (!hasOffPageKey) {
+        prev.usageByRowKey.forEach((_value, key) => {
+          if (!currentPageRowKeySet.has(key)) hasOffPageKey = true;
+        });
+      }
+      if (!hasOffPageKey) return prev;
+      const identityByRowKey = new Map<string, string>();
+      const asOfMsByRowKey = new Map<string, number>();
+      const usageByRowKey = new Map<string, Map<string, MonitoringAccountWindowUsageItem>>();
+      prev.identityByRowKey.forEach((value, key) => {
+        if (currentPageRowKeySet.has(key)) identityByRowKey.set(key, value);
+      });
+      prev.asOfMsByRowKey.forEach((value, key) => {
+        if (currentPageRowKeySet.has(key)) asOfMsByRowKey.set(key, value);
+      });
+      prev.usageByRowKey.forEach((value, key) => {
+        if (currentPageRowKeySet.has(key)) usageByRowKey.set(key, value);
+      });
+      return { identityByRowKey, asOfMsByRowKey, usageByRowKey };
+    });
+
+    if (nonCodexPageRows.length === 0) {
+      listWindowUsageAutoLoadKeyRef.current = null;
+      listWindowUsageReqIdRef.current += 1;
+      listWindowUsageAbortRef.current?.abort();
+      listWindowUsageAbortRef.current = null;
+    }
+    if (codexPageRows.length === 0) {
+      listCodexSnapshotReadyKeyRef.current = null;
+      listCodexSnapshotReqIdRef.current += 1;
+      listCodexSnapshotAbortRef.current?.abort();
+      listCodexSnapshotAbortRef.current = null;
+    }
+
+    if (loading || quotaRefreshing) return;
+
+    if (
+      nonCodexPageRows.length > 0 &&
+      listWindowUsageAutoLoadKeyRef.current !== nonCodexListAutoLoadKey
+    ) {
+      listWindowUsageAutoLoadKeyRef.current = nonCodexListAutoLoadKey;
+      void runScopedListWindowUsage(
+        nonCodexPageRows,
+        listWindowUsageReqIdRef,
+        listWindowUsageAbortRef
+      );
+    }
+
+    const codexHeaderSnapshotsReady =
+      !canLoadHeaderSnapshots || headerSnapshotLoadedKey === headerSnapshotLoadKey;
+    if (
+      codexPageRows.length > 0 &&
+      codexHeaderSnapshotsReady &&
+      listCodexSnapshotReadyKeyRef.current !== codexListAutoLoadKey
+    ) {
+      listCodexSnapshotReadyKeyRef.current = codexListAutoLoadKey;
+      void runScopedListWindowUsage(
+        codexPageRows,
+        listCodexSnapshotReqIdRef,
+        listCodexSnapshotAbortRef
+      );
+    }
+  }, [
+    activeView,
+    canLoadHeaderSnapshots,
+    codexListAutoLoadKey,
+    codexPageRows,
+    currentPageRowKeySet,
+    featureAvailability.checking,
+    headerSnapshotLoadKey,
+    headerSnapshotLoadedKey,
+    loading,
+    managerStorageAvailable,
+    nonCodexListAutoLoadKey,
+    nonCodexPageRows,
+    pageRows.length,
+    quotaRefreshing,
+    runScopedListWindowUsage,
+  ]);
   const hasPendingCodexResetIntent = useCallback(
     (row: AccountRow | null): boolean => {
       if (!row || row.provider !== CODEX_CONFIG.type || row.runtimeOnly) return false;
@@ -13183,7 +14611,7 @@ export function AccountsPage() {
   );
 
   const renderMobileFilterPanel = () => {
-    if (!isMobileFiltersOpen || typeof document === 'undefined') return null;
+    if (!isRouteActive || !isMobileFiltersOpen || typeof document === 'undefined') return null;
 
     return createPortal(
       <div className={styles.mobileFilterLayer}>
@@ -13391,8 +14819,24 @@ export function AccountsPage() {
     row: AccountRow,
     resetCount: number | null,
     hasPendingRecovery: boolean
-  ) =>
-    row.provider === CLAUDE_CONFIG.type ? (
+  ) => {
+    if (row.provider !== CLAUDE_CONFIG.type) return null;
+    const claudeCooldownTarget = getClaudeCooldownTarget(
+      row.raw,
+      Array.from(quotaCooldowns.values())
+    );
+    const allowResetOnOwnedCooldown = Boolean(
+      claudeCooldownTarget &&
+        (quotaCooldownsByRowKey
+          .get(row.selectionKey)
+          ?.some(
+            (item) =>
+              item.owner === CLAUDE_COOLDOWN_OWNER && !item.earlyRecoveryBlocked
+          ) ??
+          false)
+    );
+    const allowNewReset = !row.disabled || allowResetOnOwnedCooldown;
+    return (
       <ClaudeQuotaReset
         key={`${connectionFingerprint}:${row.selectionKey}`}
         file={row.raw}
@@ -13401,33 +14845,52 @@ export function AccountsPage() {
         requestScope={authFilesRequestScope}
         actionClassName={styles.quotaResetAction}
         // A stored recovery stays actionable on a disabled or exhausted credential so that its
-        // verification or gateway sync can finish; nothing new can be started there.
-        allowNewReset={!row.disabled}
+        // verification or gateway sync can finish. New resets are also allowed when disabled only
+        // due to a verified, non-pre-disabled CPAMP-owned Claude cooldown.
+        allowNewReset={allowNewReset}
         disabled={
           disableControls ||
           configurationSaving ||
           row.runtimeOnly ||
-          (!hasPendingRecovery && (row.disabled || resetCount === null || resetCount <= 0))
+          (!hasPendingRecovery && (!allowNewReset || resetCount === null || resetCount <= 0))
         }
-        onQuotaChanged={async () => {
-          // Reload credentials too, so the list and detail show the synced cooldown state.
-          const [quota, files] = await Promise.allSettled([
-            refreshQuotaForRow(row, 'detail'),
+        onQuotaChanged={async (context) => {
+          const resetCompleted =
+            context?.result === 'reset' || context?.result === 'already_used';
+          // Reload credentials and cooldowns too, so the list and detail show synced state.
+          // Only attempt conditional early recovery after a completed reset + healthy refresh.
+          const [quota, files, cooldowns] = await Promise.allSettled([
+            refreshQuotaForRow(row, 'detail', {
+              reconcileClaudeCooldown: resetCompleted,
+            }),
             loadFiles({ silent: true, throwOnError: true }),
+            managerStorageAvailable
+              ? loadQuotaCooldowns({ throwOnError: true })
+              : Promise.resolve(),
           ]);
-          const quotaRefreshed = quota.status === 'fulfilled' && quota.value.status === 'success';
+          const quotaValue = quota.status === 'fulfilled' ? quota.value : null;
+          const quotaRefreshed = quotaValue?.status === 'success';
           if (quotaRefreshed) {
+            if (quotaValue.cooldownSyncFailed === true) {
+              showNotification(
+                t('claude_quota.quota_refreshed_still_paused', {
+                  name: getDisplayAccount(row),
+                }),
+                'warning'
+              );
+            }
             setListWindowUsageRefreshRevision((current) => current + 1);
             if (selectedRowKeyRef.current === row.selectionKey) {
               setAccountQuotaRefreshRevision((current) => current + 1);
             }
           }
-          if (!quotaRefreshed || files.status !== 'fulfilled') {
+          if (!quotaRefreshed || files.status !== 'fulfilled' || cooldowns.status !== 'fulfilled') {
             throw new Error('refresh_failed');
           }
         }}
       />
-    ) : null;
+    );
+  };
 
   const renderRowActions = (
     row: AccountRow,
@@ -13769,6 +15232,8 @@ export function AccountsPage() {
             stale: quotaDefinition.stale,
             currentCycle: quotaDefinition.currentCycle,
             previousCycle: quotaDefinition.previousCycle,
+            accountingCycle: quotaDefinition.accountingCycle,
+            forecastSegment: quotaDefinition.forecastSegment,
             snapshotUnavailable: quotaDefinition.snapshotUnavailable,
           }
         : window,
@@ -13791,14 +15256,9 @@ export function AccountsPage() {
         (windowUsageData.forecastState === 'insufficient_evidence' &&
           (hasActual ||
             quotaDefinition?.snapshotUnavailable === true ||
-            (row.provider === CLAUDE_CONFIG.type &&
+            (requiresConfirmedQuotaLifecycle(row.provider) &&
               typeof effectiveUsedPercent === 'number' &&
               effectiveUsedPercent > 0))));
-    const degradedForecastLabel = !showDegradedForecast
-      ? null
-      : windowUsageData.forecastState === 'recalibrating'
-        ? t('accounts.quota_forecast_state_recalibrating')
-        : t('accounts.quota_forecast_state_insufficient_evidence');
     const degradedForecastDetail = !showDegradedForecast
       ? null
       : windowUsageData.forecastState === 'recalibrating'
@@ -13819,6 +15279,17 @@ export function AccountsPage() {
         ? `${t('accounts.quota_forecast_short')} ${formatCompactUsd(
             windowUsageData.forecastCost!
           )} (${formatCompactNumber(windowUsageData.forecastTokens!)} ${t('accounts.history_tokens', { defaultValue: 'tokens' })})`
+        : '',
+      quotaDefinition?.accountingCycle?.complete === false || windowUsageData.currentUsage?.coverageIncomplete
+        ? t('accounts.detail_forecast_incomplete')
+        : '',
+      quotaDefinition?.accountingCycle?.refillCount
+        ? t('accounts.detail_quota_refill_count', { refills: quotaDefinition.accountingCycle.refillCount })
+        : '',
+      hasForecast && windowUsageData.forecastObservedAtMs
+        ? t('accounts.detail_forecast_observed', {
+            time: formatDateTime(new Date(windowUsageData.forecastObservedAtMs), i18n.language),
+          })
         : '',
       !hasForecast && degradedForecastDetail
         ? `${t('accounts.quota_forecast_short')}: ${degradedForecastDetail}`
@@ -13909,7 +15380,7 @@ export function AccountsPage() {
                 {formatCompactNumber(windowUsageData.currentTokens!)}
               </span>
             </span>
-          ) : !hasForecast && window.description ? (
+          ) : !hasForecast && window.source === 'generic' && window.description ? (
             <span className={styles.quotaWindowDescription} title={window.description}>
               {window.description}
             </span>
@@ -13919,9 +15390,7 @@ export function AccountsPage() {
           {hasForecast ? (
             <span
               className={styles.quotaForecastGroup}
-              title={`${t('accounts.quota_forecast_short')}: ${formatCompactUsd(
-                windowUsageData.forecastCost!
-              )} (${formatCompactNumber(windowUsageData.forecastTokens!)} tokens)`}
+              title={cardTitle}
             >
               <span
                 className={styles.quotaForecastIcon}
@@ -13939,13 +15408,10 @@ export function AccountsPage() {
                 {formatCompactNumber(windowUsageData.forecastTokens!)}
               </span>
             </span>
-          ) : degradedForecastLabel ? (
-            <span
-              className={styles.quotaWindowDescription}
-              data-quota-forecast-state-label={windowUsageData.forecastState}
-              title={degradedForecastDetail ?? degradedForecastLabel}
-            >
-              {degradedForecastLabel}
+          ) : showDegradedForecast && windowUsageData.forecastState === 'recalibrating' &&
+            quotaDefinition?.forecastSegment ? (
+            <span className={styles.quotaForecastLabel} title={degradedForecastDetail ?? undefined}>
+              {t('accounts.quota_forecast_state_recalibrating')}
             </span>
           ) : (
             <span className={styles.quotaSlotEmpty} aria-hidden="true" />
@@ -14035,21 +15501,32 @@ export function AccountsPage() {
           : targetListDefinitions && targetListDefinitions.length > 0
             ? targetListDefinitions
             : effectiveQuotaWindowDefinitionsByRowKey.get(targetRow.selectionKey);
+      const windowScopeIdentity = window.modelScope
+        ? getQuotaWindowScopeIdentity(window.key, window.modelScope)
+        : null;
       return (
         definitions?.find(
           (definition) => definition.key === window.key || definition.display?.key === window.key
-        ) ?? definitions?.find((definition) => definition.providerWindowId === window.key)
+        ) ??
+        (windowScopeIdentity
+          ? definitions?.find(
+              (definition) =>
+                getQuotaWindowScopeIdentity(definition.providerWindowId, definition.modelScope) ===
+                windowScopeIdentity
+            )
+          : definitions?.find((definition) => definition.providerWindowId === window.key))
       );
     };
     const quotaCooldown = quotaCooldownsByRowKey.get(row.selectionKey)?.[0] ?? null;
     const codexStatus = codexStatusBySelectionKey.get(row.selectionKey) ?? null;
+    const rowRequestEvidence = requestEvidenceBySelectionKey.get(row.selectionKey);
     const item = buildAccountListItem(row, {
       t,
       recommendation,
       quotaCooldown,
       codexStatus,
       quotaWindows,
-      requestEvidence: requestEvidenceBySelectionKey.get(row.selectionKey),
+      requestEvidence: rowRequestEvidence,
     });
     const displayCodexQuota =
       row.provider === CODEX_CONFIG.type ? getDisplayCodexQuota(row.raw) : undefined;
@@ -14100,10 +15577,30 @@ export function AccountsPage() {
     const siwcExpiresTitle = siwcExpiresFormatted
       ? t('siwc.expires', { date: siwcExpiresFormatted })
       : undefined;
+    const quotaSuperseded = isAccountQuotaRefreshEvidenceSuperseded(
+      row,
+      resolveAccountRequestHealthEvidence(rowRequestEvidence)
+    );
+    const quotaActionLink =
+      row.quota.status === 'error' && !quotaSuperseded
+        ? resolveAntigravityActionLink({
+            validation: row.quota.validation,
+            errorText: row.quota.error,
+            provider: row.provider,
+          })
+        : null;
+    const quotaErrorSummary =
+      row.quota.status === 'error' &&
+      !quotaSuperseded &&
+      (row.quota.validation || quotaActionLink)
+        ? row.quota.error ||
+          t('antigravity_quota.verify_account', { defaultValue: '请验证账号以继续。' })
+        : '';
     const quotaEmptyLabel =
-      quotaWindows.length > 0
+      quotaErrorSummary ||
+      (quotaWindows.length > 0
         ? t('accounts.quota_details_only')
-        : t('accounts.quota_source_none');
+        : t('accounts.quota_source_none'));
     const quotaWindowTitle =
       mainListWindows
         .map((window) => {
@@ -14157,6 +15654,8 @@ export function AccountsPage() {
       siwcExpiresTitle,
       quotaEmptyLabel,
       quotaWindowTitle,
+      quotaActionLink,
+      quotaErrorSummary,
       healthTitle,
       accountHistoryError,
       overviewRecentStatus,
@@ -14276,7 +15775,7 @@ export function AccountsPage() {
 
     return (
       <WorkspaceListPanel<AccountsLayoutMode>
-        showHeader={paged && rows.length > 0}
+        showHeader={paged && (rows.length > 0 || initialLoading)}
         headerClassName={
           !isSelectionMode && !hasSelection ? styles.accountsHeaderIdle : undefined
         }
@@ -14330,7 +15829,15 @@ export function AccountsPage() {
           ariaLabel: t('accounts.view_mode_switcher', { defaultValue: '视图模式' }),
           hidden: viewSwitcherHidden,
         }}
-        empty={rowsToRender.length === 0}
+        loading={initialLoading && !hasLoaded}
+        loadingFallback={
+          effectiveLayoutMode === 'grid' ? (
+            <WorkspaceCardsSkeleton count={6} columns={3} testId="accounts-list-skeleton" />
+          ) : (
+            <WorkspaceTableSkeleton rows={8} columns={6} testId="accounts-list-skeleton" />
+          )
+        }
+        empty={!initialLoading && rowsToRender.length === 0}
         emptyFallback={renderAccountEmptyState()}
         footer={
           paged && filteredRows.length > 0 ? (
@@ -14744,141 +16251,240 @@ export function AccountsPage() {
                   <div
                     className={styles.accountGridCardRecentStatus}
                     data-account-grid-recent-status={row.selectionKey}
-                    title={`${t('accounts.detail_overview_recent_status_title')} (${t('accounts.open_detail', { name: row.fileName })}: ${t('accounts.detail_overview_recent_status_title')})`}
-                    role={isSelectionMode ? undefined : 'button'}
-                    tabIndex={isSelectionMode ? undefined : 0}
-                    onClick={
-                      isSelectionMode
+                    title={
+                      ctx.overviewRecentStatus.actionLink
                         ? undefined
-                        : (e) => {
+                        : `${t('accounts.detail_overview_recent_status_title')} (${t('accounts.open_detail', { name: row.fileName })}: ${t('accounts.detail_overview_recent_status_title')})`
+                    }
+                    role={
+                      !isSelectionMode && !ctx.overviewRecentStatus.actionLink
+                        ? 'button'
+                        : undefined
+                    }
+                    tabIndex={
+                      !isSelectionMode && !ctx.overviewRecentStatus.actionLink ? 0 : undefined
+                    }
+                    onClick={
+                      !isSelectionMode && !ctx.overviewRecentStatus.actionLink
+                        ? (e) => {
                             e.stopPropagation();
                             void openAccountDetail(row, 'overview');
                           }
+                        : undefined
                     }
                     onKeyDown={
-                      isSelectionMode
-                        ? undefined
-                        : (e) => {
+                      !isSelectionMode && !ctx.overviewRecentStatus.actionLink
+                        ? (e) => {
                             if (e.key === 'Enter' || e.key === ' ') {
                               e.preventDefault();
                               e.stopPropagation();
                               void openAccountDetail(row, 'overview');
                             }
                           }
+                        : undefined
                     }
                   >
-                    <div className={styles.accountGridCardRecentStatusHeader}>
-                      <div className={styles.accountGridCardRecentStatusTitleGroup}>
-                        <span className={styles.accountGridCardRecentStatusTitle}>
-                          {t('accounts.detail_overview_recent_status_title')}
-                        </span>
+                    <div
+                      className={styles.accountGridCardRegionTrigger}
+                      title={
+                        ctx.overviewRecentStatus.actionLink
+                          ? `${t('accounts.detail_overview_recent_status_title')} (${t('accounts.open_detail', { name: row.fileName })}: ${t('accounts.detail_overview_recent_status_title')})`
+                          : undefined
+                      }
+                      role={
+                        !isSelectionMode && ctx.overviewRecentStatus.actionLink
+                          ? 'button'
+                          : undefined
+                      }
+                      tabIndex={
+                        !isSelectionMode && ctx.overviewRecentStatus.actionLink ? 0 : undefined
+                      }
+                      onClick={
+                        !isSelectionMode && ctx.overviewRecentStatus.actionLink
+                          ? (e) => {
+                              e.stopPropagation();
+                              void openAccountDetail(row, 'overview');
+                            }
+                          : undefined
+                      }
+                      onKeyDown={
+                        !isSelectionMode && ctx.overviewRecentStatus.actionLink
+                          ? (e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                void openAccountDetail(row, 'overview');
+                              }
+                            }
+                          : undefined
+                      }
+                    >
+                      <div className={styles.accountGridCardRecentStatusHeader}>
+                        <div className={styles.accountGridCardRecentStatusTitleGroup}>
+                          <span className={styles.accountGridCardRecentStatusTitle}>
+                            {t('accounts.detail_overview_recent_status_title')}
+                          </span>
+                        </div>
+                        <div className={styles.accountGridCardRecentStatusMetrics}>
+                          <span
+                            className={styles.accountGridCardRecentStatusPillSuccess}
+                            title={`${t('accounts.detail_overview_recent_status_success')}: ${ctx.overviewRecentStatus.success}`}
+                          >
+                            <span className={styles.metricDot} />
+                            <strong>{ctx.overviewRecentStatus.success}</strong>
+                          </span>
+                          <span
+                            className={`${styles.accountGridCardRecentStatusPillFailure} ${
+                              ctx.overviewRecentStatus.failure > 0 ? styles.hasFailure : ''
+                            }`}
+                            title={`${t('accounts.detail_overview_recent_status_failure')}: ${ctx.overviewRecentStatus.failure}`}
+                          >
+                            <span className={styles.metricDot} />
+                            <strong>{ctx.overviewRecentStatus.failure}</strong>
+                          </span>
+                        </div>
                       </div>
-                      <div className={styles.accountGridCardRecentStatusMetrics}>
-                        <span
-                          className={styles.accountGridCardRecentStatusPillSuccess}
-                          title={`${t('accounts.detail_overview_recent_status_success')}: ${ctx.overviewRecentStatus.success}`}
-                        >
-                          <span className={styles.metricDot} />
-                          <strong>{ctx.overviewRecentStatus.success}</strong>
-                        </span>
-                        <span
-                          className={`${styles.accountGridCardRecentStatusPillFailure} ${
-                            ctx.overviewRecentStatus.failure > 0 ? styles.hasFailure : ''
-                          }`}
-                          title={`${t('accounts.detail_overview_recent_status_failure')}: ${ctx.overviewRecentStatus.failure}`}
-                        >
-                          <span className={styles.metricDot} />
-                          <strong>{ctx.overviewRecentStatus.failure}</strong>
-                        </span>
+
+                      <div className={styles.accountGridCardRecentStatusBar}>
+                        <ProviderStatusBar statusData={ctx.recentStatusData} styles={styles} />
                       </div>
                     </div>
 
-                    <div className={styles.accountGridCardRecentStatusBar}>
-                      <ProviderStatusBar statusData={ctx.recentStatusData} styles={styles} />
-                    </div>
-
-                    {ctx.overviewRecentStatus.statusMessage ? (
+                    {ctx.overviewRecentStatus.statusMessage || ctx.overviewRecentStatus.actionLink ? (
                       <div
                         className={styles.accountGridCardRecentStatusMessage}
                         data-overview-recent-status-message="true"
-                        title={ctx.overviewRecentStatus.statusMessage}
+                        title={ctx.overviewRecentStatus.statusMessage || undefined}
                       >
                         <span className={styles.accountGridCardRecentStatusMessageLabel}>
                           {t('accounts.detail_overview_recent_status_message')}
                         </span>
-                        <p className={styles.accountGridCardRecentStatusMessageText}>
-                          {ctx.overviewRecentStatus.statusMessage}
-                        </p>
+                        {ctx.overviewRecentStatus.statusMessage ? (
+                          <p className={styles.accountGridCardRecentStatusMessageText}>
+                            {ctx.overviewRecentStatus.statusMessage}
+                          </p>
+                        ) : null}
+                        {ctx.overviewRecentStatus.actionLink ? (
+                          <div className={styles.accountGridCardStatusAction}>
+                            <ErrorActionLink
+                              link={ctx.overviewRecentStatus.actionLink}
+                              variant="inline"
+                            />
+                          </div>
+                        ) : null}
                       </div>
                     ) : null}
                   </div>
 
                   <div
                     className={styles.accountGridCardQuota}
-                    title={ctx.quotaWindowTitle}
-                    role={isSelectionMode ? undefined : 'button'}
-                    tabIndex={isSelectionMode ? undefined : 0}
+                    data-account-quota-validation={
+                      ctx.quotaActionLink || ctx.quotaErrorSummary ? 'true' : undefined
+                    }
+                    title={ctx.quotaActionLink ? undefined : ctx.quotaWindowTitle}
+                    role={!isSelectionMode && !ctx.quotaActionLink ? 'button' : undefined}
+                    tabIndex={!isSelectionMode && !ctx.quotaActionLink ? 0 : undefined}
                     onClick={
-                      isSelectionMode
-                        ? undefined
-                        : (e) => {
+                      !isSelectionMode && !ctx.quotaActionLink
+                        ? (e) => {
                             e.stopPropagation();
                             void openAccountDetail(row, 'quota');
                           }
+                        : undefined
                     }
                     onKeyDown={
-                      isSelectionMode
-                        ? undefined
-                        : (e) => {
+                      !isSelectionMode && !ctx.quotaActionLink
+                        ? (e) => {
                             if (e.key === 'Enter' || e.key === ' ') {
                               e.preventDefault();
                               e.stopPropagation();
                               void openAccountDetail(row, 'quota');
                             }
                           }
+                        : undefined
                     }
                   >
-                    {ctx.mainListWindows.length > 0 ? (
-                      <div className={styles.accountGridCardQuotaList}>
-                        {row.provider === ANTIGRAVITY_CONFIG.type
-                          ? quotaWindowGroups.map((group) => (
-                              <div
-                                key={group.key}
-                                className={styles.accountGridCardQuotaGroup}
-                                data-account-quota-group={group.key}
-                              >
-                                {group.windows.map((window, idx) =>
-                                  renderSingleQuotaWindowCard(
-                                    row,
-                                    window,
-                                    idx,
-                                    null,
-                                    false,
-                                    ctx.quotaLifecycleBarOverride,
-                                    undefined,
-                                    ctx.findQuotaDefinition(row, window)
-                                  )
-                                )}
-                              </div>
-                            ))
-                          : ctx.mainListWindows.map((window, idx) =>
-                              renderSingleQuotaWindowCard(
-                                row,
-                                window,
-                                idx,
-                                null,
-                                false,
-                                ctx.quotaLifecycleBarOverride,
-                                undefined,
-                                ctx.findQuotaDefinition(row, window)
-                              )
-                            )}
+                    <div
+                      className={styles.accountGridCardRegionTrigger}
+                      title={ctx.quotaActionLink ? ctx.quotaWindowTitle : undefined}
+                      role={!isSelectionMode && ctx.quotaActionLink ? 'button' : undefined}
+                      tabIndex={!isSelectionMode && ctx.quotaActionLink ? 0 : undefined}
+                      onClick={
+                        !isSelectionMode && ctx.quotaActionLink
+                          ? (e) => {
+                              e.stopPropagation();
+                              void openAccountDetail(row, 'quota');
+                            }
+                          : undefined
+                      }
+                      onKeyDown={
+                        !isSelectionMode && ctx.quotaActionLink
+                          ? (e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                void openAccountDetail(row, 'quota');
+                              }
+                            }
+                          : undefined
+                      }
+                    >
+                      {ctx.mainListWindows.length > 0 ? (
+                        <div className={styles.accountGridCardQuotaList}>
+                          {row.provider === ANTIGRAVITY_CONFIG.type
+                            ? quotaWindowGroups.map((group) => (
+                                <div
+                                  key={group.key}
+                                  className={styles.accountGridCardQuotaGroup}
+                                  data-account-quota-group={group.key}
+                                >
+                                  {group.windows.map((window, idx) =>
+                                    renderSingleQuotaWindowCard(
+                                      row,
+                                      window,
+                                      idx,
+                                      null,
+                                      false,
+                                      ctx.quotaLifecycleBarOverride,
+                                      undefined,
+                                      ctx.findQuotaDefinition(row, window)
+                                    )
+                                  )}
+                                </div>
+                              ))
+                            : ctx.mainListWindows.map((window, idx) =>
+                                renderSingleQuotaWindowCard(
+                                  row,
+                                  window,
+                                  idx,
+                                  null,
+                                  false,
+                                  ctx.quotaLifecycleBarOverride,
+                                  undefined,
+                                  ctx.findQuotaDefinition(row, window)
+                                )
+                              )}
+                          {ctx.quotaErrorSummary ? (
+                            <span className={styles.quotaValidationErrorText}>
+                              {ctx.quotaErrorSummary}
+                            </span>
+                          ) : null}
+                        </div>
+                      ) : ctx.quotaActionLink || ctx.quotaErrorSummary ? (
+                        <span className={styles.quotaValidationErrorText}>
+                          {ctx.quotaErrorSummary || ctx.quotaEmptyLabel}
+                        </span>
+                      ) : (
+                        <span className={styles.quotaEmptyState} data-account-quota-empty="true">
+                          {ctx.quotaEmptyLabel}
+                        </span>
+                      )}
+                    </div>
+                    {ctx.quotaActionLink ? (
+                      <div className={styles.quotaValidationError}>
+                        <ErrorActionLink link={ctx.quotaActionLink} variant="inline" />
                       </div>
-                    ) : (
-                      <span className={styles.quotaEmptyState} data-account-quota-empty="true">
-                        {ctx.quotaEmptyLabel}
-                      </span>
-                    )}
+                    ) : null}
                   </div>
 
                   <div
@@ -15110,6 +16716,7 @@ export function AccountsPage() {
                       loading={accountHistoryLoading && !ctx.accountHistory}
                       unavailable={Boolean(ctx.accountHistoryError) && !ctx.accountHistory}
                       locale={i18n.language}
+                      provider={row.provider}
                       onCopy={copyTextWithNotification}
                     />
                   </div>
@@ -15121,37 +16728,89 @@ export function AccountsPage() {
                       ctx.hasResetCredits && ctx.resetCreditsCount !== null
                         ? `. ${t('accounts.detail_quota_reset_records', { defaultValue: '重置记录' })}: ${ctx.resetCreditsCount}`
                         : '';
+                    const quotaAriaLabel = `${t('accounts.list_header_quota')}: ${ctx.quotaWindowTitle}${resetCreditsAriaSuffix}. ${t(
+                      'accounts.open_detail',
+                      { name: row.fileName }
+                    )}: ${t('accounts.detail_tab_quota')}`;
+                    if (ctx.quotaActionLink || ctx.quotaErrorSummary) {
+                      return (
+                        <div
+                          className={`${styles.accountCardBusiness} ${styles.quotaValidationListWrap}`}
+                          data-account-quota-validation="true"
+                        >
+                          {renderAccountDetailTrigger({
+                            isSelectionMode,
+                            className: styles.quotaValidationTrigger,
+                            title: ctx.quotaWindowTitle,
+                            ariaLabel: quotaAriaLabel,
+                            kind: 'quota',
+                            onOpen: () => void openAccountDetail(row, 'quota'),
+                            children:
+                              ctx.mainListWindows.length > 0 ? (
+                                <span className={styles.quotaValidationTriggerStack}>
+                                  <span
+                                    className={styles.quotaWindowGrid}
+                                    title={ctx.quotaWindowTitle}
+                                  >
+                                    {ctx.mainListWindows.map((window, windowIndex) =>
+                                      renderSingleQuotaWindowCard(
+                                        row,
+                                        window,
+                                        windowIndex,
+                                        ctx.resetCreditsCount,
+                                        ctx.hasResetCredits,
+                                        ctx.quotaLifecycleBarOverride,
+                                        undefined,
+                                        ctx.findQuotaDefinition(row, window)
+                                      )
+                                    )}
+                                  </span>
+                                  {ctx.quotaErrorSummary ? (
+                                    <span className={styles.quotaValidationErrorText}>
+                                      {ctx.quotaErrorSummary}
+                                    </span>
+                                  ) : null}
+                                </span>
+                              ) : (
+                                <span className={styles.quotaValidationErrorText}>
+                                  {ctx.quotaErrorSummary || ctx.quotaEmptyLabel}
+                                </span>
+                              ),
+                          })}
+                          {ctx.quotaActionLink ? (
+                            <ErrorActionLink link={ctx.quotaActionLink} variant="inline" />
+                          ) : null}
+                        </div>
+                      );
+                    }
                     return renderAccountDetailTrigger({
                       isSelectionMode,
                       className: styles.accountCardBusiness,
                       title: ctx.quotaWindowTitle,
-                      ariaLabel: `${t('accounts.list_header_quota')}: ${ctx.quotaWindowTitle}${resetCreditsAriaSuffix}. ${t(
-                        'accounts.open_detail',
-                        { name: row.fileName }
-                      )}: ${t('accounts.detail_tab_quota')}`,
+                      ariaLabel: quotaAriaLabel,
                       kind: 'quota',
                       onOpen: () => void openAccountDetail(row, 'quota'),
                       children: (
                         <span className={styles.quotaWindowGrid} title={ctx.quotaWindowTitle}>
-                        {ctx.mainListWindows.length > 0 ? (
-                          ctx.mainListWindows.map((window, windowIndex) =>
-                            renderSingleQuotaWindowCard(
-                              row,
-                              window,
-                              windowIndex,
-                              ctx.resetCreditsCount,
-                              ctx.hasResetCredits,
-                              ctx.quotaLifecycleBarOverride,
-                              undefined,
-                              ctx.findQuotaDefinition(row, window)
+                          {ctx.mainListWindows.length > 0 ? (
+                            ctx.mainListWindows.map((window, windowIndex) =>
+                              renderSingleQuotaWindowCard(
+                                row,
+                                window,
+                                windowIndex,
+                                ctx.resetCreditsCount,
+                                ctx.hasResetCredits,
+                                ctx.quotaLifecycleBarOverride,
+                                undefined,
+                                ctx.findQuotaDefinition(row, window)
+                              )
                             )
-                          )
-                        ) : (
-                          <span className={styles.quotaEmptyState} data-account-quota-empty="true">
-                            {ctx.quotaEmptyLabel}
-                          </span>
-                        )}
-                      </span>
+                          ) : (
+                            <span className={styles.quotaEmptyState} data-account-quota-empty="true">
+                              {ctx.quotaEmptyLabel}
+                            </span>
+                          )}
+                        </span>
                       ),
                     });
                   })()}
@@ -15224,6 +16883,8 @@ export function AccountsPage() {
       deactivatedAtMs: definition.deactivatedAtMs,
       currentCycle: definition.currentCycle,
       previousCycle: definition.previousCycle,
+      accountingCycle: definition.accountingCycle,
+      forecastSegment: definition.forecastSegment,
       snapshotUnavailable: definition.snapshotUnavailable,
     }));
     const selectedQuotaCooldown = quotaCooldownsByRowKey.get(selectedRow.selectionKey)?.[0] ?? null;
@@ -15248,6 +16909,12 @@ export function AccountsPage() {
       hasClaudeResetPending(connectionFingerprint, getQuotaCredentialStoreKey(selectedRow.raw));
     const clearingSelectedCooldown =
       Boolean(selectedCodexStoreKey) && clearingCodexCooldownKeys.has(selectedCodexStoreKey);
+    const selectedClaudeStoreKey =
+      selectedRow.provider === CLAUDE_CONFIG.type
+        ? `${CLAUDE_CONFIG.type}:${CLAUDE_CONFIG.getStoreKey?.(selectedRow.raw) ?? selectedRow.fileName}`
+        : '';
+    const clearingSelectedClaudeCooldown =
+      Boolean(selectedClaudeStoreKey) && clearingClaudeCooldownKeys.has(selectedClaudeStoreKey);
     const selectedGatewayInfo =
       selectedRow.provider === CODEX_CONFIG.type
         ? readCodexGatewayCooldown(selectedRow.raw)
@@ -15317,6 +16984,55 @@ export function AccountsPage() {
         }
       : undefined;
     const selectedClearCooldown = (() => {
+      if (selectedRow.provider === CLAUDE_CONFIG.type) {
+        if (selectedRow.runtimeOnly) return undefined;
+        const authIndex = normalizeAuthIndex(selectedRow.authIndex);
+        const matchingManagerCooldowns = authIndex
+          ? Array.from(quotaCooldowns.values()).filter(
+              (cooldown) =>
+                cooldown.owner === CLAUDE_COOLDOWN_OWNER &&
+                cooldown.provider === CLAUDE_CONFIG.type &&
+                cooldown.authFileName === selectedRow.fileName &&
+                normalizeAuthIndex(cooldown.authIndex) === authIndex
+            )
+          : [];
+        if (matchingManagerCooldowns.length === 0) return undefined;
+        const rawName = selectedRow.accountLabel || selectedRow.fileName;
+        const displayName = accountDisplayMode === 'full' ? rawName : maskQuotaAccountText(rawName);
+        let disabledReason: string | undefined;
+        if (matchingManagerCooldowns.some((cooldown) => cooldown.earlyRecoveryBlocked)) {
+          disabledReason = t('claude_quota.cooldown_clear_blocked_pre_disabled', {
+            name: displayName,
+          });
+        } else if (
+          matchingManagerCooldowns.length > 1 ||
+          classifyClaudeCooldownIdentity(selectedRow.raw, matchingManagerCooldowns[0] ?? null) !==
+            'matching'
+        ) {
+          disabledReason = t('claude_quota.cooldown_clear_blocked_identity', { name: displayName });
+        } else if (
+          hasBlockingClaudeCredentialStatus(selectedRow.raw) ||
+          hasBlockingClaudeCooldownDiagnostics(
+            selectedRow,
+            requestEvidenceBySelectionKey.get(selectedRow.selectionKey)
+          )
+        ) {
+          disabledReason = t('claude_quota.cooldown_clear_blocked_status', { name: displayName });
+        }
+        const disabled =
+          Boolean(disabledReason) ||
+          clearingSelectedClaudeCooldown ||
+          disableControls ||
+          configurationSaving ||
+          statusUpdating ||
+          batchFieldsUpdating;
+        return {
+          onClick: () => clearClaudeCooldown(selectedRow),
+          loading: clearingSelectedClaudeCooldown,
+          disabled,
+          disabledReason,
+        };
+      }
       if (selectedRow.provider !== CODEX_CONFIG.type || selectedRow.runtimeOnly) return undefined;
       const authIndex = normalizeAuthIndex(selectedRow.authIndex);
       const matchingManagerCooldowns = authIndex
@@ -15414,21 +17130,7 @@ export function AccountsPage() {
       !featureAvailability.requestMonitoringAvailable ||
       !featureAvailability.managerServiceBase ||
       !managementKey;
-    const modelsTargetMatches = modelsSelectionKey === selectedRow.selectionKey;
-    const modelPreview = modelsTargetMatches
-      ? buildAccountModelRuleProjection({
-          provider: modelsFileType || selectedRow.provider,
-          runtimeModels: modelsList,
-          modelDefinitions,
-          credentialRules: parseExcludedModelsText(
-            configurationEditor.draft?.excludedModelsText ?? ''
-          ),
-          globalRules: oauthState.excludedError === 'ready' ? oauthState.excluded : {},
-          globalRulesKnown: oauthState.excludedError === 'ready',
-          credentialRulesShared: configurationEditor.sharedSourceReadOnly,
-          credentialPrefix: configurationEditor.state?.originalDraft?.prefix ?? '',
-        })
-      : null;
+    const modelsTargetMatches = selectedModelsTargetMatches;
     const modelRuleDiff = buildAccountModelRuleDiff(
       configurationEditor.state?.originalDraft?.excludedModelsText ?? '',
       configurationEditor.draft?.excludedModelsText ?? ''
@@ -15460,7 +17162,7 @@ export function AccountsPage() {
       {
         id: 'models',
         label: t('accounts.detail_tab_models'),
-        count: modelPreview?.rows.length || undefined,
+        count: selectedModelsTabCount,
         dirty: isModelsDirty,
         tabDomId: 'accounts-detail-tab-models',
         panelId: 'accounts-detail-tab-panel',
@@ -15481,6 +17183,9 @@ export function AccountsPage() {
 
     const renderActiveDetail = () => {
       if (parsePluginDetailTabId(detailTab)) {
+        if (!isRouteActive) {
+          return null;
+        }
         const matchedPluginTab = selectedPluginTabs.find((tab) => tab.fullTabId === detailTab);
         if (matchedPluginTab) {
           return (
@@ -15565,14 +17270,15 @@ export function AccountsPage() {
           <AccountModelsTab
             key={`${selectedRow.selectionKey}:models`}
             row={selectedRow}
-            disableControls={disableControls}
+            disableControls={disableControls || modelInputsPending}
+            pendingProjection={modelInputsPending ? previousModels?.projection : undefined}
             fileName={getDisplayFileName(
               modelsTargetMatches ? modelsFileName || selectedRow.fileName : selectedRow.fileName
             )}
             fileType={
               modelsTargetMatches ? modelsFileType || selectedRow.provider : selectedRow.provider
             }
-            loading={modelsTargetMatches ? modelsLoading : true}
+            loading={modelInputsPending}
             refreshing={modelsTargetMatches ? modelsRefreshing : false}
             error={modelsTargetMatches ? modelsError : null}
             models={modelsTargetMatches ? modelsList : []}
@@ -15766,7 +17472,7 @@ export function AccountsPage() {
     return (
       <Drawer
         key={selectedRow.selectionKey}
-        open
+        open={isRouteActive}
         onClose={closeAccountDetail}
         onBeforeClose={confirmConfigurationDiscard}
         closeDisabled={configurationSaving}
@@ -15864,7 +17570,7 @@ export function AccountsPage() {
                     loading={configurationSaving}
                     disabled={
                       !configurationEditor.canSave ||
-                      (detailTab === 'models' && selectedRow.disabled)
+                      (detailTab === 'models' && (selectedRow.disabled || modelInputsPending))
                     }
                   >
                     {t('common.save')}
@@ -15963,15 +17669,20 @@ export function AccountsPage() {
 
   const renderAccountsOverview = () => (
     <>
-      {hasLoaded ? <AccountMetricsGrid metrics={metrics} /> : null}
-      {error ? <div className={styles.errorBox}>{error}</div> : null}
-      {initialLoading ? (
-        <div className={styles.loadingPanel}>
-          <LoadingSpinner />
-        </div>
-      ) : hasLoaded ? (
-        renderAccountCards()
+      {hasLoaded ? (
+        <AccountMetricsGrid metrics={metrics} />
+      ) : initialLoading ? (
+        <section className={styles.metricsSection} aria-label={t('accounts.metrics_label')}>
+          <MetricSummaryGridSkeleton
+            count={6}
+            columns={6}
+            className={styles.metricsGrid}
+            testId="accounts-metrics-skeleton"
+          />
+        </section>
       ) : null}
+      {error ? <div className={styles.errorBox}>{error}</div> : null}
+      {initialLoading || hasLoaded ? renderAccountCards() : null}
       {renderDetailDrawer()}
     </>
   );
@@ -16239,7 +17950,7 @@ export function AccountsPage() {
         onSaved={reloadOauthRules}
       />
       <Modal
-        open={batchPriorityOpen}
+        open={batchPriorityOpen && isRouteActive}
         onClose={() => {
           if (!batchFieldsUpdating) setBatchPriorityOpen(false);
         }}
@@ -16295,7 +18006,7 @@ export function AccountsPage() {
         onSuccess={handleCodexReauthSuccess}
       />
       <CodexResetCreditModal
-        open={codexResetModalState !== null}
+        open={codexResetModalState !== null && isRouteActive}
         phase={codexResetModalState?.phase ?? 'confirming'}
         accountName={codexResetModalState?.displayName ?? ''}
         availableCount={codexResetModalState?.availableCount ?? null}

@@ -26,6 +26,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/router"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/httpapi"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
 	keyrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshkeys"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/setting"
@@ -73,6 +74,11 @@ func runFreshInitialize(ctx context.Context, stdout io.Writer) error {
 	paths, err := freshPaths(cfg)
 	if err != nil {
 		return err
+	}
+	if cfg.IsLinuxUserExternal() {
+		if guardErr := verifyLinuxUserExternalDatabaseReadOnly(ctx, paths.Database); guardErr != nil {
+			return guardErr
+		}
 	}
 	opened, err := fresh.Open(ctx, paths, fresh.OpenOptions{Initialize: true, AdminKey: cfg.AdminKey, DataKey: cfg.DataKey})
 	if err != nil {
@@ -318,6 +324,7 @@ type freshApplication struct {
 	accountHistoryRollupWorker     *worker.AccountHistoryRollupWorker
 	usageDerivedRollupWorker       *worker.UsagePricingRollupWorker
 	usageHourlyAggregateWorker     *worker.UsageHourlyAggregateWorker
+	usageAnalyticsCubeWorker       *worker.UsageAnalyticsCubeWorker
 	usageCacheMigrationWorker      *worker.UsageCacheAccountingMigrationWorker
 	retentionWorker                *worker.UsageArchiveRetentionWorker
 	afterCloseMarked               func()
@@ -339,8 +346,10 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 	st := freshstore.New(opened.DB)
 	settings := setting.New(opened.DB, opened.Protector)
 	closeCtx, closeCancel := context.WithCancel(context.Background())
+	routingSvc := freshrouting.New(st, driver)
+	routingSvc.SetDeploymentProfile(cfg.DeploymentProfile)
 	a := &freshApplication{
-		cfg: cfg, store: st, authority: fresh.New(st), routing: freshrouting.New(st, driver),
+		cfg: cfg, store: st, authority: fresh.New(st), routing: routingSvc,
 		protector:       opened.Protector,
 		runtimeSettings: settings, runtimeJournal: newFreshRuntimeJournal(opened.DB),
 		rejection:   newExternalRejection(opened.DB),
@@ -384,6 +393,11 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 		&freshOpenRouterModelPriceSyncURL,
 		"cpamp",
 	)
+	derivedDBPath := strings.TrimSpace(opened.Record.Operation.Identity.DatabasePath)
+	if derivedDBPath == "" {
+		derivedDBPath = appCfg.DBPath
+	}
+	attachDerivedMaintenance(closeCtx, legacyContext, derivedDBPath)
 	if legacyContext != nil && legacyContext.UpdateCheckService != nil {
 		updateSvc := legacyContext.UpdateCheckService
 		updateSvc.WithPostFreezeInitHook(
@@ -401,11 +415,7 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 			},
 		)
 		middleware.SetProcessTrialHoldReleaseHook(func() {
-			releaseCtx := a.closeCtx
-			if releaseCtx == nil {
-				releaseCtx = context.Background()
-			}
-			updateSvc.RecoverPendingActivation(releaseCtx)
+			a.launchBackground(func() { updateSvc.RecoverPendingActivation(a.closeCtx) })
 		})
 		updateSvc.RecoverPendingActivation(context.Background())
 	}
@@ -439,16 +449,26 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 	}
 	a.legacyStore = legacyStore
 	legacyStore.SetDerivedMaintenanceInitialDelay(18 * time.Second)
+	legacyStore.SetDerivedMaintenanceWritePressureFunc(legacyCollector.WritePressureActive)
 	a.accountHistoryRollupWorker = worker.NewAccountHistoryRollupWorker(legacyStore)
 	a.accountHistoryRollupWorker.SetInitialDelay(0)
+	a.accountHistoryRollupWorker.SetWritePressureFunc(legacyCollector.WritePressureActive)
 	a.usageDerivedRollupWorker = worker.NewUsagePricingRollupWorker(legacyStore)
 	a.usageDerivedRollupWorker.SetInitialDelay(3 * time.Second)
+	a.usageDerivedRollupWorker.SetWritePressureFunc(legacyCollector.WritePressureActive)
+	a.usageAnalyticsCubeWorker = worker.NewUsageAnalyticsCubeWorker(legacyStore)
+	a.usageAnalyticsCubeWorker.SetInitialDelay(10 * time.Second)
+	a.usageAnalyticsCubeWorker.SetWritePressureFunc(legacyCollector.WritePressureActive)
 	if legacyContext.ModelPriceService != nil {
-		legacyContext.ModelPriceService.SetPricesChangedNotifier(a.usageDerivedRollupWorker.Wake)
+		legacyContext.ModelPriceService.SetPricesChangedNotifier(func() {
+			a.usageDerivedRollupWorker.Wake()
+			a.usageAnalyticsCubeWorker.Wake()
+		})
 	}
 	if cfg.DashboardHourlyRollupEnabled {
 		a.usageHourlyAggregateWorker = worker.NewUsageHourlyAggregateWorker(legacyStore)
 		a.usageHourlyAggregateWorker.SetInitialDelay(6 * time.Second)
+		a.usageHourlyAggregateWorker.SetWritePressureFunc(legacyCollector.WritePressureActive)
 	}
 	if cfg.DashboardHourlyRollupEnabled && legacyContext.UsageService != nil && legacyContext.ManagerConfigService != nil {
 		initialDays := 0
@@ -486,6 +506,9 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 			if a.usageHourlyAggregateWorker != nil {
 				a.usageHourlyAggregateWorker.Wake()
 			}
+			if a.usageAnalyticsCubeWorker != nil {
+				a.usageAnalyticsCubeWorker.Wake()
+			}
 			if a.usageProjection != nil {
 				a.usageProjection.Wake()
 			}
@@ -522,6 +545,9 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 		if a.usageHourlyAggregateWorker != nil {
 			a.usageHourlyAggregateWorker.Wake()
 		}
+		if a.usageAnalyticsCubeWorker != nil {
+			a.usageAnalyticsCubeWorker.Wake()
+		}
 		if a.usageProjection != nil {
 			a.usageProjection.Wake()
 		}
@@ -530,6 +556,7 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 		a.accountHistoryRollupWorker,
 		a.usageDerivedRollupWorker,
 		a.usageHourlyAggregateWorker,
+		a.usageAnalyticsCubeWorker,
 		collector.UsageEventHandlerFunc(func(ctx context.Context, _ collector.RuntimeConfig, events []usage.Event) {
 			if a.usageProjection != nil {
 				a.usageProjection.HandleUsageEvents(ctx, events)
@@ -758,7 +785,7 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 	a.fixed = freshbootstrap.Handler{Authority: a.authority, Routing: a.routing, Current: a.current,
 		Shell: httpapi.BootstrapWebHandlerWithEdgeAuth(cfg.EdgeAuthSameOriginCookies), Strategy: http.HandlerFunc(a.fixedStrategy), Runtime: http.HandlerFunc(a.fixedRuntime),
 		Adoption: http.HandlerFunc(a.fixedAdoption), Artifact: http.HandlerFunc(a.fixedArtifact),
-		Upgrade: a.upgradeWizard}
+		Upgrade: a.upgradeWizard, DeploymentProfile: cfg.DeploymentProfile}
 	return a
 }
 
@@ -960,6 +987,9 @@ func (a *freshApplication) startDatabaseMaintenance(ctx context.Context) {
 		if a.usageHourlyAggregateWorker != nil {
 			a.usageHourlyAggregateWorker.Start(ctx)
 		}
+		if a.usageAnalyticsCubeWorker != nil {
+			a.usageAnalyticsCubeWorker.Start(ctx)
+		}
 		a.usageProjection.Start(ctx)
 		if a.legacyStore != nil {
 			a.legacyStore.StartDerivedMaintenance(ctx)
@@ -1015,6 +1045,7 @@ func (a *freshApplication) Close() {
 			a.extServices.Stop()
 		}
 		if a.legacyApp != nil {
+			a.legacyApp.DerivedMaintenance.Close()
 			if a.legacyApp.UpdateCheckService != nil {
 				stopCtx, cancelStop := context.WithTimeout(context.Background(), 10*time.Second)
 				_ = a.legacyApp.UpdateCheckService.StopAndWait(stopCtx)
@@ -1070,6 +1101,9 @@ func (a *freshApplication) Close() {
 		}
 		if a.usageHourlyAggregateWorker != nil {
 			a.usageHourlyAggregateWorker.Wait()
+		}
+		if a.usageAnalyticsCubeWorker != nil {
+			a.usageAnalyticsCubeWorker.Wait()
 		}
 		if a.usageProjection != nil {
 			a.usageProjection.Wait()
@@ -1193,8 +1227,14 @@ func (a *freshApplication) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if a.legacy != nil && r != nil && r.URL != nil && pluginResourceRequest(r) {
 		// Plugin pages must not be answered by the Full Web document handler:
-		// they are proxied so ProxyPluginResource can enforce the opaque-origin
-		// sandbox contract on every response.
+		// they are proxied so ProxyPluginResource enforces same-origin plugin
+		// document proxying with response-header filtering, Fetch Metadata
+		// checks, and route-shim injection for CPAMC compatibility.
+		op, err := a.current(r.Context())
+		if err != nil || !op.Routing.Committed || !op.ProductComplete {
+			http.NotFound(w, r)
+			return
+		}
 		a.legacy.ServeHTTP(w, r)
 		return
 	}
@@ -1203,9 +1243,9 @@ func (a *freshApplication) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	protect := routing.ProtectFixedBootstrap(http.HandlerFunc(a.canonical), a.fixed)
-	// The canonical surface is Full Web's admin API. A sandboxed plugin document
-	// is a cross-site fetch client, so it is refused here as well as in the
-	// legacy router that serves the Foundation-era pages.
+	// The canonical admin API applies the same cross-site request checks as
+	// the legacy router. Canonical plugin resources are served by the proxy
+	// above and follow its own Fetch Metadata rules.
 	httpapi.ProtectBrandResources(middleware.RejectCrossSiteAdmin(protect, proxysvc.IsCanonicalPluginResourceRequest)).ServeHTTP(w, r)
 	if r != nil && r.Method == http.MethodPost && r.URL != nil && r.URL.Path == bootstrap.FixedBootstrapAPIPath+"routing/activate" && !a.routingCommitted.Load() {
 		_, _ = a.current(r.Context())
@@ -1440,6 +1480,8 @@ func (a *freshApplication) canonicalAPI(w http.ResponseWriter, r *http.Request) 
 		a.pluginRuntime(w, r, strings.TrimPrefix(strings.TrimPrefix(resource, "plugins/runtime"), "/"))
 	case resource == "plugins/store-source":
 		a.pluginStoreSource(w, r)
+	case strings.HasPrefix(resource, "plugins/store-logo/"):
+		servePluginStoreLogo(w, r, strings.TrimPrefix(resource, "plugins/store-logo/"), a.pluginStoreLogoCache())
 	case resource == "settings/update-channel":
 		a.updateChannel(w, r, op)
 	case resource == "api-keys/access-info":
@@ -1631,6 +1673,10 @@ func (a *freshApplication) executeStrategy(w http.ResponseWriter, r *http.Reques
 	var trailing any
 	if d.Decode(&trailing) != io.EOF {
 		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if a.cfg.IsLinuxUserExternal() && request.Strategy != bootstrap.ConnectExternal {
+		writeFreshStrategyError(w, &freshstrategy.Blocker{Code: "strategy_not_supported_in_deployment_profile"})
 		return
 	}
 	// A valid Fresh claim session is the whole trust anchor of an adoption: the
@@ -1934,10 +1980,14 @@ func freshPublicOriginFromEnv() string {
 }
 
 func freshDriver(cfg config.Config) freshrouting.Driver {
+	controlToken := freshrouting.IngressControlTokenFromEnv()
+	if (cfg.IsLinuxUserExternal() || freshrouting.IngressControlTokenRequiredFromEnv()) && controlToken == "" {
+		return nil
+	}
 	driver, err := freshrouting.NewHTTPDriver(freshrouting.HTTPConfig{
 		IngressControlURL: strings.TrimSpace(os.Getenv("CPAMP_INGRESS_CONTROL_URL")),
 		PublicOrigin:      freshPublicOriginFromEnv(),
-		ControlToken:      freshrouting.IngressControlTokenFromEnv(),
+		ControlToken:      controlToken,
 	})
 	if err != nil {
 		return nil
@@ -1973,12 +2023,23 @@ func serveExistingFresh(ctx context.Context, cfg config.Config, paths sqliterepo
 	if err := validateFreshHostAuthority(cfg); err != nil {
 		return nil, err
 	}
+	if cfg.IsLinuxUserExternal() {
+		if err := verifyLinuxUserExternalDatabaseReadOnly(ctx, paths.Database); err != nil {
+			return nil, err
+		}
+	}
 	// H-2: Pre-engage process write hold & startup write freeze BEFORE
 	// fresh.Open runs SQLite migrations or startup reconciliation writes.
 	updatecheck.PreEngageActivationWriteHoldIfPending(paths.Database)
 	opened, err := fresh.Open(ctx, paths, fresh.OpenOptions{AdminKey: cfg.AdminKey, DataKey: cfg.DataKey})
 	if err != nil {
 		return nil, err
+	}
+	if cfg.IsLinuxUserExternal() {
+		if err := validateFreshOpForLinuxUserExternal(opened.Record.Operation); err != nil {
+			_ = opened.Close()
+			return nil, err
+		}
 	}
 	app := newFreshApplication(opened, cfg, freshDriver(cfg))
 	// Workers started by an in-process completion must use the host lifetime,
@@ -2001,6 +2062,9 @@ func serveExistingFresh(ctx context.Context, cfg config.Config, paths sqliterepo
 		if op.Strategy.Strategy == bootstrap.AdoptExisting {
 			app.launchBackground(func() { app.awaitCompletedAdoptionBackfill(workerCtx) })
 		}
+	}
+	if app.legacyApp != nil {
+		app.legacyApp.DerivedMaintenance.StartupReady()
 	}
 	app.launchBackground(func() { restoreFreshRouting(workerCtx, app.routing) })
 	app.launchBackground(func() { app.runFreshUpdateChecks(workerCtx) })
@@ -2042,11 +2106,49 @@ type freshStoreAwaiter struct {
 	closeOnce sync.Once
 }
 
-func startFreshStoreAwaiter(ctx context.Context, cfg config.Config, paths sqliterepo.InspectionPaths, h *startupHTTPHandler) *freshStoreAwaiter {
-	return startFreshStoreAwaiterWithInterval(ctx, cfg, paths, h, time.Second)
+// Keep the retry loop's diagnostics local to one admission attempt sequence.
+// Never pass error text (which can contain paths and configuration) to the logger.
+type freshStartupLog struct {
+	first, last time.Time
+	failures    int
+	logger      *log.Logger
 }
 
-func startFreshStoreAwaiterWithInterval(ctx context.Context, cfg config.Config, paths sqliterepo.InspectionPaths, h *startupHTTPHandler, pollInterval time.Duration) *freshStoreAwaiter {
+func (l *freshStartupLog) failed(now time.Time, err error) {
+	l.failures++
+	if l.failures == 1 {
+		l.first = now
+	} else if now.Sub(l.last) < 15*time.Second {
+		return
+	}
+	l.last = now
+	var reason string
+	switch {
+	case errors.Is(err, sqliterepo.ErrInspectionSourceChanged):
+		reason = "source_changed"
+	case errors.Is(err, fresh.ErrStoreLockedInProgress):
+		reason = "locked"
+	case errors.Is(err, freshstore.ErrConflict):
+		reason = "store_conflict"
+	case errors.Is(err, context.DeadlineExceeded):
+		reason = "timeout"
+	default:
+		reason = string(processlock.ClassifyError(err))
+	}
+	l.logger.Printf("[startup] Fresh admission waiting reason=%s failures=%d elapsed=%s", reason, l.failures, now.Sub(l.first).Truncate(time.Second))
+}
+
+func (l *freshStartupLog) recovered(now time.Time) {
+	if l.failures > 0 {
+		l.logger.Printf("[startup] Fresh admission recovered failures=%d elapsed=%s", l.failures, now.Sub(l.first).Truncate(time.Second))
+	}
+}
+
+func startFreshStoreAwaiter(ctx context.Context, cfg config.Config, paths sqliterepo.InspectionPaths, h *startupHTTPHandler, initialErr error) *freshStoreAwaiter {
+	return startFreshStoreAwaiterWithInterval(ctx, cfg, paths, h, time.Second, initialErr)
+}
+
+func startFreshStoreAwaiterWithInterval(ctx context.Context, cfg config.Config, paths sqliterepo.InspectionPaths, h *startupHTTPHandler, pollInterval time.Duration, initialErr error) *freshStoreAwaiter {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -2057,6 +2159,10 @@ func startFreshStoreAwaiterWithInterval(ctx context.Context, cfg config.Config, 
 	var stopShutdownWatch func() bool
 	if h != nil && h.shutdownCtx != nil {
 		stopShutdownWatch = context.AfterFunc(h.shutdownCtx, cancelAwait)
+	}
+	diagnostics := freshStartupLog{logger: log.Default()}
+	if initialErr != nil && awaitCtx.Err() == nil {
+		diagnostics.failed(time.Now(), initialErr)
 	}
 	awaiter := &freshStoreAwaiter{
 		handler:     h,
@@ -2084,8 +2190,12 @@ func startFreshStoreAwaiterWithInterval(ctx context.Context, cfg config.Config, 
 			}
 			admitted, err := serveExistingFresh(awaitCtx, cfg, paths, h)
 			if err != nil {
+				if awaitCtx.Err() == nil {
+					diagnostics.failed(time.Now(), err)
+				}
 				continue
 			}
+			diagnostics.recovered(time.Now())
 			awaiter.mu.Lock()
 			awaiter.opened = admitted
 			awaiter.mu.Unlock()
@@ -2151,7 +2261,7 @@ func (a *freshStoreAwaiter) Close() {
 }
 
 func startAwaitFreshStore(ctx context.Context, cfg config.Config, paths sqliterepo.InspectionPaths, h *startupHTTPHandler) func() {
-	return startFreshStoreAwaiter(ctx, cfg, paths, h).Close
+	return startFreshStoreAwaiter(ctx, cfg, paths, h, nil).Close
 }
 
 func waitForFreshShutdown(

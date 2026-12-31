@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import type { AuthFileItem, CodexQuotaState, XaiBillingSummary } from '@/types';
+import type { AccountQuotaSnapshotWindow } from '@/services/api/usageService';
 import { getAuthFileSelectionKey } from '@/features/authFiles/model/credentialStatus';
 import { CODEX_SPARK_MODEL_ID } from '@/utils/quota/codexQuota';
 import { buildQuotaCredentialIdentity } from '@/utils/quota/credentialScope';
 import {
   hasConfirmedXaiBillingEntitlement,
+  readAuthFileCredentialRefreshAtMs,
+  readAuthFileVerifiedAuthAtMs,
   resolveAccountQuota,
   type AccountQuotaStores,
 } from './accountQuotaSummary';
@@ -528,5 +531,356 @@ describe('hasConfirmedXaiBillingEntitlement', () => {
     expect(hasConfirmedXaiBillingEntitlement(withOnDemandLimit, null)).toBe(false);
     expect(hasConfirmedXaiBillingEntitlement(withOnDemandLimit, undefined)).toBe(false);
     expect(hasConfirmedXaiBillingEntitlement(withOnDemandLimit, 'unknown')).toBe(false);
+  });
+});
+
+describe('resolveAccountQuota passive Claude snapshots', () => {
+  const makeClaudeSnapshot = (
+    overrides: Partial<AccountQuotaSnapshotWindow> = {}
+  ): AccountQuotaSnapshotWindow => ({
+    provider_window_id: 'five-hour',
+    window_kind: 'five_hour',
+    window_mode: 'fixed',
+    model_scope_kind: 'all',
+    source: 'response_header',
+    observed_at_ms: 2_000,
+    boundary_accuracy: 'derived',
+    duration_seconds: 18_000,
+    cycle_start_ms: 1_794_524_400_000,
+    cycle_end_ms: 1_794_542_400_000,
+    used_percent: 28,
+    remaining_percent: 72,
+    stale: false,
+    availability: 'active',
+    ...overrides,
+  });
+
+  it('computes summary health from passive five-hour and seven-day snapshots before manual refresh', () => {
+    const file = {
+      name: 'claude-passive.json',
+      type: 'claude',
+      provider: 'claude',
+      auth_index: 'auth-c1',
+    } as AuthFileItem;
+    const selectionKey = getAuthFileSelectionKey(file);
+    const summary = resolveAccountQuota(file, emptyStores(), {
+      claudeQuotaSnapshotsBySelectionKey: new Map([
+        [
+          selectionKey,
+          [
+            makeClaudeSnapshot({ provider_window_id: 'five-hour', used_percent: 0, remaining_percent: 100 }),
+            makeClaudeSnapshot({
+              provider_window_id: 'seven-day',
+              window_kind: 'weekly',
+              duration_seconds: 604_800,
+              used_percent: 32,
+              remaining_percent: 68,
+            }),
+            makeClaudeSnapshot({
+              provider_window_id: 'extra-usage',
+              window_kind: 'billing',
+              window_mode: 'non_window',
+              used_percent: 99,
+              remaining_percent: 1,
+            }),
+            makeClaudeSnapshot({
+              provider_window_id: 'weekly-scoped-sonnet',
+              window_kind: 'weekly',
+              model_scope_kind: 'models',
+              model_ids: ['claude-sonnet'],
+              used_percent: 100,
+              remaining_percent: 0,
+            }),
+          ],
+        ],
+      ]),
+    });
+
+    expect(summary).toMatchObject({
+      status: 'ok',
+      usedPercent: 32,
+      remainingPercent: 68,
+      source: 'observed-header',
+      observedAtMs: 2_000,
+      observedQuotaAtMs: 2_000,
+    });
+  });
+
+  it('preserves manual 401/403 auth errors over passive Claude snapshots', () => {
+    const file = {
+      name: 'claude-auth-fail.json',
+      type: 'claude',
+      provider: 'claude',
+      auth_index: 'auth-c2',
+    } as AuthFileItem;
+    const selectionKey = getAuthFileSelectionKey(file);
+    const stores = emptyStores();
+    stores.claudeQuota[file.name] = {
+      ...buildQuotaCredentialIdentity(file),
+      status: 'error',
+      error: 'Unauthorized',
+      errorStatus: 401,
+      failedAtMs: 5_000,
+      windows: [],
+    };
+
+    const summary = resolveAccountQuota(file, stores, {
+      claudeQuotaSnapshotsBySelectionKey: new Map([[selectionKey, [makeClaudeSnapshot()]]]),
+    });
+
+    expect(summary.status).toBe('error');
+    expect(summary.errorStatus).toBe(401);
+  });
+
+  it('keeps disabled Claude credentials disabled while displaying known snapshot percentages', () => {
+    const file = {
+      name: 'claude-disabled.json',
+      type: 'claude',
+      provider: 'claude',
+      auth_index: 'auth-c3',
+      disabled: true,
+    } as AuthFileItem;
+    const selectionKey = getAuthFileSelectionKey(file);
+
+    const summary = resolveAccountQuota(file, emptyStores(), {
+      claudeQuotaSnapshotsBySelectionKey: new Map([
+        [selectionKey, [makeClaudeSnapshot({ used_percent: 100, remaining_percent: 0 })]],
+      ]),
+    });
+
+    expect(summary).toMatchObject({
+      status: 'disabled',
+      usedPercent: 100,
+      remainingPercent: 0,
+      source: 'observed-header',
+    });
+  });
+
+  it('clears cached 100% Claude summary on a newer boundary-only rollover and adopts fresh progress', () => {
+    const file = {
+      name: 'claude-rollover.json',
+      type: 'claude',
+      provider: 'claude',
+      auth_index: 'auth-c4',
+    } as AuthFileItem;
+    const selectionKey = getAuthFileSelectionKey(file);
+    const oldCycleEnd = 1_794_542_400_000;
+    const newCycleEnd = oldCycleEnd + 18_000_000;
+    const stores = emptyStores();
+    stores.claudeQuota[file.name] = {
+      ...buildQuotaCredentialIdentity(file),
+      status: 'success',
+      fetchedAtMs: oldCycleEnd - 60_000,
+      windows: [
+        {
+          id: 'five-hour',
+          label: '5-hour limit',
+          usedPercent: 100,
+          resetLabel: 'old-reset',
+          resetAtMs: oldCycleEnd,
+          resetAccuracy: 'exact',
+        },
+      ],
+    };
+
+    const rolloverOnlySummary = resolveAccountQuota(file, stores, {
+      claudeQuotaSnapshotsBySelectionKey: new Map([
+        [
+          selectionKey,
+          [
+            makeClaudeSnapshot({
+              observed_at_ms: oldCycleEnd + 30_000,
+              cycle_start_ms: oldCycleEnd,
+              cycle_end_ms: newCycleEnd,
+              used_percent: undefined,
+              remaining_percent: undefined,
+              field_sources: {
+                boundary: { source: 'response_header', observed_at_ms: oldCycleEnd + 30_000 },
+              },
+            }),
+          ],
+        ],
+      ]),
+    });
+    expect(rolloverOnlySummary.usedPercent).toBeNull();
+    expect(rolloverOnlySummary.remainingPercent).toBeNull();
+
+    const freshSummary = resolveAccountQuota(file, stores, {
+      claudeQuotaSnapshotsBySelectionKey: new Map([
+        [
+          selectionKey,
+          [
+            makeClaudeSnapshot({
+              observed_at_ms: oldCycleEnd + 60_000,
+              cycle_start_ms: oldCycleEnd,
+              cycle_end_ms: newCycleEnd,
+              used_percent: 12,
+              remaining_percent: 88,
+              field_sources: {
+                quota: { source: 'response_header', observed_at_ms: oldCycleEnd + 60_000 },
+                boundary: { source: 'response_header', observed_at_ms: oldCycleEnd + 30_000 },
+              },
+            }),
+          ],
+        ],
+      ]),
+    });
+    expect(freshSummary).toMatchObject({
+      status: 'ok',
+      usedPercent: 12,
+      remainingPercent: 88,
+    });
+  });
+});
+
+describe('readAuthFileCredentialRefreshAtMs and readAuthFileVerifiedAuthAtMs', () => {
+  it('keeps readAuthFileCredentialRefreshAtMs restricted to explicit last_refresh fields', () => {
+    const explicitRefreshIso = '2026-12-27T11:00:00Z';
+    const explicitRefreshMs = Date.parse(explicitRefreshIso);
+    const verifiedIso = '2026-12-27T14:00:00Z';
+
+    expect(
+      readAuthFileCredentialRefreshAtMs({
+        name: 'codex-explicit-refresh.json',
+        type: 'codex',
+        status: 'error',
+        last_refresh: explicitRefreshIso,
+      })
+    ).toBe(explicitRefreshMs);
+
+    // Adoption, disk modtime, and verification timestamps never leak into explicit credentialRefreshAtMs.
+    expect(
+      readAuthFileCredentialRefreshAtMs({
+        name: 'codex-no-last-refresh.json',
+        type: 'codex',
+        status: 'active',
+        adopted: true,
+        adopted_at: verifiedIso,
+        modtime: verifiedIso,
+        updated_at: verifiedIso,
+        renewal_verified: true,
+        last_renewal_verified_at: verifiedIso,
+        inference_verified: true,
+        last_inference_verified_at: verifiedIso,
+      })
+    ).toBeNull();
+  });
+
+  it('does not infer verification from adopted_at or modtime across restarts, missing files, or metadata edits', () => {
+    const metadataEditIso = '2026-12-27T10:05:00Z';
+    const restartIso = '2026-12-27T10:10:00Z';
+
+    // Metadata-only edit after a failure followed by a CPA restart must never emit a cutoff.
+    expect(
+      readAuthFileVerifiedAuthAtMs({
+        name: 'codex-meta-then-restart.json',
+        type: 'codex',
+        status: 'active',
+        source: 'file',
+        size: 1024,
+        adopted: true,
+        adopted_at: restartIso,
+        updated_at: restartIso,
+        modtime: metadataEditIso,
+      })
+    ).toBeNull();
+
+    // Missing or un-statted file on restart where CPA leaves modtime = runtime updated_at must fail closed.
+    expect(
+      readAuthFileVerifiedAuthAtMs({
+        name: 'codex-unstat-restart.json',
+        type: 'codex',
+        status: 'active',
+        source: 'memory',
+        size: 0,
+        adopted: true,
+        adopted_at: restartIso,
+        updated_at: restartIso,
+        modtime: restartIso,
+      })
+    ).toBeNull();
+
+    // Unverified live adoption (even with matching modtime and adopted_at) does not claim verification.
+    expect(
+      readAuthFileVerifiedAuthAtMs({
+        name: 'codex-adopted-only.json',
+        type: 'codex',
+        status: 'active',
+        source: 'file',
+        size: 1024,
+        adopted: true,
+        adopted_at: restartIso,
+        modtime: restartIso,
+      })
+    ).toBeNull();
+  });
+
+  it('returns the newest healthy CPA v8 renewal_verified or inference_verified timestamp', () => {
+    const renewalMs = Date.parse('2026-12-27T14:00:00Z');
+    const inferenceMs = Date.parse('2026-12-27T15:00:00Z');
+
+    expect(
+      readAuthFileVerifiedAuthAtMs({
+        name: 'codex-renewed.json',
+        type: 'codex',
+        status: 'active',
+        renewal_verified: true,
+        last_renewal_verified_at: '2026-12-27T14:00:00Z',
+      })
+    ).toBe(renewalMs);
+
+    expect(
+      readAuthFileVerifiedAuthAtMs({
+        name: 'codex-inferred.json',
+        type: 'codex',
+        status: 'active',
+        renewal_verified: 'true',
+        last_renewal_verified_at: '2026-12-27T14:00:00Z',
+        inference_verified: 'true',
+        last_inference_verified_at: '2026-12-27T15:00:00Z',
+      })
+    ).toBe(inferenceMs);
+
+    expect(
+      readAuthFileVerifiedAuthAtMs({
+        name: 'codex-unverified.json',
+        type: 'codex',
+        status: 'active',
+        renewal_verified: false,
+        last_renewal_verified_at: '2026-12-27T14:00:00Z',
+        inference_verified: false,
+        last_inference_verified_at: '2026-12-27T15:00:00Z',
+      })
+    ).toBeNull();
+  });
+
+  it('ignores verification timestamps when credential reports unhealthy, sign-in-required, or credential_saved state', () => {
+    const base: AuthFileItem = {
+      name: 'codex-unhealthy.json',
+      type: 'codex',
+      status: 'active',
+      renewal_verified: true,
+      last_renewal_verified_at: '2026-12-27T12:00:05Z',
+      inference_verified: true,
+      last_inference_verified_at: '2026-12-27T12:00:06Z',
+    };
+
+    expect(readAuthFileVerifiedAuthAtMs({ ...base, requires_sign_in: true })).toBeNull();
+    expect(readAuthFileVerifiedAuthAtMs({ ...base, requires_sign_in: 'true' })).toBeNull();
+    expect(
+      readAuthFileVerifiedAuthAtMs({ ...base, recovery_stage: 'sign_in_required' })
+    ).toBeNull();
+    expect(
+      readAuthFileVerifiedAuthAtMs({ ...base, recovery_stage: 'credential_saved' })
+    ).toBeNull();
+    expect(readAuthFileVerifiedAuthAtMs({ ...base, disabled: true })).toBeNull();
+    expect(readAuthFileVerifiedAuthAtMs({ ...base, unavailable: true })).toBeNull();
+    expect(readAuthFileVerifiedAuthAtMs({ ...base, status: 'error' })).toBeNull();
+    expect(
+      readAuthFileVerifiedAuthAtMs({ ...base, status_message: 'HTTP 401 token_revoked' })
+    ).toBeNull();
+    expect(
+      readAuthFileVerifiedAuthAtMs({ ...base, refresh_error: { code: 'token_revoked' } })
+    ).toBeNull();
   });
 });

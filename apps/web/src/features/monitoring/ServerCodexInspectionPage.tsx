@@ -368,7 +368,7 @@ const createConfigFromDraft = (
   draft: ServerCodexInspectionDraft,
   t: TFunction
 ): ManagerCodexInspectionConfig | null => {
-  const validation = validateInspectionConfigDraft(draft, t);
+  const validation = validateInspectionConfigDraft(draft, t, { strictServerThreshold: true });
   if (!validation.ok) {
     return null;
   }
@@ -1267,12 +1267,9 @@ export function ServerCodexInspectionPage({
     }
     setSaving(true);
     try {
-      const response = await usageServiceApi.saveManagerConfig(
+      const response = await usageServiceApi.patchManagerCodexInspection(
         serviceBase,
-        {
-          ...managerConfig,
-          codexInspection,
-        },
+        codexInspection,
         managementKey
       );
       if (!isCurrentConnection()) return;
@@ -1964,7 +1961,7 @@ export function ServerCodexInspectionPage({
   };
 
   const renderConfigDrawer = () => {
-    const fieldErrors = validateInspectionConfigFields(draft, t);
+    const fieldErrors = validateInspectionConfigFields(draft, t, { strictServerThreshold: true });
 
     return (
       <InspectionConfigDrawer
@@ -1998,7 +1995,7 @@ export function ServerCodexInspectionPage({
                 size="sm"
                 onClick={handleSave}
                 loading={saving}
-                disabled={loading || saving || !hasUnsavedChanges}
+                disabled={loading || saving || !hasUnsavedChanges || !draftConfig}
               >
                 {t('monitoring.server_codex_inspection_save_apply')}
               </Button>
@@ -2110,6 +2107,7 @@ export function ServerCodexInspectionPage({
           draft={draft}
           errors={fieldErrors}
           t={t}
+          thresholdMin={0.1}
           onFieldChange={(field, value) => updateDraft(field, value)}
           onXaiInferenceEnabledChange={(value) => updateDraft('xaiInferenceEnabled', value)}
           onAutoActionModeChange={(value) => updateDraft('autoActionMode', value)}

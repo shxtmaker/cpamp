@@ -18,3 +18,4 @@ export * from './codexQuota';
 export * from './antigravitySubscription';
 export * from './v8Fallback';
 export * from './extensions';
+export * from './credentialHistory';

@@ -15,6 +15,7 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/Button';
 import { DropdownMenu, type DropdownMenuItem } from '@/components/ui/DropdownMenu';
 import { SelectionCheckbox } from '@/components/ui/SelectionCheckbox';
+import { WorkspaceTableSkeleton } from '@/components/ui/Skeleton';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import {
   IconActivity,
@@ -39,11 +40,13 @@ import {
   resolveLeaseBadgeInfo,
 } from '../ProviderQuotaOverviewCard/quotaFormatters';
 import type { ProviderQuotaMap } from '../hooks/useProviderQuotas';
+import { ProviderFailurePopover } from '../ProviderFailurePopover';
 import { ProviderStatusBar } from '../ProviderStatusBar';
 import {
   formatCompactHistoryUsd,
   formatCompactTimestamp,
   formatCompactTokens,
+  formatProviderFailureSummary,
 } from './formatters';
 import { getProviderKindIcon, PROVIDER_KIND_LABELS } from './kindMeta';
 import type { ProviderModelEntry, ProviderRow } from './rowData';
@@ -876,8 +879,11 @@ export function ProviderRecentRequestsBlock({
   const failureTimestamp = latestFailure
     ? formatCompactTimestamp(latestFailure.timestampMs, i18n?.language).full
     : null;
+  const parsedFailureSummary = formatProviderFailureSummary(
+    latestFailure?.summary || latestFailure?.errorCode
+  ).headline;
   const failureTitle = latestFailure
-    ? [failureBadgeLabel, latestFailure.summary, failureTimestamp].filter(Boolean).join(' · ')
+    ? [failureBadgeLabel, parsedFailureSummary, failureTimestamp].filter(Boolean).join(' · ')
     : undefined;
   const showActiveFailureBadge = Boolean(latestFailure?.isMostRecent && failureBadgeLabel);
 
@@ -909,10 +915,14 @@ export function ProviderRecentRequestsBlock({
           <ProviderStatusBar statusData={row.statusData} hideRate />
         </div>
         <div className={styles.recentTrailingSlot}>
-          {showActiveFailureBadge && failureBadgeLabel ? (
-            <span className={styles.latestFailureBadge} title={failureTitle}>
+          {showActiveFailureBadge && failureBadgeLabel && latestFailure ? (
+            <ProviderFailurePopover
+              failure={latestFailure}
+              className={styles.latestFailureBadge}
+              ariaLabel={failureTitle ?? failureBadgeLabel}
+            >
               {failureBadgeLabel}
-            </span>
+            </ProviderFailurePopover>
           ) : totalCalls > 0 && lastSeenCompact ? (
             <span className={styles.recentTrailingTime} title={lastSeenFull ?? undefined}>
               {lastSeenCompact}
@@ -933,12 +943,19 @@ export function ProviderRecentRequestsBlock({
               {`${totalCalls} ${t('ai_providers.calls_unit', { defaultValue: '次' })}`}
             </span>
             {row.stats.failure > 0 ? (
-              <span
-                className={styles.statFailure}
-                title={failureTitle ?? t('stats.failure')}
-              >
-                <IconX size={11} /> {row.stats.failure}
-              </span>
+              latestFailure ? (
+                <ProviderFailurePopover
+                  failure={latestFailure}
+                  className={styles.statFailure}
+                  ariaLabel={failureTitle ?? t('stats.failure')}
+                >
+                  <IconX size={11} /> {row.stats.failure}
+                </ProviderFailurePopover>
+              ) : (
+                <span className={styles.statFailure} title={t('stats.failure')}>
+                  <IconX size={11} /> {row.stats.failure}
+                </span>
+              )
             ) : null}
           </div>
           {historyTokensCompact ? (
@@ -1272,7 +1289,14 @@ export function ProviderTable({
   const handleOpenModels = onOpenModels ?? onEdit;
   const resolvedToggleDisabled = toggleDisabled ?? actionsDisabled;
   if (loading && rows.length === 0) {
-    return <div className="hint">{t('common.loading')}</div>;
+    return (
+      <WorkspaceTableSkeleton
+        rows={6}
+        columns={5}
+        testId="providers-table-skeleton"
+        label={t('common.loading')}
+      />
+    );
   }
 
   if (rows.length === 0) {

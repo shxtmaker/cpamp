@@ -99,7 +99,7 @@ export function useSyncUpstreamModels({
   notifyWhenDisconnected = false,
 }: UseSyncUpstreamModelsOptions): UseSyncUpstreamModelsResult {
   const { t } = useTranslation();
-  const showNotification = useNotificationStore((state) => state.showNotification);
+  const { showNotification } = useNotificationStore();
 
   const [modelsSyncing, setModelsSyncing] = useState(false);
   const [syncReadbackFailed, setSyncReadbackFailed] = useState(false);

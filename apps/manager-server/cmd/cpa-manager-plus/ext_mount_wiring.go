@@ -199,7 +199,7 @@ func (a *freshApplication) initExtensions(db *sql.DB, cfg config.Config) {
 					}
 					return latest.Operation.Strategy.TargetGeneration
 				}
-			case freshkeyapply.ManagerOwnedStrategy(op.Strategy):
+			case !a.cfg.IsLinuxUserExternal() && freshkeyapply.ManagerOwnedStrategy(op.Strategy):
 				state.Mode = cpaext.ModeManaged
 				if a.managedSource != nil {
 					install, srcErr := a.managedSource(ctx)
@@ -308,6 +308,10 @@ func (u *upgradeCanonicalServer) initExtensions(ctx context.Context, cfg config.
 					return install.Checkpoint
 				}
 			case model.UpgradeTargetManaged:
+				if cfg.IsLinuxUserExternal() {
+					state.Mode = cpaext.ModeUnknown
+					return state, nil
+				}
 				state.Mode = cpaext.ModeManaged
 				if u.workspace == nil || u.runtime == nil {
 					return cpaext.PostureState{}, errors.New("managed upgrade runtime unavailable")
