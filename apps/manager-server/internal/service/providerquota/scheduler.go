@@ -879,12 +879,14 @@ func (s *Service) executeRefreshOnce(
 		beforePolicyRev = ep.PolicyRev
 	}
 	beforeGen := cpaext.GenerationTuple{
-		ServerID:          beforeAuth.ServerID,
-		IdentityPersisted: beforeAuth.IdentityPersisted,
-		BootID:            beforeAuth.BootID,
-		ConnectionEpoch:   beforeAuth.ConnectionEpoch,
-		BindingRev:        bindingRev,
-		PolicyRev:         beforePolicyRev,
+		ServerID:           beforeAuth.ServerID,
+		IdentityPersisted:  beforeAuth.IdentityPersisted,
+		BootID:             beforeAuth.BootID,
+		ConnectionEpoch:    beforeAuth.ConnectionEpoch,
+		HasConnectionEpoch: true,
+		BindingRev:         bindingRev,
+		PolicyRev:          beforePolicyRev,
+		HasPolicyRev:       true,
 	}
 
 	// 获取全局最多 4 路并发信号量 + 单源并发限速锁。
@@ -922,39 +924,76 @@ func (s *Service) executeRefreshOnce(
 		s.clearBackoff(throttleKey)
 	}
 
-	// 采集完成后二次校验全套世代（防御 A->B->A 或采集期间目标/策略变更）。
-	if s.authority != nil && beforeAuth.ServerID != "" {
+	// 采集完成后强制二次复核权威快照、全套世代（区分 0 与未提供）、必需能力位与实时目录 binding_rev（F3 / V18）。
+	// 若快照超时/报错、降级只读/observe、必需能力消失或目录 binding_rev 不可确认/漂移，
+	// 立即退出窗口推进与租约变更分支（0 窗口推进、0 Outbox 入队、0 PUT、0 自动恢复）。
+	var (
+		postReadVerified      bool
+		postReadAuth          cpaext.AuthoritySnapshot
+		postReadUnverifiedMsg string
+	)
+	if s.authority == nil || beforeAuth.ServerID == "" {
+		postReadUnverifiedMsg = cpaext.ReasonAuthorityUnconfigured
+	} else {
 		afterAuth, afterErr := s.snapshotAuthorityOrDefault(ctx)
-		if afterErr == nil {
+		if afterErr != nil {
+			postReadUnverifiedMsg = fmt.Sprintf("post_read_snapshot_failed: %v", afterErr)
+		} else {
 			var afterPolicyRev uint64
-			if ep, err := s.repo.GetControlEpoch(ctx, instID, connID); err == nil {
-				afterPolicyRev = ep.PolicyRev
-			}
-			afterGen := cpaext.GenerationTuple{
-				ServerID:          afterAuth.ServerID,
-				IdentityPersisted: afterAuth.IdentityPersisted,
-				BootID:            afterAuth.BootID,
-				ConnectionEpoch:   afterAuth.ConnectionEpoch,
-				BindingRev:        bindingRev,
-				PolicyRev:         afterPolicyRev,
-			}
-			if valErr := cpaext.ValidateGeneration(beforeGen, afterGen, false); valErr != nil {
-				return ProviderQuotaSnapshot{}, valErr
-			}
+			ep, epErr := s.repo.GetControlEpoch(ctx, instID, connID)
+			if epErr != nil && !errors.Is(epErr, extquota.ErrNotFound) {
+				postReadUnverifiedMsg = fmt.Sprintf("post_read_control_epoch_failed: %v", epErr)
+			} else {
+				if epErr == nil {
+					afterPolicyRev = ep.PolicyRev
+				}
+				afterGen := cpaext.GenerationTuple{
+					ServerID:           afterAuth.ServerID,
+					IdentityPersisted:  afterAuth.IdentityPersisted,
+					BootID:             afterAuth.BootID,
+					ConnectionEpoch:    afterAuth.ConnectionEpoch,
+					HasConnectionEpoch: true,
+					BindingRev:         bindingRev,
+					PolicyRev:          afterPolicyRev,
+					HasPolicyRev:       true,
+				}
+				if valErr := cpaext.ValidateGeneration(beforeGen, afterGen, false); valErr != nil {
+					return ProviderQuotaSnapshot{}, valErr
+				}
 
-			// F10: Re-verify live routing catalog binding_rev after collection to catch
-			// target credential/endpoint/member drift during collection (including direct adapters).
-			if verifyCatalogAfter && fetchErr == nil && fetchRes.Complete {
-				afterRev, afterFound, afterSupported, afterCatErr := s.resolveTargetBindingRev(ctx, afterAuth, cfg.TargetKind, cfg.TargetID, true)
-				if afterSupported && (afterCatErr != nil || !afterFound || isLegacyOrEmptyBindingRev(afterRev) || afterRev != bindingRev) {
-					_, _ = s.repo.ResetQuotaWindowStatesForTarget(ctx, serverID, cfg.TargetKind, cfg.TargetID, bindingRev, cfg.Source, nowMS)
-					errCode := "binding_rev_mismatch"
-					errMsg := fmt.Sprintf("target binding_rev drifted during collection (%q -> %q)", bindingRev, afterRev)
-					if afterCatErr != nil || !afterFound || isLegacyOrEmptyBindingRev(afterRev) {
-						errCode = "binding_unverified"
-						errMsg = "target removed or binding_rev unavailable after collection"
+				// F10 / V18: 采集完成后强制复核实时目录 binding_rev；目录能力消失、查询报错、
+				// 目标缺失或 binding_rev 漂移均直接终止处置（0 窗口推进、0 入队、0 PUT、0 自动恢复）。
+				if verifyCatalogAfter && fetchErr == nil && fetchRes.Complete {
+					afterRev, afterFound, afterSupported, afterCatErr := s.resolveTargetBindingRev(ctx, afterAuth, cfg.TargetKind, cfg.TargetID, true)
+					if !afterSupported || afterCatErr != nil || !afterFound || isLegacyOrEmptyBindingRev(afterRev) || afterRev != bindingRev {
+						errCode := "binding_rev_mismatch"
+						errMsg := fmt.Sprintf("target binding_rev drifted during collection (%q -> %q)", bindingRev, afterRev)
+						if !afterSupported || afterCatErr != nil || !afterFound || isLegacyOrEmptyBindingRev(afterRev) {
+							errCode = "binding_unverified"
+							if afterCatErr != nil {
+								errMsg = fmt.Sprintf("post-read routing catalog lookup failed: %v", afterCatErr)
+							} else if !afterSupported {
+								errMsg = "routing targets catalog unavailable after collection"
+							} else {
+								errMsg = "target removed or binding_rev unavailable after collection"
+							}
+						} else {
+							_, _ = s.repo.ResetQuotaWindowStatesForTarget(ctx, serverID, cfg.TargetKind, cfg.TargetID, bindingRev, cfg.Source, nowMS)
+						}
+						return s.buildBindingUnverifiedSnapshot(ctx, serverID, cfg, afterRev, errCode, errMsg, nowMS), nil
 					}
-					return s.buildBindingUnverifiedSnapshot(ctx, serverID, cfg, afterRev, errCode, errMsg, nowMS), nil
+				}
+
+				switch {
+				case !afterAuth.Writable || !afterAuth.IdentityPersisted || afterAuth.ServerID == "":
+					postReadUnverifiedMsg = firstNonEmptyStr(afterAuth.ReadOnlyReason, cpaext.ReasonIdentityNotPersisted)
+				case !afterAuth.Capabilities.HasCapability(cpaext.CapRuntimeLeaseV1):
+					postReadUnverifiedMsg = cpaext.ReasonCapabilityMissing + ":" + cpaext.CapRuntimeLeaseV1
+				case beforeAuth.Capabilities.HasCapability(cpaext.CapQuotaReadV1) && !afterAuth.Capabilities.HasCapability(cpaext.CapQuotaReadV1):
+					postReadUnverifiedMsg = cpaext.ReasonCapabilityMissing + ":" + cpaext.CapQuotaReadV1
+				default:
+					postReadVerified = true
+					postReadAuth = afterAuth
 				}
 			}
 		}
@@ -1016,6 +1055,50 @@ func (s *Service) executeRefreshOnce(
 		}, nil
 	}
 
+	// 二次复核未确认可写（例如快照超时/报错、降级只读、observe 模式或必需能力消失）：
+	// 强制退出窗口推进与租约变更分支（0 窗口推进、0 Outbox 入队、0 PUT、0 自动恢复），
+	// 仅返回带明确只读/未核实原因标注的读快照。
+	if !postReadVerified {
+		canSum := fetchRes.CanSumKeys
+		note := "read_only: " + firstNonEmptyStr(postReadUnverifiedMsg, "post_read_unverified")
+		snapDTO := ProviderQuotaSnapshot{
+			TargetKind:     cfg.TargetKind,
+			TargetID:       cfg.TargetID,
+			BindingRev:     bindingRev,
+			Source:         cfg.Source,
+			Status:         SnapshotStatusOK,
+			Stale:          false,
+			CanSumKeys:     &canSum,
+			CheckedAtMS:    nowMS,
+			LastSuccessMS:  nowMS,
+			NextRefreshMS:  nowMS + int64(cfg.PollIntervalSec)*1000,
+			Note:           note,
+			CompactSummary: BuildCompactSummary(fetchRes.Metrics),
+			Metrics:        fetchRes.Metrics,
+		}
+		payloadBytes, _ := json.Marshal(snapDTO)
+		_ = s.repo.UpsertQuotaSnapshot(ctx, extquota.QuotaSnapshotRecord{
+			ServerID:             serverID,
+			TargetKind:           cfg.TargetKind,
+			TargetID:             cfg.TargetID,
+			BindingRev:           bindingRev,
+			Source:               cfg.Source,
+			PoolKey:              extquota.DefaultPoolKey,
+			ModelScope:           extquota.DefaultModelScope,
+			WindowKey:            extquota.DefaultWindowKey,
+			LastSuccessJSON:      string(payloadBytes),
+			LastSuccessAtMS:      nowMS,
+			LastAttemptStatus:    SnapshotStatusOK,
+			LastAttemptError:     "",
+			LastAttemptAtMS:      nowMS,
+			ConsecutiveExhausted: prevRec.ConsecutiveExhausted,
+			ObservationSeq:       prevRec.ObservationSeq,
+			Stale:                false,
+			UpdatedAtMS:          nowMS,
+		}, false)
+		return snapDTO, nil
+	}
+
 	// Complete sample: evaluate truth table and track independent per-window consecutive
 	// counters and observation sequences in ext_cpa_provider_quota_window_states (never
 	// copying legacy summary consecutive_exhausted).
@@ -1049,7 +1132,7 @@ func (s *Service) executeRefreshOnce(
 	}
 
 	maxNextConsecutive := 0
-	canMutateLease := cfg.AutoAction != AutoActionNone && beforeAuth.Writable && beforeAuth.IdentityPersisted && beforeAuth.ServerID != ""
+	canMutateLease := cfg.AutoAction != AutoActionNone && postReadVerified && postReadAuth.Writable && postReadAuth.IdentityPersisted && postReadAuth.ServerID != ""
 	seenWinKeys := make(map[string]bool, len(verdicts))
 
 	for _, verdict := range verdicts {
@@ -1130,12 +1213,12 @@ func (s *Service) executeRefreshOnce(
 
 		switch decision.Decision {
 		case DecisionLease:
-			_, _, enqErr := s.outbox.EnqueuePut(ctx, beforeAuth, LeasePutInput{
+			_, _, enqErr := s.outbox.EnqueuePut(ctx, postReadAuth, LeasePutInput{
 				InstallationID:     instID,
 				ConnectionID:       connID,
 				ServerID:           serverID,
-				BootID:             beforeAuth.BootID,
-				ConnectionEpoch:    beforeAuth.ConnectionEpoch,
+				BootID:             postReadAuth.BootID,
+				ConnectionEpoch:    postReadAuth.ConnectionEpoch,
 				PolicyRev:          effectivePolicyRev,
 				TargetKind:         decision.EffectTargetKind,
 				TargetID:           decision.EffectTargetID,
@@ -1150,16 +1233,16 @@ func (s *Service) executeRefreshOnce(
 				RequireAlternative: requiresAlternativeForAction(cfg.AutoAction),
 			})
 			if enqErr == nil {
-				_, _ = s.outbox.FlushOutbox(ctx, serverID, beforeAuth.BootID)
+				_, _ = s.outbox.FlushOutbox(ctx, serverID, postReadAuth.BootID)
 			}
 
 		case DecisionRevoke:
 			if hasActive {
-				_, _, enqErr := s.outbox.EnqueueDelete(ctx, beforeAuth, LeaseDeleteInput{
+				_, _, enqErr := s.outbox.EnqueueDelete(ctx, postReadAuth, LeaseDeleteInput{
 					InstallationID: instID,
 					ConnectionID:   connID,
 					ServerID:       serverID,
-					BootID:         beforeAuth.BootID,
+					BootID:         postReadAuth.BootID,
 					SlotID:         activeSlot.SlotID,
 					TargetKind:     activeSlot.TargetKind,
 					TargetID:       activeSlot.TargetID,
@@ -1172,7 +1255,7 @@ func (s *Service) executeRefreshOnce(
 					PolicyRev:      effectivePolicyRev,
 				})
 				if enqErr == nil {
-					_, _ = s.outbox.FlushOutbox(ctx, serverID, beforeAuth.BootID)
+					_, _ = s.outbox.FlushOutbox(ctx, serverID, postReadAuth.BootID)
 				}
 			}
 		}

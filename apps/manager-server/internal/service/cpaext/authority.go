@@ -37,6 +37,9 @@ const (
 	ReasonIdentityNotPersisted   = "cpa_identity_not_persisted"
 	ReasonServerIDMismatch       = "cpa_server_id_mismatch"
 	ReasonAuthorityUnconfigured  = "authority_unconfigured"
+	ReasonWriteModeObserve       = "write_mode_observe"
+	ReasonActionNotEnabled       = "action_not_enabled"
+	ReasonCapabilityMissing      = "required_capability_missing"
 )
 
 var (
@@ -46,6 +49,8 @@ var (
 	ErrAuthorityNotConfigured = errors.New("cpaext: gateway extension authority is not configured")
 	// ErrExternalGateMissing 表示 ModeExternal 缺少 ExternalSavedCredentialGate。
 	ErrExternalGateMissing = errors.New("cpaext: external mode requires ExternalSavedCredentialGate")
+	// ErrExternalEpochReadFail 表示在 ExternalSavedCredentialGate 锁内读取实时连接代次失败（严禁回退旧值）。
+	ErrExternalEpochReadFail = errors.New("cpaext: failed to read live external connection epoch inside credential gate")
 	// ErrIdentityNotPersisted 表示 CPA 实例未持久化 server_id（identity_persisted=false）。
 	ErrIdentityNotPersisted = errors.New("cpaext: CPA server identity is not persisted")
 	// ErrGenerationMismatch 表示异步任务或请求前后的实例世代发生漂移（防 A->B->A 串用）。
@@ -60,6 +65,20 @@ var (
 	ErrBindingRevMismatch = fmt.Errorf("%w: binding_rev mismatch", ErrGenerationMismatch)
 	// ErrPolicyRevMismatch 表示策略修订号发生变化。
 	ErrPolicyRevMismatch = fmt.Errorf("%w: policy_rev mismatch", ErrGenerationMismatch)
+	// ErrWriteBlockedByPolicy 表示写操作被 Manager 全局写入总闸（observe 或未在白名单中）拦截。
+	ErrWriteBlockedByPolicy = errors.New("cpaext: extension write blocked by write policy")
+	// ErrWriteModeObserve 表示当前全局写入模式为 observe，禁止一切远端扩展写请求。
+	ErrWriteModeObserve = fmt.Errorf("%w: write mode is observe", ErrWriteBlockedByPolicy)
+	// ErrActionNotEnabled 表示当前动作未在 CPAMP_EXT_ENABLED_ACTIONS 白名单中启用。
+	ErrActionNotEnabled = fmt.Errorf("%w: action not enabled in CPAMP_EXT_ENABLED_ACTIONS", ErrWriteBlockedByPolicy)
+	// ErrWriteFrozen 表示当前处于写冻结或 Trial Hold 期间，禁止一切扩展写请求。
+	ErrWriteFrozen = errors.New("cpaext: extension write blocked during write freeze or trial hold")
+	// ErrRequiredCapability 表示 CPA 缺少当前写动作必需的能力位。
+	ErrRequiredCapability = errors.New("cpaext: required CPA capability is missing")
+	// ErrMissingPrecondition 表示严格写前校验缺少必填前提字段（如预期连接代次或实例标识）。
+	ErrMissingPrecondition = errors.New("cpaext: required write guard precondition is missing")
+	// ErrSQLiteTxActive 表示禁止在持有 SQLite 事务期间发起网络请求或重入外部凭据门禁锁。
+	ErrSQLiteTxActive = errors.New("cpaext: forbidden network or external gate call while holding SQLite transaction")
 )
 
 // ManagementStatusError 表示 CPA 外层管理通道返回了非预期的非 2xx 状态码。
@@ -94,17 +113,21 @@ func (e *ManagementStatusError) Unwrap() error {
 }
 
 // GenerationTuple 锚定一次扩展操作对应的完整实例与配置世代，防御 A->B->A 串用。
+// HasConnectionEpoch 与 HasPolicyRev 严格区分数值 0 与“字段未提供”，防止 0->1 转换被静默绕过。
 type GenerationTuple struct {
-	ServerID          string `json:"server_id"`
-	IdentityPersisted bool   `json:"identity_persisted"`
-	BootID            string `json:"boot_id"`
-	ConnectionEpoch   uint64 `json:"connection_epoch"`
-	BindingRev        string `json:"binding_rev,omitempty"`
-	PolicyRev         uint64 `json:"policy_rev,omitempty"`
+	ServerID           string `json:"server_id"`
+	IdentityPersisted  bool   `json:"identity_persisted"`
+	BootID             string `json:"boot_id"`
+	ConnectionEpoch    uint64 `json:"connection_epoch"`
+	HasConnectionEpoch bool   `json:"has_connection_epoch,omitempty"`
+	BindingRev         string `json:"binding_rev,omitempty"`
+	PolicyRev          uint64 `json:"policy_rev,omitempty"`
+	HasPolicyRev       bool   `json:"has_policy_rev,omitempty"`
 }
 
 // ValidateGeneration 严格比对操作前后（或绑定与实测）的全套世代字段。
 // requirePersisted 为 true 时，若 IdentityPersisted 为 false 则直接拒绝。
+// 当 HasConnectionEpoch/HasPolicyRev 为 true 时，即使预期值为 0 也严格比对，绝不跳过 0->1 漂移。
 func ValidateGeneration(expected, actual GenerationTuple, requirePersisted bool) error {
 	if requirePersisted && !actual.IdentityPersisted {
 		return ErrIdentityNotPersisted
@@ -115,13 +138,13 @@ func ValidateGeneration(expected, actual GenerationTuple, requirePersisted bool)
 	if expected.BootID != "" && actual.BootID != expected.BootID {
 		return fmt.Errorf("%w: expected=%q actual=%q", ErrBootIDMismatch, expected.BootID, actual.BootID)
 	}
-	if expected.ConnectionEpoch != 0 && actual.ConnectionEpoch != expected.ConnectionEpoch {
+	if (expected.HasConnectionEpoch || expected.ConnectionEpoch != 0) && actual.ConnectionEpoch != expected.ConnectionEpoch {
 		return fmt.Errorf("%w: expected=%d actual=%d", ErrConnectionEpochMismatch, expected.ConnectionEpoch, actual.ConnectionEpoch)
 	}
 	if expected.BindingRev != "" && actual.BindingRev != expected.BindingRev {
 		return fmt.Errorf("%w: expected=%q actual=%q", ErrBindingRevMismatch, expected.BindingRev, actual.BindingRev)
 	}
-	if expected.PolicyRev != 0 && actual.PolicyRev != expected.PolicyRev {
+	if (expected.HasPolicyRev || expected.PolicyRev != 0) && actual.PolicyRev != expected.PolicyRev {
 		return fmt.Errorf("%w: expected=%d actual=%d", ErrPolicyRevMismatch, expected.PolicyRev, actual.PolicyRev)
 	}
 	return nil
@@ -144,8 +167,9 @@ type PostureState struct {
 
 	// ModeExternal 专用：可选直接注入的外部门禁与同锁快照下的 connection_epoch 解析器。
 	// 若 ExternalGate 为空，则自动从请求 ctx 中读取 cpa.ExternalSavedCredentialGateFromContext(ctx)。
+	// ExternalEpochInLockFn 返回错误时必须立即阻断请求，严禁回退旧的 ConnectionEpoch。
 	ExternalGate          cpa.ExternalSavedCredentialGate
-	ExternalEpochInLockFn func(ctx context.Context) uint64
+	ExternalEpochInLockFn func(ctx context.Context) (uint64, error)
 }
 
 // AuthorityConfig 配置双姿态网关权威 Authority。
@@ -153,8 +177,17 @@ type AuthorityConfig struct {
 	// ResolvePosture 动态读取当前安装姿态（ModeManaged / ModeExternal）与连接世代。
 	ResolvePosture func(ctx context.Context) (PostureState, error)
 
-	// SchemaReadyCheck 可选的 Wave 1 表就绪探针，用于在 60s Trial Hold 期间精准识别未建表只读态。
+	// SchemaReadyCheck 可选的扩展表就绪探针，用于在 60s Trial Hold 期间精准识别未建表只读态。
 	SchemaReadyCheck func(ctx context.Context) (bool, error)
+
+	// WritePolicy 全局扩展写入总闸策略；零值或非法配置一律失败关闭为 observe + 空允许集。
+	WritePolicy WritePolicy
+
+	// RequireConfirmedSnapshot 为 true 时，所有严格写入前必须具备已确认的能力与身份快照（生产接线启用）。
+	RequireConfirmedSnapshot bool
+
+	// NowFunc 可选可控时钟（用于记录 last_confirmed_at_ms，单测可确定性注入）。
+	NowFunc func() time.Time
 
 	// HTTPClient 可选注入自定义 HTTP 客户端（用于测试或自定义 TLS）；生产默认禁重定向且带超时。
 	HTTPClient *http.Client
@@ -163,28 +196,78 @@ type AuthorityConfig struct {
 	RequestTimeout time.Duration
 }
 
-// Authority 是 GatewayExtensionAuthority 的生产双姿态实现。
+// Authority 是 GatewayExtensionAuthority 与 GuardedWriteAuthority 的生产双姿态实现。
 //   - ModeManaged：直连本地 Supervisor 受管 CPA 并携带内部管理密钥。
 //   - ModeExternal：每次请求均包裹在 cpa.ExternalSavedCredentialGate 同一锁快照内获取上游 URL/Key/connection_epoch，
 //     并在读取响应头时仅依据 CPA 外层状态码调用 cpa.ObserveExternalResponseStatus。
 type Authority struct {
 	cfg AuthorityConfig
 
-	mu             sync.RWMutex
-	boundServerID  string
-	boundConnEpoch uint64
-	lastBootID     string
+	mu                  sync.RWMutex
+	writePolicy         WritePolicy
+	hasBoundIdentity    bool
+	boundServerID       string
+	boundConnEpoch      uint64
+	hasMaxObservedEpoch bool
+	maxObservedEpoch    uint64
+	lastBootID          string
+	hasLastCaps         bool
+	lastCaps            CapabilitiesDTO
+	lastCapsEpoch       uint64
+	lastConfirmedAtMS   int64
 }
 
-// NewAuthority 构造双姿态网关扩展权威实例。
+// NewAuthority 构造双姿态网关扩展权威实例（默认失败关闭为 observe 写入策略）。
 func NewAuthority(cfg AuthorityConfig) *Authority {
 	if cfg.RequestTimeout <= 0 {
 		cfg.RequestTimeout = defaultManagementTimeout
 	}
-	return &Authority{cfg: cfg}
+	if cfg.NowFunc == nil {
+		cfg.NowFunc = func() time.Time { return time.Now().UTC() }
+	}
+	normPolicy := cfg.WritePolicy.Normalized()
+	cfg.WritePolicy = normPolicy
+	return &Authority{
+		cfg:         cfg,
+		writePolicy: normPolicy,
+	}
 }
 
-// NewStaticManagedAuthority 构造静态 ModeManaged 权威，便于受管部署及单元测试装配。
+// WithWritePolicy 更新权威实例的写入策略并返回自身（便于测试显式配置 guarded 策略）。
+func (a *Authority) WithWritePolicy(policy WritePolicy) *Authority {
+	if a == nil {
+		return nil
+	}
+	norm := policy.Normalized()
+	a.mu.Lock()
+	a.writePolicy = norm
+	a.mu.Unlock()
+	return a
+}
+
+// WritePolicy 返回当前生效的规范化写入策略。
+func (a *Authority) WritePolicy() WritePolicy {
+	if a == nil {
+		return DefaultWritePolicy()
+	}
+	a.mu.RLock()
+	p := a.writePolicy
+	a.mu.RUnlock()
+	return p.Normalized()
+}
+
+// LastConfirmedAtMS 返回最后一次确认 CPA 扩展能力与实例身份一致的 Unix 毫秒时间戳。
+func (a *Authority) LastConfirmedAtMS() int64 {
+	if a == nil {
+		return 0
+	}
+	a.mu.RLock()
+	ts := a.lastConfirmedAtMS
+	a.mu.RUnlock()
+	return ts
+}
+
+// NewStaticManagedAuthority 构造静态 ModeManaged 权威（默认失败关闭为 observe 写入策略）。
 func NewStaticManagedAuthority(installationID, connectionID, baseURL, managementKey string, connectionEpoch uint64, client *http.Client) *Authority {
 	return NewAuthority(AuthorityConfig{
 		HTTPClient: client,
@@ -202,11 +285,12 @@ func NewStaticManagedAuthority(installationID, connectionID, baseURL, management
 	})
 }
 
-// NewStaticExternalAuthority 构造静态 ModeExternal 权威，强制经由 ExternalSavedCredentialGate 串行执行。
+// NewStaticExternalAuthority 构造静态 ModeExternal 权威，强制经由 ExternalSavedCredentialGate 串行执行
+// （默认失败关闭为 observe 写入策略）。epochInLock 返回错误时将立即阻断请求。
 func NewStaticExternalAuthority(
 	installationID, connectionID string,
 	gate cpa.ExternalSavedCredentialGate,
-	epochInLock func(ctx context.Context) uint64,
+	epochInLock func(ctx context.Context) (uint64, error),
 	client *http.Client,
 ) *Authority {
 	return NewAuthority(AuthorityConfig{
@@ -214,7 +298,11 @@ func NewStaticExternalAuthority(
 		ResolvePosture: func(ctx context.Context) (PostureState, error) {
 			var epoch uint64
 			if epochInLock != nil {
-				epoch = epochInLock(ctx)
+				var err error
+				epoch, err = epochInLock(ctx)
+				if err != nil {
+					return PostureState{}, fmt.Errorf("%w: %w", ErrExternalEpochReadFail, err)
+				}
 			}
 			return PostureState{
 				Mode:                  ModeExternal,
@@ -235,13 +323,22 @@ func (a *Authority) BindServerIdentity(serverID string, connectionEpoch uint64) 
 		return
 	}
 	a.mu.Lock()
+	a.hasBoundIdentity = true
 	a.boundServerID = strings.TrimSpace(serverID)
 	a.boundConnEpoch = connectionEpoch
+	if !a.hasMaxObservedEpoch || connectionEpoch > a.maxObservedEpoch {
+		a.hasMaxObservedEpoch = true
+		a.maxObservedEpoch = connectionEpoch
+	}
 	a.mu.Unlock()
 }
 
-// Do 通过当前姿态门禁向 CPA /v8/management/* 发起单次 HTTP 请求。
+// Do 通过当前姿态门禁向 CPA /v8/management/* 发起单次 HTTP 请求（保留只读查询原语义）。
+// 禁止在持有 SQLite 事务期间调用；External 模式在门禁锁内读取代次失败时立即报错阻断，绝不回退旧代次。
 func (a *Authority) Do(ctx context.Context, req ManagementRequest) (ManagementResponse, error) {
+	if IsSQLiteTxActive(ctx) {
+		return ManagementResponse{}, ErrSQLiteTxActive
+	}
 	if a == nil || a.cfg.ResolvePosture == nil {
 		return ManagementResponse{}, ErrAuthorityNotConfigured
 	}
@@ -284,10 +381,15 @@ func (a *Authority) Do(ctx context.Context, req ManagementRequest) (ManagementRe
 		}
 		var out ManagementResponse
 		gateErr := gate(ctx, func(requestCtx context.Context, target cpa.ExternalSavedCredentialTarget) error {
-			// 在同一把 ExternalSavedCredentialGate 锁快照内读取上游 URL、ManagementKey 与 connection_epoch。
+			// 在同一把 ExternalSavedCredentialGate 锁快照内读取上游 URL、ManagementKey 与实时 connection_epoch。
+			// 读取实时代次失败时必须立即返回错误阻断请求，绝不可回退旧的 posture.ConnectionEpoch。
 			epoch := posture.ConnectionEpoch
 			if posture.ExternalEpochInLockFn != nil {
-				epoch = posture.ExternalEpochInLockFn(requestCtx)
+				liveEpoch, epochErr := posture.ExternalEpochInLockFn(requestCtx)
+				if epochErr != nil {
+					return fmt.Errorf("%w: %w", ErrExternalEpochReadFail, epochErr)
+				}
+				epoch = liveEpoch
 			}
 			baseURL, valErr := cpa.ValidateBaseURL(target.BaseURL)
 			if valErr != nil {
@@ -306,6 +408,379 @@ func (a *Authority) Do(ctx context.Context, req ManagementRequest) (ManagementRe
 	default:
 		return ManagementResponse{}, ErrAuthorityNotConfigured
 	}
+}
+
+// GuardWrite 集中执行严格写前门禁校验（不发起远端写 HTTP 请求）：
+// 检查 SQLite 事务、写冻结/Trial Hold、全局写入模式与动作白名单、必填前提（区分 0 与未提供）、
+// 实时姿态与单调连接代次、已核验能力位与实例身份一致性。
+func (a *Authority) GuardWrite(ctx context.Context, spec WriteGuardSpec) (AuthoritySnapshot, error) {
+	if IsSQLiteTxActive(ctx) {
+		return AuthoritySnapshot{}, ErrSQLiteTxActive
+	}
+	if a == nil || a.cfg.ResolvePosture == nil {
+		return AuthoritySnapshot{}, ErrAuthorityNotConfigured
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := a.checkStaticWritePreconditions(ctx, spec); err != nil {
+		return AuthoritySnapshot{}, err
+	}
+	posture, err := a.cfg.ResolvePosture(ctx)
+	if err != nil {
+		return AuthoritySnapshot{}, err
+	}
+	if !posture.ProductComplete {
+		return AuthoritySnapshot{
+			Mode:           posture.Mode,
+			WriteMode:      a.WritePolicy().Mode,
+			ReadOnlyReason: ReasonInstallationIncomplete,
+		}, fmt.Errorf("%w: %s", ErrWriteBlockedByPolicy, ReasonInstallationIncomplete)
+	}
+	if err := a.checkPostureMatch(posture, spec); err != nil {
+		return AuthoritySnapshot{}, err
+	}
+
+	var liveEpoch uint64
+	switch posture.Mode {
+	case ModeManaged:
+		liveEpoch = posture.ConnectionEpoch
+	case ModeExternal:
+		if posture.ExternalEpochInLockFn != nil {
+			gate := posture.ExternalGate
+			if gate == nil {
+				gate = cpa.ExternalSavedCredentialGateFromContext(ctx)
+			}
+			if gate == nil {
+				return AuthoritySnapshot{}, ErrExternalGateMissing
+			}
+			gateErr := gate(ctx, func(requestCtx context.Context, _ cpa.ExternalSavedCredentialTarget) error {
+				ep, epErr := posture.ExternalEpochInLockFn(requestCtx)
+				if epErr != nil {
+					return fmt.Errorf("%w: %w", ErrExternalEpochReadFail, epErr)
+				}
+				liveEpoch = ep
+				return nil
+			})
+			if gateErr != nil {
+				return AuthoritySnapshot{}, gateErr
+			}
+		} else {
+			liveEpoch = posture.ConnectionEpoch
+		}
+	default:
+		return AuthoritySnapshot{}, ErrAuthorityNotConfigured
+	}
+
+	if err := a.checkLiveEpoch(liveEpoch, *spec.ExpectedConnectionEpoch); err != nil {
+		return AuthoritySnapshot{}, err
+	}
+	return a.verifyConfirmedSnapshotForWrite(ctx, posture, liveEpoch, spec)
+}
+
+// DoGuardedWrite 为全部严格扩展写操作提供统一写前门禁与出站执行入口：
+//   - 在发送任何 HTTP 请求前校验 SQLite 事务、写冻结/Trial Hold、CPAMP_EXT_WRITE_MODE、动作白名单、
+//     必需 CPA 能力位、实例身份与单调连接代次（精确区分 0 与未提供）；
+//   - ModeExternal 在 ExternalSavedCredentialGate 锁内实时读取并核对连接代次，读失败或漂移时零出站阻断；
+//   - 自动使用已核验权威快照填充 X-CPA-SERVER-ID 与 X-CPA-Boot-ID，禁止调用方/浏览器头覆盖。
+func (a *Authority) DoGuardedWrite(ctx context.Context, spec WriteGuardSpec, req ManagementRequest) (ManagementResponse, error) {
+	if IsSQLiteTxActive(ctx) {
+		return ManagementResponse{}, ErrSQLiteTxActive
+	}
+	if a == nil || a.cfg.ResolvePosture == nil {
+		return ManagementResponse{}, ErrAuthorityNotConfigured
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cleanPath, err := validateManagementV8Path(req.Path)
+	if err != nil {
+		return ManagementResponse{}, err
+	}
+	method := strings.ToUpper(strings.TrimSpace(req.Method))
+	if method == "" {
+		method = http.MethodPost
+	}
+	if err := a.checkStaticWritePreconditions(ctx, spec); err != nil {
+		return ManagementResponse{}, err
+	}
+
+	posture, err := a.cfg.ResolvePosture(ctx)
+	if err != nil {
+		return ManagementResponse{}, err
+	}
+	if !posture.ProductComplete {
+		return ManagementResponse{}, fmt.Errorf("%w: %s", ErrWriteBlockedByPolicy, ReasonInstallationIncomplete)
+	}
+	if err := a.checkPostureMatch(posture, spec); err != nil {
+		return ManagementResponse{}, err
+	}
+
+	switch posture.Mode {
+	case ModeManaged:
+		if err := a.checkLiveEpoch(posture.ConnectionEpoch, *spec.ExpectedConnectionEpoch); err != nil {
+			return ManagementResponse{}, err
+		}
+		verifiedSnap, err := a.verifyConfirmedSnapshotForWrite(ctx, posture, posture.ConnectionEpoch, spec)
+		if err != nil {
+			return ManagementResponse{}, err
+		}
+		baseURL, err := cpa.ValidateBaseURL(posture.ManagedBaseURL)
+		if err != nil {
+			return ManagementResponse{}, fmt.Errorf("cpaext: invalid managed CPA base URL: %w", err)
+		}
+		mgmtKey := strings.TrimSpace(posture.ManagedManagementKey)
+		if mgmtKey == "" {
+			return ManagementResponse{}, ErrAuthorityNotConfigured
+		}
+		safeHeaders := SanitizeWriteHeaders(req.Headers, verifiedSnap.ServerID, verifiedSnap.BootID)
+		resp, doErr := a.doHTTP(ctx, baseURL, mgmtKey, posture.ConnectionEpoch, method, cleanPath, safeHeaders, req.Body, false)
+		if doErr != nil {
+			return resp, doErr
+		}
+		if verifiedSnap.ServerID != "" && resp.ServerID != "" && resp.ServerID != verifiedSnap.ServerID {
+			return resp, fmt.Errorf("%w: response server_id=%q expected=%q", ErrServerIDMismatch, resp.ServerID, verifiedSnap.ServerID)
+		}
+		return resp, nil
+
+	case ModeExternal:
+		gate := posture.ExternalGate
+		if gate == nil {
+			gate = cpa.ExternalSavedCredentialGateFromContext(ctx)
+		}
+		if gate == nil {
+			return ManagementResponse{}, ErrExternalGateMissing
+		}
+		// 若配置要求已确认快照且内存中尚无本代次能力缓存，先在门禁锁内核对实时连接代次，
+		// 确认未切换后再刷新只读快照，保证连接切换时对新实例发 0 条请求。
+		if a.needsLiveSnapshotRefresh(*spec.ExpectedConnectionEpoch) {
+			var preLiveEpoch uint64
+			preErr := gate(ctx, func(requestCtx context.Context, _ cpa.ExternalSavedCredentialTarget) error {
+				if posture.ExternalEpochInLockFn != nil {
+					ep, epErr := posture.ExternalEpochInLockFn(requestCtx)
+					if epErr != nil {
+						return fmt.Errorf("%w: %w", ErrExternalEpochReadFail, epErr)
+					}
+					preLiveEpoch = ep
+					return nil
+				}
+				preLiveEpoch = posture.ConnectionEpoch
+				return nil
+			})
+			if preErr != nil {
+				return ManagementResponse{}, preErr
+			}
+			if err := a.checkLiveEpoch(preLiveEpoch, *spec.ExpectedConnectionEpoch); err != nil {
+				return ManagementResponse{}, err
+			}
+			if _, snapErr := a.Snapshot(ctx); snapErr != nil {
+				return ManagementResponse{}, snapErr
+			}
+		}
+
+		var out ManagementResponse
+		gateErr := gate(ctx, func(requestCtx context.Context, target cpa.ExternalSavedCredentialTarget) error {
+			// 在 ExternalSavedCredentialGate 锁内重新核验写冻结与实时连接代次。
+			if middleware.IsProcessTrialHoldActive() || middleware.IsProcessStartupWriteFreezeActive() {
+				return ErrWriteFrozen
+			}
+			liveEpoch := posture.ConnectionEpoch
+			if posture.ExternalEpochInLockFn != nil {
+				ep, epochErr := posture.ExternalEpochInLockFn(requestCtx)
+				if epochErr != nil {
+					return fmt.Errorf("%w: %w", ErrExternalEpochReadFail, epochErr)
+				}
+				liveEpoch = ep
+			}
+			if err := a.checkLiveEpoch(liveEpoch, *spec.ExpectedConnectionEpoch); err != nil {
+				return err
+			}
+			verifiedSnap, verErr := a.verifyCachedSnapshotInLock(posture, liveEpoch, spec)
+			if verErr != nil {
+				return verErr
+			}
+			baseURL, valErr := cpa.ValidateBaseURL(target.BaseURL)
+			if valErr != nil {
+				return fmt.Errorf("cpaext: invalid external CPA base URL: %w", valErr)
+			}
+			mgmtKey := strings.TrimSpace(target.ManagementKey)
+			if mgmtKey == "" {
+				return ErrAuthorityNotConfigured
+			}
+			safeHeaders := SanitizeWriteHeaders(req.Headers, verifiedSnap.ServerID, verifiedSnap.BootID)
+			resp, doErr := a.doHTTP(requestCtx, baseURL, mgmtKey, liveEpoch, method, cleanPath, safeHeaders, req.Body, true)
+			out = resp
+			if doErr != nil {
+				return doErr
+			}
+			if verifiedSnap.ServerID != "" && resp.ServerID != "" && resp.ServerID != verifiedSnap.ServerID {
+				return fmt.Errorf("%w: response server_id=%q expected=%q", ErrServerIDMismatch, resp.ServerID, verifiedSnap.ServerID)
+			}
+			return nil
+		})
+		return out, gateErr
+
+	default:
+		return ManagementResponse{}, ErrAuthorityNotConfigured
+	}
+}
+
+func (a *Authority) checkStaticWritePreconditions(ctx context.Context, spec WriteGuardSpec) error {
+	if middleware.IsProcessTrialHoldActive() || middleware.IsProcessStartupWriteFreezeActive() {
+		return ErrWriteFrozen
+	}
+	if spec.Action == "" || spec.Action == ActionReconcile {
+		return ErrActionNotEnabled
+	}
+	if allowed, reason := a.WritePolicy().AllowsAction(spec.Action); !allowed {
+		if reason == ReasonWriteModeObserve {
+			return ErrWriteModeObserve
+		}
+		return fmt.Errorf("%w: %s", ErrActionNotEnabled, spec.Action)
+	}
+	if spec.ExpectedConnectionEpoch == nil {
+		return fmt.Errorf("%w: expected_connection_epoch is required", ErrMissingPrecondition)
+	}
+	if spec.ExpectedPolicyRev != nil && spec.ActualPolicyRev != nil && *spec.ExpectedPolicyRev != *spec.ActualPolicyRev {
+		return fmt.Errorf("%w: expected=%d actual=%d", ErrPolicyRevMismatch, *spec.ExpectedPolicyRev, *spec.ActualPolicyRev)
+	}
+	if a.cfg.SchemaReadyCheck != nil {
+		ready, err := a.cfg.SchemaReadyCheck(ctx)
+		if err != nil {
+			return err
+		}
+		if !ready {
+			return ErrWriteFrozen
+		}
+	}
+	return nil
+}
+
+func (a *Authority) checkPostureMatch(posture PostureState, spec WriteGuardSpec) error {
+	if spec.InstallationID != "" && posture.InstallationID != "" && posture.InstallationID != spec.InstallationID {
+		return fmt.Errorf("%w: installation_id mismatch expected=%q actual=%q", ErrGenerationMismatch, spec.InstallationID, posture.InstallationID)
+	}
+	if spec.ConnectionID != "" && posture.ConnectionID != "" && posture.ConnectionID != spec.ConnectionID {
+		return fmt.Errorf("%w: connection_id mismatch expected=%q actual=%q", ErrGenerationMismatch, spec.ConnectionID, posture.ConnectionID)
+	}
+	if pinned := strings.TrimSpace(posture.PinnedServerID); pinned != "" && strings.TrimSpace(spec.ExpectedServerID) != "" && pinned != strings.TrimSpace(spec.ExpectedServerID) {
+		return fmt.Errorf("%w: pinned=%q expected=%q", ErrServerIDMismatch, pinned, spec.ExpectedServerID)
+	}
+	return nil
+}
+
+func (a *Authority) checkLiveEpoch(liveEpoch, expectedEpoch uint64) error {
+	a.mu.RLock()
+	hasMax := a.hasMaxObservedEpoch
+	maxEpoch := a.maxObservedEpoch
+	a.mu.RUnlock()
+	if hasMax && liveEpoch < maxEpoch {
+		return fmt.Errorf("%w: live=%d regressed below observed=%d", ErrConnectionEpochMismatch, liveEpoch, maxEpoch)
+	}
+	if liveEpoch != expectedEpoch {
+		return fmt.Errorf("%w: expected=%d actual=%d", ErrConnectionEpochMismatch, expectedEpoch, liveEpoch)
+	}
+	return nil
+}
+
+func (a *Authority) needsLiveSnapshotRefresh(expectedEpoch uint64) bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if !a.cfg.RequireConfirmedSnapshot {
+		return false
+	}
+	return !a.hasLastCaps || a.lastCapsEpoch != expectedEpoch
+}
+
+func (a *Authority) verifyConfirmedSnapshotForWrite(
+	ctx context.Context,
+	posture PostureState,
+	liveEpoch uint64,
+	spec WriteGuardSpec,
+) (AuthoritySnapshot, error) {
+	if a.needsLiveSnapshotRefresh(liveEpoch) {
+		if _, err := a.Snapshot(ctx); err != nil {
+			return AuthoritySnapshot{}, err
+		}
+	}
+	return a.verifyCachedSnapshotInLock(posture, liveEpoch, spec)
+}
+
+func (a *Authority) verifyCachedSnapshotInLock(
+	posture PostureState,
+	liveEpoch uint64,
+	spec WriteGuardSpec,
+) (AuthoritySnapshot, error) {
+	a.mu.RLock()
+	hasBound := a.hasBoundIdentity
+	boundSID := a.boundServerID
+	boundEpoch := a.boundConnEpoch
+	hasCaps := a.hasLastCaps
+	lastCaps := a.lastCaps
+	lastCapsEpoch := a.lastCapsEpoch
+	lastConfirmed := a.lastConfirmedAtMS
+	policy := a.writePolicy.Normalized()
+	a.mu.RUnlock()
+
+	expectedSID := strings.TrimSpace(spec.ExpectedServerID)
+	expectedBoot := strings.TrimSpace(spec.ExpectedBootID)
+
+	if hasBound && boundEpoch == liveEpoch && boundSID != "" && expectedSID != "" && boundSID != expectedSID {
+		return AuthoritySnapshot{}, fmt.Errorf("%w: bound=%q expected=%q", ErrServerIDMismatch, boundSID, expectedSID)
+	}
+
+	if hasCaps && lastCapsEpoch == liveEpoch {
+		if spec.RequirePersisted && (!lastCaps.IdentityPersisted || strings.TrimSpace(lastCaps.ServerID) == "") {
+			return AuthoritySnapshot{}, ErrIdentityNotPersisted
+		}
+		if expectedSID != "" && lastCaps.ServerID != "" && lastCaps.ServerID != expectedSID {
+			return AuthoritySnapshot{}, fmt.Errorf("%w: expected=%q actual=%q", ErrServerIDMismatch, expectedSID, lastCaps.ServerID)
+		}
+		if expectedBoot != "" && lastCaps.BootID != "" && lastCaps.BootID != expectedBoot {
+			return AuthoritySnapshot{}, fmt.Errorf("%w: expected=%q actual=%q", ErrBootIDMismatch, expectedBoot, lastCaps.BootID)
+		}
+		for _, capKey := range spec.RequiredCapabilities {
+			if capKey != "" && !lastCaps.HasCapability(capKey) {
+				return AuthoritySnapshot{}, fmt.Errorf("%w: %s", ErrRequiredCapability, capKey)
+			}
+		}
+		return AuthoritySnapshot{
+			Mode:              posture.Mode,
+			WriteMode:         policy.Mode,
+			InstallationID:    posture.InstallationID,
+			ConnectionID:      posture.ConnectionID,
+			ConnectionEpoch:   liveEpoch,
+			ServerID:          firstNonEmptyString(lastCaps.ServerID, expectedSID),
+			IdentityPersisted: lastCaps.IdentityPersisted,
+			BootID:            firstNonEmptyString(lastCaps.BootID, expectedBoot),
+			Supported:         true,
+			Writable:          true,
+			LastConfirmedAtMS: lastConfirmed,
+			Capabilities:      lastCaps,
+		}, nil
+	}
+
+	if a.cfg.RequireConfirmedSnapshot {
+		return AuthoritySnapshot{}, fmt.Errorf("%w: authority snapshot not confirmed for connection_epoch=%d", ErrMissingPrecondition, liveEpoch)
+	}
+
+	if spec.RequirePersisted && expectedSID == "" {
+		return AuthoritySnapshot{}, ErrIdentityNotPersisted
+	}
+	return AuthoritySnapshot{
+		Mode:              posture.Mode,
+		WriteMode:         policy.Mode,
+		InstallationID:    posture.InstallationID,
+		ConnectionID:      posture.ConnectionID,
+		ConnectionEpoch:   liveEpoch,
+		ServerID:          expectedSID,
+		IdentityPersisted: expectedSID != "",
+		BootID:            expectedBoot,
+		Supported:         true,
+		Writable:          true,
+		LastConfirmedAtMS: lastConfirmed,
+		Capabilities:      CapabilitiesDTO{Capabilities: []string{}},
+	}, nil
 }
 
 func (a *Authority) doHTTP(
@@ -368,11 +843,12 @@ func (a *Authority) doHTTP(
 	}
 
 	resp := ManagementResponse{
-		StatusCode:      res.StatusCode,
-		Headers:         res.Header.Clone(),
-		Body:            limited,
-		ServerID:        strings.TrimSpace(res.Header.Get(HeaderServerID)),
-		ConnectionEpoch: connectionEpoch,
+		StatusCode:         res.StatusCode,
+		Headers:            res.Header.Clone(),
+		Body:               limited,
+		ServerID:           strings.TrimSpace(res.Header.Get(HeaderServerID)),
+		ConnectionEpoch:    connectionEpoch,
+		HasConnectionEpoch: true,
 	}
 
 	// 外层 CPA 管理鉴权 401/403 立即返回类型化拒绝错误，便于门禁与调用方识别冻结。
@@ -432,42 +908,82 @@ func (a *Authority) capabilitiesWithMeta(ctx context.Context) (CapabilitiesDTO, 
 	return dto, true, resp, nil
 }
 
-// Snapshot 采集并返回一致性网关权威快照，包括双姿态信息、世代、能力集合以及只读/可写判定。
+// Snapshot 采集并返回一致性网关权威快照，包括双姿态信息、写入模式、世代、
+// 原始能力集合、Manager 计算后的 allowed_actions、最后确认时间以及只读/可写判定。
 func (a *Authority) Snapshot(ctx context.Context) (AuthoritySnapshot, error) {
+	if IsSQLiteTxActive(ctx) {
+		return AuthoritySnapshot{
+			Mode:           ModeUnknown,
+			WriteMode:      WriteModeObserve,
+			ReadOnlyReason: ReasonAuthorityUnconfigured,
+			Capabilities:   CapabilitiesDTO{Capabilities: []string{}},
+			AllowedActions: []string{},
+		}, ErrSQLiteTxActive
+	}
 	if a == nil || a.cfg.ResolvePosture == nil {
 		return AuthoritySnapshot{
 			Mode:           ModeUnknown,
+			WriteMode:      WriteModeObserve,
 			ReadOnlyReason: ReasonAuthorityUnconfigured,
 			Capabilities:   CapabilitiesDTO{Capabilities: []string{}},
+			AllowedActions: []string{},
 		}, ErrAuthorityNotConfigured
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
+	policy := a.WritePolicy()
+	lastConfirmed := a.LastConfirmedAtMS()
+
 	posture, err := a.cfg.ResolvePosture(ctx)
 	if err != nil {
 		return AuthoritySnapshot{
-			Mode:           ModeUnknown,
-			ReadOnlyReason: ReasonAuthorityUnconfigured,
-			Capabilities:   CapabilitiesDTO{Capabilities: []string{}},
+			Mode:              ModeUnknown,
+			WriteMode:         policy.Mode,
+			ReadOnlyReason:    ReasonAuthorityUnconfigured,
+			ReadOnlyReasons:   []string{ReasonAuthorityUnconfigured},
+			Capabilities:      CapabilitiesDTO{Capabilities: []string{}},
+			AllowedActions:    []string{},
+			LastConfirmedAtMS: lastConfirmed,
 		}, err
 	}
 
 	snap := AuthoritySnapshot{
-		Mode:            posture.Mode,
-		InstallationID:  posture.InstallationID,
-		ConnectionID:    posture.ConnectionID,
-		ConnectionEpoch: posture.ConnectionEpoch,
-		Capabilities:    CapabilitiesDTO{Capabilities: []string{}},
+		Mode:              posture.Mode,
+		WriteMode:         policy.Mode,
+		InstallationID:    posture.InstallationID,
+		ConnectionID:      posture.ConnectionID,
+		ConnectionEpoch:   posture.ConnectionEpoch,
+		Capabilities:      CapabilitiesDTO{Capabilities: []string{}},
+		AllowedActions:    []string{},
+		LastConfirmedAtMS: lastConfirmed,
 	}
 	if posture.Mode == ModeManaged {
 		snap.BaseURL = cpa.NormalizeBaseURL(posture.ManagedBaseURL)
 	}
 
+	addReason := func(reason string) {
+		if reason == "" {
+			return
+		}
+		if snap.ReadOnlyReason == "" {
+			snap.ReadOnlyReason = reason
+		}
+		for _, existing := range snap.ReadOnlyReasons {
+			if existing == reason {
+				return
+			}
+		}
+		snap.ReadOnlyReasons = append(snap.ReadOnlyReasons, reason)
+	}
+
 	if !posture.ProductComplete {
 		snap.Writable = false
-		snap.ReadOnlyReason = ReasonInstallationIncomplete
+		addReason(ReasonInstallationIncomplete)
+		if policy.Mode != WriteModeGuarded {
+			addReason(ReasonWriteModeObserve)
+		}
 		return snap, nil
 	}
 
@@ -483,7 +999,10 @@ func (a *Authority) Snapshot(ctx context.Context) (AuthoritySnapshot, error) {
 	}
 	if !schemaReady {
 		snap.Writable = false
-		snap.ReadOnlyReason = TrialHoldUninitializedStatus
+		addReason(TrialHoldUninitializedStatus)
+		if policy.Mode != WriteModeGuarded {
+			addReason(ReasonWriteModeObserve)
+		}
 		return snap, nil
 	}
 
@@ -491,13 +1010,19 @@ func (a *Authority) Snapshot(ctx context.Context) (AuthoritySnapshot, error) {
 	if err != nil {
 		return snap, err
 	}
-	if resp.ConnectionEpoch != 0 {
+	if resp.HasConnectionEpoch {
 		snap.ConnectionEpoch = resp.ConnectionEpoch
 	}
 	snap.Supported = supported
 	if !supported {
+		a.mu.Lock()
+		a.hasLastCaps = false
+		a.mu.Unlock()
 		snap.Writable = false
-		snap.ReadOnlyReason = ReasonExtensionsUnsupported
+		addReason(ReasonExtensionsUnsupported)
+		if policy.Mode != WriteModeGuarded {
+			addReason(ReasonWriteModeObserve)
+		}
 		return snap, nil
 	}
 
@@ -507,39 +1032,74 @@ func (a *Authority) Snapshot(ctx context.Context) (AuthoritySnapshot, error) {
 	snap.BootID = caps.BootID
 
 	if trialHold {
+		a.mu.Lock()
+		a.hasLastCaps = true
+		a.lastCaps = caps
+		a.lastCapsEpoch = snap.ConnectionEpoch
+		a.mu.Unlock()
 		snap.Writable = false
-		snap.ReadOnlyReason = ReasonTrialHoldActive
+		addReason(ReasonTrialHoldActive)
+		if policy.Mode != WriteModeGuarded {
+			addReason(ReasonWriteModeObserve)
+		}
 		return snap, nil
 	}
 
+	identityOK := true
 	if !caps.IdentityPersisted || caps.ServerID == "" {
-		snap.Writable = false
-		snap.ReadOnlyReason = ReasonIdentityNotPersisted
-		return snap, nil
+		identityOK = false
+		addReason(ReasonIdentityNotPersisted)
 	}
 
-	// 校验实例身份一致性，防御 A->B->A 或未经重新绑定切换的实例串用。
+	// 校验实例身份一致性与连接代次单调性，防御 A->B->A 或未经重新绑定切换的实例串用。
 	expectedServerID := strings.TrimSpace(posture.PinnedServerID)
+	nowMS := a.cfg.NowFunc().UTC().UnixMilli()
 	a.mu.Lock()
-	if expectedServerID != "" && caps.ServerID != expectedServerID {
-		a.mu.Unlock()
-		snap.Writable = false
-		snap.ReadOnlyReason = ReasonServerIDMismatch
-		return snap, nil
+	a.hasLastCaps = true
+	a.lastCaps = caps
+	a.lastCapsEpoch = snap.ConnectionEpoch
+	if a.hasMaxObservedEpoch && snap.ConnectionEpoch < a.maxObservedEpoch {
+		identityOK = false
+		addReason(ReasonServerIDMismatch)
+	} else if expectedServerID != "" && caps.ServerID != expectedServerID {
+		identityOK = false
+		addReason(ReasonServerIDMismatch)
+	} else if a.hasBoundIdentity && a.boundConnEpoch == snap.ConnectionEpoch && a.boundServerID != "" && a.boundServerID != caps.ServerID {
+		identityOK = false
+		addReason(ReasonServerIDMismatch)
+	} else if identityOK {
+		if !a.hasBoundIdentity || a.boundConnEpoch != snap.ConnectionEpoch {
+			a.hasBoundIdentity = true
+			a.boundServerID = caps.ServerID
+			a.boundConnEpoch = snap.ConnectionEpoch
+		}
+		if !a.hasMaxObservedEpoch || snap.ConnectionEpoch > a.maxObservedEpoch {
+			a.hasMaxObservedEpoch = true
+			a.maxObservedEpoch = snap.ConnectionEpoch
+		}
+		a.lastBootID = caps.BootID
+		a.lastConfirmedAtMS = nowMS
+		snap.LastConfirmedAtMS = nowMS
 	}
-	if a.boundServerID != "" && a.boundConnEpoch == snap.ConnectionEpoch && a.boundServerID != caps.ServerID {
-		a.mu.Unlock()
-		snap.Writable = false
-		snap.ReadOnlyReason = ReasonServerIDMismatch
-		return snap, nil
-	}
-	// 新连接代次或首次观察到持久化 server_id 时更新内存锚点。
-	if a.boundServerID == "" || a.boundConnEpoch != snap.ConnectionEpoch {
-		a.boundServerID = caps.ServerID
-		a.boundConnEpoch = snap.ConnectionEpoch
-	}
-	a.lastBootID = caps.BootID
 	a.mu.Unlock()
+
+	if policy.Mode != WriteModeGuarded {
+		addReason(ReasonWriteModeObserve)
+	}
+
+	snap.AllowedActions = policy.ComputeAllowedActions(
+		posture.ProductComplete,
+		schemaReady,
+		trialHold,
+		supported,
+		identityOK,
+		caps,
+	)
+
+	if !identityOK || policy.Mode != WriteModeGuarded {
+		snap.Writable = false
+		return snap, nil
+	}
 
 	snap.Writable = true
 	return snap, nil
@@ -557,6 +1117,9 @@ func (a *Authority) WriteAllowed(ctx context.Context) (bool, string) {
 			}
 		}
 		return false, ReasonTrialHoldActive
+	}
+	if a.WritePolicy().Mode != WriteModeGuarded {
+		return false, ReasonWriteModeObserve
 	}
 	snap, err := a.Snapshot(ctx)
 	if err != nil {

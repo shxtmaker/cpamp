@@ -159,7 +159,7 @@ func TestControllerCapabilitiesFlatContractSecretsMaskingAndFullFlow(t *testing.
 
 	repo := repoext.New(db)
 	vault, _ := providerquota.NewSecretVault(repo, []byte("0123456789abcdef0123456789abcdef"))
-	auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", cpaSrv.URL, "mgmt-secret", 2, cpaSrv.Client())
+	auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", cpaSrv.URL, "mgmt-secret", 2, cpaSrv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 	svc := providerquota.NewService(auth, repo, vault, providerquota.ServiceOptions{
 		HTTPClient: cpaSrv.Client(),
 		NowFunc:    func() time.Time { return now },
@@ -330,7 +330,7 @@ func TestControllerQuotasConfigF09ReplacementMultiRowAndFencePending(t *testing.
 
 	repo := repoext.New(db)
 	vault, _ := providerquota.NewSecretVault(repo, []byte("0123456789abcdef0123456789abcdef"))
-	auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", cpaSrv.URL, "mgmt-secret", 2, cpaSrv.Client())
+	auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", cpaSrv.URL, "mgmt-secret", 2, cpaSrv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 	svc := providerquota.NewService(auth, repo, vault, providerquota.ServiceOptions{
 		HTTPClient: cpaSrv.Client(),
 		NowFunc:    func() time.Time { return now },
@@ -448,7 +448,7 @@ func TestControllerStagedSecretAndF15ClearAndF10BindingUnverified(t *testing.T) 
 
 	repo := repoext.New(db)
 	vault, _ := providerquota.NewSecretVault(repo, []byte("0123456789abcdef0123456789abcdef"))
-	auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", cpaSrv.URL, "mgmt-secret", 2, cpaSrv.Client())
+	auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", cpaSrv.URL, "mgmt-secret", 2, cpaSrv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 	svc := providerquota.NewService(auth, repo, vault, providerquota.ServiceOptions{
 		HTTPClient: cpaSrv.Client(),
 		NowFunc:    func() time.Time { return now },
@@ -528,5 +528,144 @@ func TestControllerStagedSecretAndF15ClearAndF10BindingUnverified(t *testing.T) 
 	_ = json.Unmarshal(recRef.Body.Bytes(), &refResp)
 	if refResp.Status != "ok" || refResp.Item.Status != providerquota.SnapshotStatusBindingUnverified || refResp.Item.ErrorCode != "binding_unverified" {
 		t.Fatalf("expected binding_unverified refresh item, got %+v", refResp)
+	}
+}
+
+func TestControllerCapabilitiesAllowedActionsObserveGuardedFreezeAndPendingReconcile(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+	defer db.Close()
+	if err := sqlite.MigrateExtCPAWave1(db); err != nil {
+		t.Fatalf("MigrateExtCPAWave1: %v", err)
+	}
+
+	curNow := time.Date(2026, 12, 31, 8, 30, 0, 0, time.UTC)
+	persisted := true
+	capsList := []string{cpaext.CapGroupRoutingV1, cpaext.CapRuntimeLeaseV1, cpaext.CapQuotaReadV1, cpaext.CapDiagnosticRunV1}
+
+	cpaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(cpaext.HeaderServerID, "srv-cap-s2")
+		if r.URL.Path == cpaext.CapabilitiesPath {
+			_ = json.NewEncoder(w).Encode(cpaext.CapabilitiesDTO{
+				ServerID:          "srv-cap-s2",
+				IdentityPersisted: persisted,
+				BootID:            "boot-cap-s2",
+				ContractVersion:   "v1",
+				AppliedRev:        12,
+				Capabilities:      capsList,
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer cpaSrv.Close()
+
+	repo := repoext.New(db)
+	vault, _ := providerquota.NewSecretVault(repo, []byte("0123456789abcdef0123456789abcdef"))
+
+	// 写入 1 条 pending_reconcile 控制行 + 1 条 pending outbox，验证 pending_reconcile_count == 2。
+	if err := repo.UpsertControlEpoch(context.Background(), repoext.ControlEpoch{
+		InstallationID:  "inst-cap",
+		ConnectionID:    "conn-cap",
+		ServerID:        "srv-cap-s2",
+		BootID:          "boot-cap-s2",
+		ConnectionEpoch: 4,
+		ReconcileStatus: repoext.ReconcileStatusPendingReconcile,
+		UpdatedAtMS:     curNow.UnixMilli(),
+	}); err != nil {
+		t.Fatalf("seed pending_reconcile control epoch: %v", err)
+	}
+	if _, _, err := repo.AdvanceLeaseSlotAndEnqueueOutbox(context.Background(), repoext.LeaseSlotRecord{
+		ServerID: "srv-cap-s2", SlotID: "slot-pending-1", BootID: "boot-cap-s2",
+		TargetKind: "provider", TargetID: "p1", BindingRev: "rev-1",
+		Source: providerquota.SourceDeepSeek, Reason: "exhausted", ConstraintID: "balance.CNY",
+		Action: providerquota.AutoActionCooldown, DesiredState: repoext.LeaseStateActive,
+		WriterEpoch: 1, PolicyDeadlineMS: curNow.Add(time.Hour).UnixMilli(),
+	}, repoext.OutboxOpPut, func(rev uint64) (string, error) {
+		return `{"revision":1}`, nil
+	}, curNow.UnixMilli()); err != nil {
+		t.Fatalf("seed pending outbox: %v", err)
+	}
+
+	makeAuth := func(policy cpaext.WritePolicy) *cpaext.Authority {
+		return cpaext.NewAuthority(cpaext.AuthorityConfig{
+			WritePolicy: policy,
+			NowFunc:     func() time.Time { return curNow },
+			HTTPClient:  cpaSrv.Client(),
+			ResolvePosture: func(context.Context) (cpaext.PostureState, error) {
+				return cpaext.PostureState{
+					Mode:                 cpaext.ModeManaged,
+					InstallationID:       "inst-cap",
+					ConnectionID:         "conn-cap",
+					ConnectionEpoch:      4,
+					ProductComplete:      true,
+					ManagedBaseURL:       cpaSrv.URL,
+					ManagedManagementKey: "secret",
+				}, nil
+			},
+		})
+	}
+
+	fetchCaps := func(auth *cpaext.Authority) ExtensionCapabilitiesResponse {
+		t.Helper()
+		svc := providerquota.NewService(auth, repo, vault, providerquota.ServiceOptions{
+			HTTPClient: cpaSrv.Client(),
+			NowFunc:    func() time.Time { return curNow },
+		})
+		rt := &extmount.Router{QuotaHandler: NewHandler(auth, repo, svc)}
+		req := httptest.NewRequest(http.MethodGet, "/api/v2/extensions/capabilities", nil)
+		rec := httptest.NewRecorder()
+		rt.ServeSubpath(rec, req, "capabilities", true)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /capabilities = %d body=%s", rec.Code, rec.Body.String())
+		}
+		var out ExtensionCapabilitiesResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode capabilities: %v", err)
+		}
+		return out
+	}
+
+	// 1. 默认 observe 模式：保留原始 CPA capabilities，但 allowed_actions 仅含 reconcile（零写动作），
+	// 且返回 read_only_reason="write_mode_observe"、last_confirmed_at_ms 与 pending_reconcile_count=2。
+	obsResp := fetchCaps(makeAuth(cpaext.DefaultWritePolicy()))
+	if obsResp.WriteMode != cpaext.WriteModeObserve || obsResp.Writable || obsResp.ReadOnlyReason != cpaext.ReasonWriteModeObserve {
+		t.Fatalf("observe capabilities mismatch: %+v", obsResp)
+	}
+	if len(obsResp.Capabilities) != 4 {
+		t.Fatalf("raw CPA capabilities must be preserved, got %v", obsResp.Capabilities)
+	}
+	if strings.Join(obsResp.AllowedActions, ",") != "reconcile" {
+		t.Fatalf("observe allowed_actions = %v, want [reconcile]", obsResp.AllowedActions)
+	}
+	if obsResp.LastConfirmedAtMS != curNow.UnixMilli() || obsResp.PendingReconcileCount != 2 {
+		t.Fatalf("expected last_confirmed_at_ms=%d pending_reconcile_count=2, got %+v", curNow.UnixMilli(), obsResp)
+	}
+
+	// 2. guarded 模式 + 选择性白名单 (quota_auto, group_write)：仅返回允许动作 + controlled_disable + reconcile。
+	guardedResp := fetchCaps(makeAuth(cpaext.GuardedWritePolicy(cpaext.ActionQuotaAuto, cpaext.ActionGroupWrite)))
+	if guardedResp.WriteMode != cpaext.WriteModeGuarded || !guardedResp.Writable || guardedResp.ReadOnlyReason != "" {
+		t.Fatalf("guarded capabilities mismatch: %+v", guardedResp)
+	}
+	if strings.Join(guardedResp.AllowedActions, ",") != "controlled_disable,group_write,quota_auto,reconcile" {
+		t.Fatalf("guarded allowed_actions = %v, want [controlled_disable group_write quota_auto reconcile]", guardedResp.AllowedActions)
+	}
+
+	// 3. 写冻结 / Trial Hold 期间：writable=false、read_only_reason="trial_hold_active"、allowed_actions=[]。
+	middleware.EngageProcessStartupWriteFreeze()
+	frozenResp := fetchCaps(makeAuth(cpaext.AllGuardedWritePolicy()))
+	middleware.ReleaseProcessStartupWriteFreeze()
+	if frozenResp.Writable || frozenResp.ReadOnlyReason != cpaext.ReasonTrialHoldActive || len(frozenResp.AllowedActions) != 0 {
+		t.Fatalf("frozen capabilities mismatch: %+v", frozenResp)
+	}
+
+	// 4. identity_persisted=false 时降级只读，allowed_actions 不包含任何写动作。
+	persisted = false
+	unpersistedResp := fetchCaps(makeAuth(cpaext.AllGuardedWritePolicy()))
+	if unpersistedResp.Writable || unpersistedResp.ReadOnlyReason != cpaext.ReasonIdentityNotPersisted || strings.Join(unpersistedResp.AllowedActions, ",") != "reconcile" {
+		t.Fatalf("unpersisted capabilities mismatch: %+v", unpersistedResp)
 	}
 }

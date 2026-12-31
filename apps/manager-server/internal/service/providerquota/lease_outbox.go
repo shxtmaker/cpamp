@@ -218,6 +218,12 @@ type FenceResult struct {
 // FreshEvidenceChecker 供 TTL/2 续期检查当前槽位是否仍具备更新后的合格耗尽证据。
 type FreshEvidenceChecker func(ctx context.Context, slot extquota.LeaseSlotRecord) (stillExhausted bool, pollIntervalSec int, resetAtMS *int64, err error)
 
+type outboxEpochAnchor struct {
+	InstallationID  string
+	ConnectionID    string
+	ConnectionEpoch uint64
+}
+
 // LeaseOutboxWorker 管理 CPA writer_epoch 租用、单调 Outbox 投递、TTL/2 凭证续期与停用前封存。
 type LeaseOutboxWorker struct {
 	authority cpaext.GatewayExtensionAuthority
@@ -229,6 +235,7 @@ type LeaseOutboxWorker struct {
 	mu                 sync.Mutex
 	fencedAll          bool
 	fencedScopes       map[string]bool
+	outboxEpochs       map[string]outboxEpochAnchor
 	startupCleanupDone bool
 
 	wg     sync.WaitGroup
@@ -248,8 +255,73 @@ func NewLeaseOutboxWorker(authority cpaext.GatewayExtensionAuthority, repo *extq
 		nowFunc:      func() time.Time { return time.Now().UTC() },
 		tickEvery:    5 * time.Second,
 		fencedScopes: make(map[string]bool),
+		outboxEpochs: make(map[string]outboxEpochAnchor),
 		stopCh:       make(chan struct{}),
 	}
+}
+
+func outboxItemKey(serverID, bootID, slotID string, writerEpoch, revision uint64) string {
+	return serverID + "|" + bootID + "|" + slotID + "|" + strconv.FormatUint(writerEpoch, 10) + "|" + strconv.FormatUint(revision, 10)
+}
+
+func (w *LeaseOutboxWorker) rememberOutboxEpoch(rec extquota.LeaseOutboxRecord, instID, connID string, connEpoch uint64) {
+	if w == nil {
+		return
+	}
+	key := outboxItemKey(rec.ServerID, rec.BootID, rec.SlotID, rec.WriterEpoch, rec.Revision)
+	w.mu.Lock()
+	if w.outboxEpochs == nil {
+		w.outboxEpochs = make(map[string]outboxEpochAnchor)
+	}
+	w.outboxEpochs[key] = outboxEpochAnchor{
+		InstallationID:  instID,
+		ConnectionID:    connID,
+		ConnectionEpoch: connEpoch,
+	}
+	w.mu.Unlock()
+}
+
+func (w *LeaseOutboxWorker) forgetOutboxEpoch(rec extquota.LeaseOutboxRecord) {
+	if w == nil {
+		return
+	}
+	key := outboxItemKey(rec.ServerID, rec.BootID, rec.SlotID, rec.WriterEpoch, rec.Revision)
+	w.mu.Lock()
+	delete(w.outboxEpochs, key)
+	w.mu.Unlock()
+}
+
+func (w *LeaseOutboxWorker) resolveOutboxEpoch(ctx context.Context, item extquota.LeaseOutboxRecord) (outboxEpochAnchor, bool, error) {
+	if w != nil {
+		key := outboxItemKey(item.ServerID, item.BootID, item.SlotID, item.WriterEpoch, item.Revision)
+		w.mu.Lock()
+		anchor, ok := w.outboxEpochs[key]
+		w.mu.Unlock()
+		if ok {
+			return anchor, true, nil
+		}
+	}
+	if w != nil && w.repo != nil {
+		ep, err := w.repo.GetControlEpochByServer(ctx, item.ServerID)
+		if err == nil {
+			return outboxEpochAnchor{
+				InstallationID:  ep.InstallationID,
+				ConnectionID:    ep.ConnectionID,
+				ConnectionEpoch: ep.ConnectionEpoch,
+			}, true, nil
+		}
+		if !errors.Is(err, extquota.ErrNotFound) {
+			return outboxEpochAnchor{}, false, err
+		}
+	}
+	return outboxEpochAnchor{}, false, nil
+}
+
+func actionForPutSource(source string) cpaext.ExtAction {
+	if strings.EqualFold(strings.TrimSpace(source), "codex_degradation") {
+		return cpaext.ActionProbeAuto
+	}
+	return cpaext.ActionQuotaAuto
 }
 
 // Start launches the background outbox delivery and TTL/2 renewal loop.
@@ -277,26 +349,41 @@ func (w *LeaseOutboxWorker) Start(ctx context.Context, freshChecker FreshEvidenc
 		}
 		defer done()
 
-		var serverID, bootID string
+		w.mu.Lock()
+		needStartupCleanup := !w.startupCleanupDone
+		w.mu.Unlock()
+		if needStartupCleanup {
+			if pendingPuts, pErr := w.repo.ListPendingOutboxPuts(ctx, ""); pErr == nil && len(pendingPuts) == 0 {
+				w.mu.Lock()
+				w.startupCleanupDone = true
+				w.mu.Unlock()
+			} else if pErr == nil {
+				var cleanServerID, cleanBootID string
+				if w.authority != nil {
+					if s, sErr := w.authority.Snapshot(ctx); sErr == nil {
+						cleanServerID = s.ServerID
+						cleanBootID = s.BootID
+					}
+				}
+				if _, cErr := w.CleanupStalePendingPuts(ctx, cleanServerID, cleanBootID); cErr == nil {
+					w.mu.Lock()
+					w.startupCleanupDone = true
+					w.mu.Unlock()
+				}
+			}
+		}
+
+		// observe 模式下严格禁止后台触发任何远端租约续期或 Outbox 投递。
+		if !cpaext.IsGuardedWriteMode(w.authority) {
+			return
+		}
+
 		var snap cpaext.AuthoritySnapshot
 		var snapOK bool
 		if w.authority != nil {
 			if s, sErr := w.authority.Snapshot(ctx); sErr == nil {
 				snap = s
-				serverID = s.ServerID
-				bootID = s.BootID
 				snapOK = s.Writable && s.IdentityPersisted && s.ServerID != ""
-			}
-		}
-
-		w.mu.Lock()
-		needStartupCleanup := !w.startupCleanupDone
-		w.mu.Unlock()
-		if needStartupCleanup {
-			if _, cErr := w.CleanupStalePendingPuts(ctx, serverID, bootID); cErr == nil {
-				w.mu.Lock()
-				w.startupCleanupDone = true
-				w.mu.Unlock()
 			}
 		}
 
@@ -312,23 +399,29 @@ func (w *LeaseOutboxWorker) Start(ctx context.Context, freshChecker FreshEvidenc
 	w.wg.Add(1)
 	go func() {
 		defer w.wg.Done()
-		// Run startup stale-PUT cleanup immediately when writes are allowed.
+		// 仅当本地数据库确实存在待发 PUT 项时才执行启动清理，避免在空闲/未配置连接上触发多余远端探测。
 		if !middleware.IsProcessTrialHoldActive() && !middleware.IsProcessStartupWriteFreezeActive() && w.repo != nil {
 			if ready, err := w.repo.SchemaReady(ctx); err == nil && ready {
-				if done, blocked := middleware.BeginBackgroundMutation(); !blocked {
-					var serverID, bootID string
-					if w.authority != nil {
-						if s, sErr := w.authority.Snapshot(ctx); sErr == nil {
-							serverID = s.ServerID
-							bootID = s.BootID
+				if pendingPuts, pErr := w.repo.ListPendingOutboxPuts(ctx, ""); pErr == nil && len(pendingPuts) == 0 {
+					w.mu.Lock()
+					w.startupCleanupDone = true
+					w.mu.Unlock()
+				} else if pErr == nil && len(pendingPuts) > 0 {
+					if done, blocked := middleware.BeginBackgroundMutation(); !blocked {
+						var serverID, bootID string
+						if w.authority != nil {
+							if s, sErr := w.authority.Snapshot(ctx); sErr == nil {
+								serverID = s.ServerID
+								bootID = s.BootID
+							}
 						}
+						if _, cErr := w.CleanupStalePendingPuts(ctx, serverID, bootID); cErr == nil {
+							w.mu.Lock()
+							w.startupCleanupDone = true
+							w.mu.Unlock()
+						}
+						done()
 					}
-					if _, cErr := w.CleanupStalePendingPuts(ctx, serverID, bootID); cErr == nil {
-						w.mu.Lock()
-						w.startupCleanupDone = true
-						w.mu.Unlock()
-					}
-					done()
 				}
 			}
 		}
@@ -464,12 +557,30 @@ func (w *LeaseOutboxWorker) isScopeFenced(source, targetKind, targetID string) b
 
 // EnsureWriterClaim 申请或续期 CPA 独占 writer_epoch（默认 300s，上限 900s），并持久化到 ext_cpa_control_epochs。
 func (w *LeaseOutboxWorker) EnsureWriterClaim(ctx context.Context, snap cpaext.AuthoritySnapshot) (extquota.ControlEpoch, error) {
+	return w.ensureWriterClaimForAction(ctx, snap, cpaext.ActionQuotaAuto)
+}
+
+func (w *LeaseOutboxWorker) ensureWriterClaimForAction(ctx context.Context, snap cpaext.AuthoritySnapshot, action cpaext.ExtAction) (extquota.ControlEpoch, error) {
 	if w == nil || w.authority == nil || w.repo == nil {
 		return extquota.ControlEpoch{}, cpaext.ErrAuthorityNotConfigured
 	}
 	if !snap.Writable || !snap.IdentityPersisted || snap.ServerID == "" {
 		return extquota.ControlEpoch{}, cpaext.ErrIdentityNotPersisted
 	}
+	guardSpec := cpaext.WriteGuardSpec{
+		Action:                  action,
+		RequiredCapabilities:    []string{cpaext.CapRuntimeLeaseV1},
+		InstallationID:          snap.InstallationID,
+		ConnectionID:            snap.ConnectionID,
+		ExpectedServerID:        snap.ServerID,
+		ExpectedBootID:          snap.BootID,
+		ExpectedConnectionEpoch: cpaext.Uint64Ptr(snap.ConnectionEpoch),
+		RequirePersisted:        true,
+	}
+	if _, guardErr := cpaext.GuardWrite(ctx, w.authority, guardSpec); guardErr != nil {
+		return extquota.ControlEpoch{}, guardErr
+	}
+
 	nowMS := w.nowFunc().UTC().UnixMilli()
 	instID := firstNonEmptyStr(snap.InstallationID, "default")
 	connID := firstNonEmptyStr(snap.ConnectionID, "default")
@@ -478,10 +589,11 @@ func (w *LeaseOutboxWorker) EnsureWriterClaim(ctx context.Context, snap cpaext.A
 	if err != nil && !errors.Is(err, extquota.ErrNotFound) {
 		return extquota.ControlEpoch{}, err
 	}
-	// 同一 server_id + boot_id 且剩余有效期大于 1/3 TTL 时直接复用当前 writer_epoch。
+	// 同一 server_id + boot_id + connection_epoch 且剩余有效期大于 1/3 TTL 时直接复用当前 writer_epoch。
 	if err == nil &&
 		existing.ServerID == snap.ServerID &&
 		existing.BootID == snap.BootID &&
+		existing.ConnectionEpoch == snap.ConnectionEpoch &&
 		existing.WriterEpoch > 0 &&
 		existing.WriterEpoch > existing.FencedEpoch &&
 		existing.WriterExpiresAtMS-nowMS > int64(DefaultWriterClaimTTLSec/3)*1000 {
@@ -503,7 +615,7 @@ func (w *LeaseOutboxWorker) EnsureWriterClaim(ctx context.Context, snap cpaext.A
 	if snap.BootID != "" {
 		hdr.Set(cpaext.BootIDHeader, snap.BootID)
 	}
-	resp, err := w.authority.Do(ctx, cpaext.ManagementRequest{
+	resp, err := cpaext.DoGuardedWrite(ctx, w.authority, guardSpec, cpaext.ManagementRequest{
 		Method:  http.MethodPost,
 		Path:    cpaWriterClaimPath,
 		Headers: hdr,
@@ -569,7 +681,8 @@ func (w *LeaseOutboxWorker) EnqueuePut(ctx context.Context, snap cpaext.Authorit
 	if isLegacyOrEmptyBindingRev(in.BindingRev) && in.Source != "codex_degradation" {
 		return extquota.LeaseSlotRecord{}, extquota.LeaseOutboxRecord{}, ErrBindingUnverified
 	}
-	epoch, err := w.EnsureWriterClaim(ctx, snap)
+	action := actionForPutSource(in.Source)
+	epoch, err := w.ensureWriterClaimForAction(ctx, snap, action)
 	if err != nil {
 		return extquota.LeaseSlotRecord{}, extquota.LeaseOutboxRecord{}, err
 	}
@@ -616,7 +729,7 @@ func (w *LeaseOutboxWorker) EnqueuePut(ctx context.Context, snap cpaext.Authorit
 		UpdatedAtMS:      nowMS,
 	}
 
-	return w.repo.AdvanceLeaseSlotAndEnqueueOutbox(ctx, slotRec, extquota.OutboxOpPut, func(rev uint64) (string, error) {
+	slotOut, boxOut, enqErr := w.repo.AdvanceLeaseSlotAndEnqueueOutbox(ctx, slotRec, extquota.OutboxOpPut, func(rev uint64) (string, error) {
 		wire := cpaext.RuntimeOverridePutRequestDTO{
 			TargetKind:           slotRec.TargetKind,
 			TargetID:             slotRec.TargetID,
@@ -635,11 +748,15 @@ func (w *LeaseOutboxWorker) EnqueuePut(ctx context.Context, snap cpaext.Authorit
 		b, mErr := json.Marshal(wire)
 		return string(b), mErr
 	}, nowMS)
+	if enqErr == nil {
+		w.rememberOutboxEpoch(boxOut, firstNonEmptyStr(in.InstallationID, snap.InstallationID), firstNonEmptyStr(in.ConnectionID, snap.ConnectionID), snap.ConnectionEpoch)
+	}
+	return slotOut, boxOut, enqErr
 }
 
 // EnqueueDelete 在本地原子递增槽位单调 revision 并将 DELETE 撤销请求写入 ext_cpa_lease_outbox。
 func (w *LeaseOutboxWorker) EnqueueDelete(ctx context.Context, snap cpaext.AuthoritySnapshot, in LeaseDeleteInput) (extquota.LeaseSlotRecord, extquota.LeaseOutboxRecord, error) {
-	epoch, err := w.EnsureWriterClaim(ctx, snap)
+	epoch, err := w.ensureWriterClaimForAction(ctx, snap, cpaext.ActionAutoRecover)
 	if err != nil {
 		return extquota.LeaseSlotRecord{}, extquota.LeaseOutboxRecord{}, err
 	}
@@ -670,7 +787,7 @@ func (w *LeaseOutboxWorker) EnqueueDelete(ctx context.Context, snap cpaext.Autho
 		LeaseExpiresAtMS: 0,
 		UpdatedAtMS:      nowMS,
 	}
-	return w.repo.AdvanceLeaseSlotAndEnqueueOutbox(ctx, slotRec, extquota.OutboxOpDelete, func(rev uint64) (string, error) {
+	slotOut, boxOut, enqErr := w.repo.AdvanceLeaseSlotAndEnqueueOutbox(ctx, slotRec, extquota.OutboxOpDelete, func(rev uint64) (string, error) {
 		// DELETE 请求通过请求头 X-CPA-Writer-Epoch / X-CPA-Slot-Revision / X-CPA-Boot-ID 传递条件，不依赖 Body。
 		meta := map[string]any{
 			"writer_epoch": epoch.WriterEpoch,
@@ -680,18 +797,25 @@ func (w *LeaseOutboxWorker) EnqueueDelete(ctx context.Context, snap cpaext.Autho
 		b, mErr := json.Marshal(meta)
 		return string(b), mErr
 	}, nowMS)
+	if enqErr == nil {
+		w.rememberOutboxEpoch(boxOut, firstNonEmptyStr(in.InstallationID, snap.InstallationID), firstNonEmptyStr(in.ConnectionID, snap.ConnectionID), snap.ConnectionEpoch)
+	}
+	return slotOut, boxOut, enqErr
 }
 
 // FlushOutbox dispatches pending outbox entries ordered by (writer_epoch, revision).
-// For PUT entries, any entry whose effective policy deadline is missing or has already
-// elapsed (nowMS >= PolicyDeadlineUnixMS) is terminated locally as dead/expired without
-// making a network call. Pending DELETE entries are never blocked by PUT deadlines.
-// All terminal acknowledgements update outbox history and ext_cpa_lease_slots inside one
-// conditional transaction (AckOutboxAndSyncSlotIfCurrent) so late or reordered acks can
-// never regress a higher-revision or fenced slot state.
+// Every outbound PUT or DELETE must pass the unified write gate (write freeze,
+// CPAMP_EXT_WRITE_MODE, action allowlist, live connection epoch, and verified
+// X-CPA-SERVER-ID / X-CPA-Boot-ID headers) before any HTTP request is issued.
 func (w *LeaseOutboxWorker) FlushOutbox(ctx context.Context, serverID, currentBootID string) (int, error) {
 	if w == nil || w.authority == nil || w.repo == nil {
 		return 0, cpaext.ErrAuthorityNotConfigured
+	}
+	if middleware.IsProcessTrialHoldActive() || middleware.IsProcessStartupWriteFreezeActive() {
+		return 0, nil
+	}
+	if !cpaext.IsGuardedWriteMode(w.authority) {
+		return 0, nil
 	}
 	listNowMS := w.nowFunc().UTC().UnixMilli()
 	items, err := w.repo.ListPendingOutbox(ctx, serverID, listNowMS, 64)
@@ -721,6 +845,7 @@ func (w *LeaseOutboxWorker) FlushOutbox(ctx context.Context, serverID, currentBo
 			); ackErr != nil && !errors.Is(ackErr, extquota.ErrNotFound) {
 				return ackedCount, ackErr
 			}
+			w.forgetOutboxEpoch(item)
 			continue
 		}
 
@@ -730,6 +855,7 @@ func (w *LeaseOutboxWorker) FlushOutbox(ctx context.Context, serverID, currentBo
 		}
 		var req cpaext.ManagementRequest
 		var putDeadlineMS int64
+		var action cpaext.ExtAction
 		slotPath := cpaRuntimeOverridesBasePath + "/" + url.PathEscape(item.SlotID)
 		switch item.Op {
 		case extquota.OutboxOpPut:
@@ -745,6 +871,7 @@ func (w *LeaseOutboxWorker) FlushOutbox(ctx context.Context, serverID, currentBo
 				); ackErr != nil && !errors.Is(ackErr, extquota.ErrNotFound) {
 					return ackedCount, ackErr
 				}
+				w.forgetOutboxEpoch(item)
 				continue
 			}
 			putDeadlineMS = wire.PolicyDeadlineUnixMS
@@ -759,6 +886,7 @@ func (w *LeaseOutboxWorker) FlushOutbox(ctx context.Context, serverID, currentBo
 				); ackErr != nil && !errors.Is(ackErr, extquota.ErrNotFound) {
 					return ackedCount, ackErr
 				}
+				w.forgetOutboxEpoch(item)
 				continue
 			}
 			if putDeadlineMS <= 0 || dispatchNowMS >= putDeadlineMS {
@@ -776,8 +904,10 @@ func (w *LeaseOutboxWorker) FlushOutbox(ctx context.Context, serverID, currentBo
 				); ackErr != nil && !errors.Is(ackErr, extquota.ErrNotFound) {
 					return ackedCount, ackErr
 				}
+				w.forgetOutboxEpoch(item)
 				continue
 			}
+			action = actionForPutSource(wire.Source)
 			req = cpaext.ManagementRequest{
 				Method:  http.MethodPut,
 				Path:    slotPath,
@@ -785,6 +915,7 @@ func (w *LeaseOutboxWorker) FlushOutbox(ctx context.Context, serverID, currentBo
 				Body:    []byte(item.PayloadJSON),
 			}
 		case extquota.OutboxOpDelete:
+			action = cpaext.ActionAutoRecover
 			hdr.Set(cpaext.HeaderWriterEpoch, strconv.FormatUint(item.WriterEpoch, 10))
 			hdr.Set(cpaext.HeaderSlotRevision, strconv.FormatUint(item.Revision, 10))
 			req = cpaext.ManagementRequest{
@@ -800,12 +931,63 @@ func (w *LeaseOutboxWorker) FlushOutbox(ctx context.Context, serverID, currentBo
 			); ackErr != nil && !errors.Is(ackErr, extquota.ErrNotFound) {
 				return ackedCount, ackErr
 			}
+			w.forgetOutboxEpoch(item)
 			continue
 		}
 
-		resp, doErr := w.authority.Do(ctx, req)
+		// 若当前动作未在写入策略白名单内启用，保持队列项待命且发 0 条远端请求。
+		if !cpaext.IsActionAllowedByPolicy(w.authority, action) {
+			continue
+		}
+
+		anchor, hasAnchor, anchorErr := w.resolveOutboxEpoch(ctx, item)
+		if anchorErr != nil {
+			return ackedCount, anchorErr
+		}
+		if !hasAnchor {
+			// 失败关闭：缺少可验证连接代次的旧队列项严禁自动重放。
+			continue
+		}
+
+		guardSpec := cpaext.WriteGuardSpec{
+			Action:                  action,
+			RequiredCapabilities:    []string{cpaext.CapRuntimeLeaseV1},
+			InstallationID:          anchor.InstallationID,
+			ConnectionID:            anchor.ConnectionID,
+			ExpectedServerID:        item.ServerID,
+			ExpectedBootID:          item.BootID,
+			ExpectedConnectionEpoch: cpaext.Uint64Ptr(anchor.ConnectionEpoch),
+			RequirePersisted:        true,
+		}
+
+		resp, doErr := cpaext.DoGuardedWrite(ctx, w.authority, guardSpec, req)
 		ackNowMS := w.nowFunc().UTC().UnixMilli()
 		if doErr != nil {
+			// 写总闸/写冻结拦截：零远端写请求，保留队列项供后续核对，不消耗重试次数。
+			if cpaext.IsWritePolicyError(doErr) {
+				continue
+			}
+			// 连接代次/实例身份漂移（V19）：永久阻断发往新实例，清理陈旧 PUT / 终止陈旧 DELETE。
+			if errors.Is(doErr, cpaext.ErrGenerationMismatch) || errors.Is(doErr, cpaext.ErrIdentityNotPersisted) {
+				status := extquota.OutboxStatusDead
+				var syncUpdate *extquota.LeaseSlotSyncUpdate
+				if item.Op == extquota.OutboxOpPut {
+					status = extquota.OutboxStatusCancelled
+					syncUpdate = &extquota.LeaseSlotSyncUpdate{
+						ExpectedDesiredState: extquota.LeaseStateActive,
+						NewDesiredState:      extquota.LeaseStateExpired,
+						LeaseExpiresAtMS:     0,
+					}
+				}
+				if _, ackErr := w.repo.AckOutboxAndSyncSlotIfCurrent(
+					ctx, item, status, doErr.Error(),
+					item.Attempts+1, 0, syncUpdate, ackNowMS,
+				); ackErr != nil && !errors.Is(ackErr, extquota.ErrNotFound) {
+					return ackedCount, ackErr
+				}
+				w.forgetOutboxEpoch(item)
+				continue
+			}
 			retryDelay := backoffMillis(item.Attempts + 1)
 			if err := w.repo.MarkOutboxStatus(ctx, item.ServerID, item.BootID, item.SlotID, item.WriterEpoch, item.Revision,
 				extquota.OutboxStatusPending, doErr.Error(), item.Attempts+1, ackNowMS+retryDelay, 0, ackNowMS); err != nil {
@@ -892,9 +1074,12 @@ func (w *LeaseOutboxWorker) FlushOutbox(ctx context.Context, serverID, currentBo
 }
 
 // RenewDueLeases scans active lease slots past TTL/2 and enqueues a renewal PUT
-// only when freshChecker confirms newer valid exhausted evidence.
+// only when freshChecker confirms newer valid exhausted evidence and write policy permits it.
 func (w *LeaseOutboxWorker) RenewDueLeases(ctx context.Context, snap cpaext.AuthoritySnapshot, freshChecker FreshEvidenceChecker) (int, error) {
 	if w == nil || w.repo == nil || freshChecker == nil {
+		return 0, nil
+	}
+	if !cpaext.IsGuardedWriteMode(w.authority) {
 		return 0, nil
 	}
 	nowMS := w.nowFunc().UTC().UnixMilli()
@@ -1019,7 +1204,19 @@ func (w *LeaseOutboxWorker) FenceAndDisable(ctx context.Context, snap cpaext.Aut
 		return w.markPendingReconcile(ctx, instID, connID, serverID, snap, epoch, cancelled, nowMS, "authority unavailable")
 	}
 
-	resp, doErr := w.authority.Do(ctx, cpaext.ManagementRequest{
+	// 受控停用/封存必须通过统一写前门禁：observe 模式下零远端写请求，落盘 pending_reconcile 待对账；
+	// guarded 模式下仍严格校验写冻结、实例身份、连接代次与能力位。
+	fenceSpec := cpaext.WriteGuardSpec{
+		Action:                  cpaext.ActionControlledDisable,
+		RequiredCapabilities:    []string{cpaext.CapRuntimeLeaseV1},
+		InstallationID:          snap.InstallationID,
+		ConnectionID:            snap.ConnectionID,
+		ExpectedServerID:        serverID,
+		ExpectedBootID:          firstNonEmptyStr(snap.BootID, epoch.BootID),
+		ExpectedConnectionEpoch: cpaext.Uint64Ptr(snap.ConnectionEpoch),
+		RequirePersisted:        false,
+	}
+	resp, doErr := cpaext.DoGuardedWrite(ctx, w.authority, fenceSpec, cpaext.ManagementRequest{
 		Method:  http.MethodPost,
 		Path:    cpaWriterFencePath,
 		Headers: hdr,

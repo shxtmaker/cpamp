@@ -52,7 +52,7 @@ func TestBaselineRepro_V09_FencePolicyRevRollback(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			auth := cpaext.NewStaticManagedAuthority("i", "c", srv.URL, "test-only", 1, srv.Client())
+			auth := cpaext.NewStaticManagedAuthority("i", "c", srv.URL, "test-only", 1, srv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 			worker := NewLeaseOutboxWorker(auth, repo, "test-writer")
 			result, err := worker.FenceAndDisable(ctx, cpaext.AuthoritySnapshot{
 				InstallationID:  "i",
@@ -178,7 +178,7 @@ func TestBaselineRepro_V14_DuplicateSampleRenewal(t *testing.T) {
 	}))
 	defer cpaSrv.Close()
 
-	auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", cpaSrv.URL, "secret", 1, cpaSrv.Client())
+	auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", cpaSrv.URL, "secret", 1, cpaSrv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 	svc := NewService(auth, repo, vault, ServiceOptions{
 		HTTPClient: cpaSrv.Client(),
 		WriterID:   "cpamp-test",
@@ -311,15 +311,11 @@ func (a *baselinePostReadSnapshotFailureAuthority) Do(ctx context.Context, req c
 	return resp, err
 }
 
-// TestBaselineRepro_V18_PostReadSnapshotFailureZeroPUT reproduces V18 (when the
-// post-read authority Snapshot fails after quota read, RefreshTarget skips the
-// authority recheck and still issues a lease PUT).
-// Faithful in-repo conversion of baseline/recheck.ps1.
+// TestBaselineRepro_V18_PostReadSnapshotFailureZeroPUT verifies V18 (when the
+// post-read authority Snapshot fails after quota read, RefreshTarget exits the
+// lease mutation branch with 0 window progression, 0 outbox enqueue, and 0 PUTs).
+// Faithful in-repo conversion of baseline/recheck.ps1; Stage 2 fix enabled by default.
 func TestBaselineRepro_V18_PostReadSnapshotFailureZeroPUT(t *testing.T) {
-	if os.Getenv("CPAMP_RUN_UNFIXED_BASELINE") != "1" {
-		t.Skip("V18 pending Stage 2 fix; set CPAMP_RUN_UNFIXED_BASELINE=1 to verify baseline defect reproduction")
-	}
-
 	clk := newFakeClock()
 	repo := openMigratedRepo(t)
 	vault, err := NewSecretVault(repo, []byte("0123456789abcdef0123456789abcdef"))
@@ -404,7 +400,7 @@ func TestBaselineRepro_V18_PostReadSnapshotFailureZeroPUT(t *testing.T) {
 	}))
 	defer cpaSrv.Close()
 
-	baseAuth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", cpaSrv.URL, "secret", 1, cpaSrv.Client())
+	baseAuth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", cpaSrv.URL, "secret", 1, cpaSrv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 	testAuth := &baselinePostReadSnapshotFailureAuthority{GatewayExtensionAuthority: baseAuth}
 	svc := NewService(testAuth, repo, vault, ServiceOptions{
 		HTTPClient: cpaSrv.Client(),

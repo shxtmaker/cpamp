@@ -109,7 +109,7 @@ func TestF01_AlternatingWindowsDoNotShareConsecutiveCount(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "test-key", 1, srv.Client())
+	auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "test-key", 1, srv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 	svc := NewService(auth, repo, vault, ServiceOptions{HTTPClient: srv.Client(), WriterID: "cpamp-test", NowFunc: clk.Now})
 	ctx := context.Background()
 
@@ -225,7 +225,7 @@ func TestF01_SameWindowDifferentModelScopesAndTargetedRevoke(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client())
+	auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 	svc := NewService(auth, repo, vault, ServiceOptions{HTTPClient: srv.Client(), WriterID: "cpamp-test", NowFunc: clk.Now})
 	ctx := context.Background()
 
@@ -341,7 +341,7 @@ func TestF01_ResetConditionsAndRestartPersistence(t *testing.T) {
 		}))
 		t.Cleanup(srv.Close)
 		vault, _ := NewSecretVault(repo, []byte("0123456789abcdef0123456789abcdef"))
-		auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client())
+		auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 		svc := NewService(auth, repo, vault, ServiceOptions{HTTPClient: srv.Client(), WriterID: "cpamp-test", NowFunc: clk.Now})
 		_, _, err := svc.SaveConfig(ctx, ProviderQuotaConfig{
 			TargetKind: "provider", TargetID: "p-f01", Source: SourceOpenCode,
@@ -524,7 +524,7 @@ func TestF01_ResetConditionsAndRestartPersistence(t *testing.T) {
 		// Simulate process restart: brand-new Repository and Service reading the same SQLite DB.
 		repo2 := extquota.New(db)
 		vault2, _ := NewSecretVault(repo2, []byte("0123456789abcdef0123456789abcdef"))
-		auth2 := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client())
+		auth2 := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 		svc2 := NewService(auth2, repo2, vault2, ServiceOptions{HTTPClient: srv.Client(), WriterID: "cpamp-test", NowFunc: clk.Now})
 
 		// Sample 3 after restart: both short=0 (restarts at 1!) and week=0 (persisted 1 -> 2!).
@@ -572,7 +572,7 @@ func TestF02_EffectiveDeadlineDelayCapsAndStartupCleanup(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client())
+		auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 		worker := NewLeaseOutboxWorker(auth, repo, "cpamp-test")
 		worker.nowFunc = clk.Now
 		snap := cpaext.AuthoritySnapshot{
@@ -659,7 +659,7 @@ func TestF02_EffectiveDeadlineDelayCapsAndStartupCleanup(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client())
+		auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 		worker := NewLeaseOutboxWorker(auth, repo, "cpamp-test")
 		worker.nowFunc = clk.Now
 		snap := cpaext.AuthoritySnapshot{
@@ -777,9 +777,15 @@ func TestF02_EffectiveDeadlineDelayCapsAndStartupCleanup(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client())
+		auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 		worker2 := NewLeaseOutboxWorker(auth, repo2, "cpamp-test")
 		worker2.nowFunc = clk.Now
+		if err := repo2.UpsertControlEpoch(ctx, extquota.ControlEpoch{
+			InstallationID: "inst-1", ConnectionID: "conn-1", ServerID: "srv-1", BootID: "boot-1",
+			ConnectionEpoch: 1, WriterEpoch: 1, ReconcileStatus: extquota.ReconcileStatusActive, UpdatedAtMS: nowMS,
+		}); err != nil {
+			t.Fatalf("seed control epoch: %v", err)
+		}
 
 		cancelled, err := worker2.CleanupStalePendingPuts(ctx, "srv-1", "boot-1")
 		if err != nil || cancelled != 2 {
@@ -860,7 +866,7 @@ func TestF03_OutboxAckReorderingAndFenceIsolation(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client())
+		auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 		worker := NewLeaseOutboxWorker(auth, repo, "cpamp-test")
 		worker.nowFunc = clk.Now
 		snap := cpaext.AuthoritySnapshot{
@@ -961,7 +967,7 @@ func TestF03_OutboxAckReorderingAndFenceIsolation(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client())
+			auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 			worker := NewLeaseOutboxWorker(auth, repo, "cpamp-test")
 			worker.nowFunc = clk.Now
 			snap := cpaext.AuthoritySnapshot{
@@ -1075,7 +1081,7 @@ func TestF03_OutboxAckReorderingAndFenceIsolation(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client())
+		auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 		worker := NewLeaseOutboxWorker(auth, repo, "cpamp-test")
 		worker.nowFunc = clk.Now
 		snap := cpaext.AuthoritySnapshot{
@@ -1192,7 +1198,7 @@ func TestF09_DisableAndSwitchSourceStopsPollingAndFencesOldSlots(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "fixture", 1, srv.Client())
+			auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "fixture", 1, srv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 			svc := NewService(auth, repo, vault, ServiceOptions{HTTPClient: srv.Client(), WriterID: "cpamp-test", NowFunc: clk.Now})
 			cfg := ProviderQuotaConfig{
 				TargetKind: "provider", TargetID: "p-ds", Source: SourceDeepSeek,
@@ -1300,7 +1306,7 @@ func TestF09_DisableAndSwitchSourceStopsPollingAndFencesOldSlots(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client())
+		auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 		svc := NewService(auth, repo, vault, ServiceOptions{HTTPClient: srv.Client(), WriterID: "cpamp-test", NowFunc: clk.Now})
 
 		// Add scope-a (deepseek) and independently add scope-b (moonshot) without PreviousSource.
@@ -1432,7 +1438,7 @@ func TestF09_DisableAndSwitchSourceStopsPollingAndFencesOldSlots(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client())
+		auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 		svc := NewService(auth, repo, vault, ServiceOptions{HTTPClient: srv.Client(), WriterID: "cpamp-test", NowFunc: clk.Now})
 		_, _, err := svc.SaveConfig(ctx, ProviderQuotaConfig{
 			TargetKind: "provider", TargetID: "p-race", Source: SourceDeepSeek,
@@ -1582,7 +1588,7 @@ func TestF13_BothCooldownAndDeprioritizeRequireAlternative(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client())
+			auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 			svc := NewService(auth, repo, vault, ServiceOptions{HTTPClient: srv.Client(), WriterID: "cpamp-test", NowFunc: clk.Now})
 			_, _, err := svc.SaveConfig(ctx, ProviderQuotaConfig{
 				TargetKind: "provider", TargetID: "p-f13", Source: SourceDeepSeek,

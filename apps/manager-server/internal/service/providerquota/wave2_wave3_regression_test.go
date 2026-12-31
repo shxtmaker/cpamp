@@ -91,7 +91,7 @@ func TestF10_RealBindingRevResolutionDriftAndStartupDefaultCleanup(t *testing.T)
 		}))
 		defer srv.Close()
 
-		auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client())
+		auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 		svc := NewService(auth, repo, vault, ServiceOptions{HTTPClient: srv.Client(), WriterID: "cpamp-test", NowFunc: clk.Now})
 		_, _, err := svc.SaveConfig(ctx, ProviderQuotaConfig{
 			TargetKind: "provider", TargetID: "p-ds", Source: SourceDeepSeek,
@@ -228,7 +228,7 @@ func TestF10_RealBindingRevResolutionDriftAndStartupDefaultCleanup(t *testing.T)
 		}))
 		defer srv.Close()
 
-		auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client())
+		auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 		svc := NewService(auth, repo, vault, ServiceOptions{HTTPClient: srv.Client(), WriterID: "cpamp-test", NowFunc: clk.Now})
 		_, _, err := svc.SaveConfig(ctx, ProviderQuotaConfig{
 			TargetKind: "provider", TargetID: "p-drift", Source: SourceDeepSeek,
@@ -383,9 +383,15 @@ func TestF10_RealBindingRevResolutionDriftAndStartupDefaultCleanup(t *testing.T)
 		defer srv.Close()
 
 		repo2 := extquota.New(db)
-		auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client())
+		auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 		worker := NewLeaseOutboxWorker(auth, repo2, "cpamp-test")
 		worker.nowFunc = clk.Now
+		if err := repo2.UpsertControlEpoch(ctx, extquota.ControlEpoch{
+			InstallationID: "inst-1", ConnectionID: "conn-1", ServerID: "srv-1", BootID: "boot-1",
+			ConnectionEpoch: 1, WriterEpoch: 1, ReconcileStatus: extquota.ReconcileStatusActive, UpdatedAtMS: nowMS,
+		}); err != nil {
+			t.Fatalf("seed control epoch: %v", err)
+		}
 
 		// Direct EnqueuePut with "default" or "" must also be refused.
 		snap := cpaext.AuthoritySnapshot{ServerID: "srv-1", BootID: "boot-1", Writable: true, IdentityPersisted: true}

@@ -35,7 +35,6 @@ const (
 )
 const EdgeAuthSameOriginCookiesEnvKey = "CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES"
 
-
 type Config struct {
 	HTTPAddr       string
 	DataDir        string
@@ -70,6 +69,8 @@ type Config struct {
 	QuotaCooldownEnabled               bool
 	AccountActionsEnabled              bool
 	AccountActionsAutoDisable          bool
+	ExtWriteMode                       string
+	ExtEnabledActions                  string
 	DashboardHourlyRollupEnabled       bool
 	UsageImportChunkBytes              int64
 	UsageImportDiskQuotaBytes          int64
@@ -240,6 +241,8 @@ func LoadWithOptions(options LoadOptions) (Config, error) {
 		QuotaCooldownEnabled:         envBool("USAGE_QUOTA_COOLDOWN_ENABLED", cfgFile.QuotaCooldownEnabled),
 		AccountActionsEnabled:        envBool("USAGE_ACCOUNT_ACTIONS_ENABLED", cfgFile.AccountActionsEnabled),
 		AccountActionsAutoDisable:    envBool("USAGE_ACCOUNT_ACTIONS_AUTO_DISABLE", cfgFile.AccountActionsAutoDisable),
+		ExtWriteMode:                 strings.TrimSpace(os.Getenv("CPAMP_EXT_WRITE_MODE")),
+		ExtEnabledActions:            strings.TrimSpace(os.Getenv("CPAMP_EXT_ENABLED_ACTIONS")),
 		DashboardHourlyRollupEnabled: envBool("USAGE_DASHBOARD_HOURLY_ROLLUP_ENABLED", true),
 		UsageImportChunkBytes: envInt64(
 			"USAGE_IMPORT_CHUNK_BYTES",

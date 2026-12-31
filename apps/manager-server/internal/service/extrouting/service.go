@@ -363,6 +363,20 @@ func (s *Service) SaveGroupPolicy(ctx context.Context, clientSession string, ifM
 		return GroupPolicyResponse{}, err
 	}
 
+	writeSpec := cpaext.WriteGuardSpec{
+		Action:                  cpaext.ActionGroupWrite,
+		RequiredCapabilities:    []string{cpaext.CapGroupRoutingV1},
+		InstallationID:          beforeSnap.InstallationID,
+		ConnectionID:            beforeSnap.ConnectionID,
+		ExpectedServerID:        beforeSnap.ServerID,
+		ExpectedBootID:          beforeSnap.BootID,
+		ExpectedConnectionEpoch: cpaext.Uint64Ptr(beforeSnap.ConnectionEpoch),
+		RequirePersisted:        true,
+	}
+	if _, err := cpaext.GuardWrite(ctx, s.authority, writeSpec); err != nil {
+		return GroupPolicyResponse{}, mapAuthorityError(err)
+	}
+
 	// Read current targets and policy for pre-write validation and high-risk detection.
 	targetsDTO, targetsSupported, err := s.fetchTargetsFromCPA(ctx, beforeSnap)
 	if err != nil {
@@ -460,7 +474,7 @@ func (s *Service) SaveGroupPolicy(ctx context.Context, clientSession string, ifM
 		headers.Set(cpaext.HeaderClientSession, trimmedSession)
 	}
 
-	resp, err := s.authority.Do(ctx, cpaext.ManagementRequest{
+	resp, err := cpaext.DoGuardedWrite(ctx, s.authority, writeSpec, cpaext.ManagementRequest{
 		Method:  http.MethodPut,
 		Path:    cpaPathRoutingGroupPolicy,
 		Headers: headers,
@@ -878,7 +892,7 @@ func supportsGroupRouting(snap cpaext.AuthoritySnapshot) bool {
 }
 
 func verifyResponseEnvelope(snap cpaext.AuthoritySnapshot, resp cpaext.ManagementResponse) error {
-	if snap.ConnectionEpoch > 0 && resp.ConnectionEpoch > 0 && resp.ConnectionEpoch != snap.ConnectionEpoch {
+	if (resp.HasConnectionEpoch || (snap.ConnectionEpoch > 0 && resp.ConnectionEpoch > 0)) && resp.ConnectionEpoch != snap.ConnectionEpoch {
 		return newServiceError(ErrGenerationMismatch, http.StatusConflict, "generation_mismatch", "response connection_epoch differs from authority snapshot")
 	}
 	if snap.ServerID != "" {
@@ -958,6 +972,27 @@ func mapAuthorityError(err error) error {
 	var se *ServiceError
 	if errors.As(err, &se) {
 		return se
+	}
+	if errors.Is(err, cpaext.ErrWriteFrozen) {
+		return newServiceError(ErrTrialHold, http.StatusServiceUnavailable, middleware.TrialHoldErrorCode, middleware.TrialHoldErrorMessage)
+	}
+	if errors.Is(err, cpaext.ErrWriteModeObserve) {
+		return newServiceError(ErrReadOnly, http.StatusForbidden, cpaext.ReasonWriteModeObserve, err.Error())
+	}
+	if errors.Is(err, cpaext.ErrActionNotEnabled) {
+		return newServiceError(ErrReadOnly, http.StatusForbidden, cpaext.ReasonActionNotEnabled, err.Error())
+	}
+	if errors.Is(err, cpaext.ErrWriteBlockedByPolicy) {
+		return newServiceError(ErrReadOnly, http.StatusForbidden, "read_only", err.Error())
+	}
+	if errors.Is(err, cpaext.ErrGenerationMismatch) {
+		return newServiceError(ErrGenerationMismatch, http.StatusConflict, "generation_mismatch", err.Error())
+	}
+	if errors.Is(err, cpaext.ErrIdentityNotPersisted) {
+		return newServiceError(ErrIdentityNotPersisted, http.StatusConflict, "identity_not_persisted", err.Error())
+	}
+	if errors.Is(err, cpaext.ErrRequiredCapability) {
+		return newServiceError(ErrUnsupported, http.StatusNotImplemented, "extension_unsupported", err.Error())
 	}
 	return newServiceError(ErrUpstreamUnavailable, http.StatusBadGateway, "upstream_unavailable", err.Error())
 }

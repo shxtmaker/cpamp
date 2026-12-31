@@ -45,6 +45,7 @@ const (
 // AuthoritySnapshot captures one consistent point-in-time gateway authority state.
 type AuthoritySnapshot struct {
 	Mode              GatewayMode     `json:"mode"`
+	WriteMode         WriteMode       `json:"write_mode,omitempty"`
 	InstallationID    string          `json:"installation_id"`
 	ConnectionID      string          `json:"connection_id"`
 	ConnectionEpoch   uint64          `json:"connection_epoch"`
@@ -55,7 +56,21 @@ type AuthoritySnapshot struct {
 	Supported         bool            `json:"supported"`
 	Writable          bool            `json:"writable"`
 	ReadOnlyReason    string          `json:"read_only_reason,omitempty"`
+	ReadOnlyReasons   []string        `json:"read_only_reasons,omitempty"`
+	AllowedActions    []string        `json:"allowed_actions,omitempty"`
+	LastConfirmedAtMS int64           `json:"last_confirmed_at_ms,omitempty"`
 	Capabilities      CapabilitiesDTO `json:"capabilities"`
+}
+
+// HasAllowedAction reports whether action is permitted in this authority snapshot.
+func (s AuthoritySnapshot) HasAllowedAction(action ExtAction) bool {
+	want := string(action)
+	for _, item := range s.AllowedActions {
+		if item == want {
+			return true
+		}
+	}
+	return false
 }
 
 // ManagementRequest describes a CPA /v8/management/* HTTP call issued through
@@ -72,11 +87,12 @@ type ManagementRequest struct {
 // third-party upstream 401/403 returned inside JSON response bodies must never
 // trip the management credential gate.
 type ManagementResponse struct {
-	StatusCode      int
-	Headers         http.Header
-	Body            []byte
-	ServerID        string
-	ConnectionEpoch uint64
+	StatusCode         int
+	Headers            http.Header
+	Body               []byte
+	ServerID           string
+	ConnectionEpoch    uint64
+	HasConnectionEpoch bool
 }
 
 // GatewayExtensionAuthority abstracts dual-posture access to CPA /v8/management/*

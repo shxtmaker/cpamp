@@ -178,7 +178,7 @@ func TestConsecutiveDebounceIncompleteResetHysteresisRevokeAndRenewal(t *testing
 	}))
 	defer cpaSrv.Close()
 
-	auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", cpaSrv.URL, "secret", 1, cpaSrv.Client())
+	auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", cpaSrv.URL, "secret", 1, cpaSrv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 	svc := NewService(auth, repo, vault, ServiceOptions{
 		HTTPClient: cpaSrv.Client(),
 		WriterID:   "cpamp-test",
@@ -352,7 +352,7 @@ func TestFenceDisconnectMarksPendingReconcile(t *testing.T) {
 	deadURL := deadSrv.URL
 	deadSrv.Close()
 
-	auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", deadURL, "secret", 1, deadSrv.Client())
+	auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", deadURL, "secret", 1, deadSrv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 	worker := NewLeaseOutboxWorker(auth, repo, "cpamp-test")
 	worker.nowFunc = clk.Now
 

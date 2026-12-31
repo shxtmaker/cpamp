@@ -75,18 +75,34 @@ export interface OAuthChannelCapability {
   evidence_source?: string;
 }
 
+export type ExtensionWriteMode = 'observe' | 'guarded';
+
+export type ExtensionAllowedAction =
+  | 'quota_auto'
+  | 'probe_auto'
+  | 'auto_recover'
+  | 'group_write'
+  | 'controlled_disable'
+  | 'reconcile';
+
 export interface ExtensionCapabilitiesResponse {
   status?: ExtensionReadStatus;
   mode?: 'managed' | 'external' | 'unknown';
+  write_mode?: ExtensionWriteMode;
   supported: boolean;
   writable: boolean;
   read_only_reason?: string;
+  read_only_reasons?: string[];
   server_id?: string;
   identity_persisted?: boolean;
   boot_id?: string;
+  connection_epoch?: number;
   contract_version?: string;
   applied_rev?: number;
   capabilities: ExtensionCapabilityKey[];
+  allowed_actions?: Array<ExtensionAllowedAction | string>;
+  last_confirmed_at_ms?: number;
+  pending_reconcile_count?: number;
   oauth_channels?: Record<string, OAuthChannelCapability>;
 }
 

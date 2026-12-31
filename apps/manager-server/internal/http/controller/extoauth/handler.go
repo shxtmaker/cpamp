@@ -195,6 +195,10 @@ func (h *Handler) proxyControlledCall(
 	if hasBody {
 		headers.Set("Content-Type", "application/json; charset=utf-8")
 	}
+	if requireWrite {
+		// 强制附加来自已核验权威快照的实例标识头，禁止浏览器请求头覆盖。
+		headers = cpaext.SanitizeWriteHeaders(headers, snap.ServerID, snap.BootID)
+	}
 
 	resp, errDo := h.authority.Do(r.Context(), cpaext.ManagementRequest{
 		Method:  method,

@@ -383,7 +383,7 @@ func TestF14_GLMToolQuotaIsolationAndEndToEndLeaseDecisions(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client())
+		auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "k", 1, srv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 		RegisterAll(auth)
 		defer func() {
 			for _, id := range cpaext.SubscriptionChannelIDs {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"net/http"
@@ -11,9 +12,11 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/httpapi"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaext"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 	_ "modernc.org/sqlite"
 )
 
@@ -145,4 +148,152 @@ func TestExtensionMountWiringRoutesQuotaRoutingAndCodexEndpoints(t *testing.T) {
 	if !strings.Contains(probePolicyRec.Body.String(), `"alert_only"`) {
 		t.Fatalf("expected alert_only default policy in codex/probe/settings, got %s", probePolicyRec.Body.String())
 	}
+}
+
+func TestStage2_ResolveExtensionWritePolicyAndFreshUpgradeFailClosedWiring(t *testing.T) {
+	// 1. 缺省/非法 CPAMP_EXT_WRITE_MODE 一律失败关闭为 observe + 空允许集。
+	t.Setenv(cpaext.EnvExtWriteMode, "")
+	t.Setenv(cpaext.EnvExtEnabledActions, "")
+	pDefault := resolveExtensionWritePolicy(config.Config{})
+	if pDefault.Mode != cpaext.WriteModeObserve || len(pDefault.EnabledActions) != 0 {
+		t.Fatalf("default policy = %+v, want observe + empty", pDefault)
+	}
+
+	t.Setenv(cpaext.EnvExtWriteMode, "bogus-mode")
+	t.Setenv(cpaext.EnvExtEnabledActions, "quota_auto,group_write")
+	pInvalid := resolveExtensionWritePolicy(config.Config{})
+	if pInvalid.Mode != cpaext.WriteModeObserve {
+		t.Fatalf("invalid mode must fail-closed to observe, got %+v", pInvalid)
+	}
+	if ok, reason := pInvalid.AllowsAction(cpaext.ActionQuotaAuto); ok || reason != cpaext.ReasonWriteModeObserve {
+		t.Fatalf("invalid mode must block quota_auto, got (%v, %q)", ok, reason)
+	}
+
+	// 2. guarded + 选择性白名单：同时验证 config.Config 与环境变量一致解析。
+	t.Setenv(cpaext.EnvExtWriteMode, "guarded")
+	t.Setenv(cpaext.EnvExtEnabledActions, "quota_auto, group_write, bogus_action")
+	pGuarded := resolveExtensionWritePolicy(config.Config{})
+	if pGuarded.Mode != cpaext.WriteModeGuarded {
+		t.Fatalf("expected guarded mode, got %+v", pGuarded)
+	}
+	if ok, _ := pGuarded.AllowsAction(cpaext.ActionQuotaAuto); !ok {
+		t.Fatal("expected quota_auto enabled")
+	}
+	if ok, _ := pGuarded.AllowsAction(cpaext.ActionGroupWrite); !ok {
+		t.Fatal("expected group_write enabled")
+	}
+	if ok, _ := pGuarded.AllowsAction(cpaext.ActionProbeAuto); ok {
+		t.Fatal("expected probe_auto disabled")
+	}
+
+	// 3. 验证 fresh 入口在 IsLinuxUserExternal() 模式下即使遇到托管策略也保持 fail-closed 只读且不崩溃。
+	t.Setenv(cpaext.EnvExtWriteMode, "")
+	t.Setenv(cpaext.EnvExtEnabledActions, "")
+	ctx := context.Background()
+	app := newInstallationTestApplication(t)
+	if app.extServices != nil {
+		defer app.extServices.Stop()
+	}
+	markFreshProductComplete(t, app)
+	app.cfg.DeploymentProfile = config.DeploymentProfileLinuxUserExternal
+
+	capReq := httptest.NewRequest(http.MethodGet, "/cpamp/api/v2/extensions/capabilities", nil)
+	capRec := httptest.NewRecorder()
+	app.serveExtensions(capRec, capReq, bootstrap.FreshOperation{ProductComplete: true}, "capabilities")
+	if capRec.Code != http.StatusOK {
+		t.Fatalf("linux-user-external capabilities = %d body=%s", capRec.Code, capRec.Body.String())
+	}
+	var capBody map[string]any
+	if err := json.Unmarshal(capRec.Body.Bytes(), &capBody); err != nil {
+		t.Fatalf("decode linux-user-external capabilities: %v", err)
+	}
+	if capBody["writable"] != false || capBody["write_mode"] != string(cpaext.WriteModeObserve) {
+		t.Fatalf("linux-user-external must stay fail-closed read-only in observe mode, got %v", capBody)
+	}
+
+	// 4. 验证 upgrade 入口与 fresh 入口使用完全一致的写入策略解析（默认 observe，guarded 按白名单生效），
+	// 且未配置的外部连接预检失败关闭（绝不回退旧代次）。
+	uSrv := &upgradeCanonicalServer{
+		targetMode:        model.UpgradeTargetExternal,
+		sourceFingerprint: "fp-upgrade-s2",
+	}
+	if _, _, preErr := uSrv.precheckExternalCredential(ctx); preErr == nil {
+		t.Fatal("expected uninitialized upgrade external precheck to fail closed with error")
+	}
+
+	cpaUpgradeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-CPA-SERVER-ID", "srv-upg-s2")
+		if r.URL.Path == cpaext.CapabilitiesPath {
+			_ = json.NewEncoder(w).Encode(cpaext.CapabilitiesDTO{
+				ServerID:          "srv-upg-s2",
+				IdentityPersisted: true,
+				BootID:            "boot-upg-s2",
+				ContractVersion:   "v1",
+				Capabilities:      []string{cpaext.CapGroupRoutingV1, cpaext.CapRuntimeLeaseV1, cpaext.CapQuotaReadV1},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer cpaUpgradeSrv.Close()
+
+	const extMgmtKey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	stUpg, cfgUpg, _ := seedCompletedExternalUpgradeStore(t, "/upg-s2-console", cpaUpgradeSrv.URL)
+	if err := stUpg.SaveManagerConfig(ctx, model.ManagerConfig{
+		CPAConnection: model.ManagerCPAConnectionConfig{
+			CPABaseURL:    cpaUpgradeSrv.URL,
+			ManagementKey: extMgmtKey,
+		},
+	}); err != nil {
+		t.Fatalf("SaveManagerConfig: %v", err)
+	}
+	if err := sqliterepo.MigrateExtCPAWave1(stUpg.SQLDB()); err != nil {
+		t.Fatalf("MigrateExtCPAWave1: %v", err)
+	}
+	if err := sqliterepo.MigrateExtCPAWave2(stUpg.SQLDB()); err != nil {
+		t.Fatalf("MigrateExtCPAWave2: %v", err)
+	}
+
+	t.Setenv(cpaext.EnvExtWriteMode, "")
+	t.Setenv(cpaext.EnvExtEnabledActions, "")
+	upgCtx, upgCancel := context.WithCancel(ctx)
+	defer upgCancel()
+	var canonicalUpg *upgradeCanonicalServer
+	upgApp := newTestUpgradeCanonicalApp(t, upgCtx, cfgUpg, stUpg, &canonicalUpg)
+	_ = upgApp
+	if canonicalUpg == nil {
+		t.Fatal("expected canonicalUpg to be initialized")
+	}
+
+	upgCapReq := httptest.NewRequest(http.MethodGet, "/upg-s2-console/api/v2/extensions/capabilities", nil)
+	upgCapRec := httptest.NewRecorder()
+	canonicalUpg.serveExtensions(upgCapRec, upgCapReq, model.UpgradeOperation{Stage: model.UpgradeStageComplete}, "capabilities")
+	if upgCapRec.Code != http.StatusOK {
+		t.Fatalf("upgrade external capabilities = %d body=%s", upgCapRec.Code, upgCapRec.Body.String())
+	}
+	var upgCapBody map[string]any
+	if err := json.Unmarshal(upgCapRec.Body.Bytes(), &upgCapBody); err != nil {
+		t.Fatalf("decode upgrade capabilities: %v", err)
+	}
+	if upgCapBody["write_mode"] != string(cpaext.WriteModeObserve) || upgCapBody["writable"] != false || upgCapBody["read_only_reason"] != cpaext.ReasonWriteModeObserve {
+		t.Fatalf("upgrade external default must be observe read-only, got %v", upgCapBody)
+	}
+}
+
+func newTestUpgradeCanonicalApp(
+	t *testing.T,
+	ctx context.Context,
+	cfg config.Config,
+	st *store.Store,
+	out **upgradeCanonicalServer,
+) *httpapi.Server {
+	t.Helper()
+	serverApp := httpapi.New(cfg, st, nil)
+	if err := attachCompletedUpgradeRouting(ctx, cfg, st, serverApp, nil, upgradeCanonicalDependencies{
+		CanonicalOut: out,
+	}); err != nil {
+		t.Fatalf("attachCompletedUpgradeRouting: %v", err)
+	}
+	return serverApp
 }

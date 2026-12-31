@@ -656,6 +656,19 @@ func (s *Service) TriggerManual(ctx context.Context, req codexcontract.Activatio
 	}
 
 	// 模式 2：手动触发指定账号（或全部已发现 Codex auth 账号）执行预检与单次受控激活。
+	// 必须先通过统一写前门禁（observe 模式或未启用 probe_auto 时零远端触发）。
+	if _, guardErr := cpaext.GuardWrite(ctx, s.authority, cpaext.WriteGuardSpec{
+		Action:                  cpaext.ActionProbeAuto,
+		RequiredCapabilities:    []string{cpaext.CapDiagnosticRunV1},
+		InstallationID:          snap.InstallationID,
+		ConnectionID:            snap.ConnectionID,
+		ExpectedServerID:        snap.ServerID,
+		ExpectedBootID:          snap.BootID,
+		ExpectedConnectionEpoch: cpaext.Uint64Ptr(snap.ConnectionEpoch),
+		RequirePersisted:        true,
+	}); guardErr != nil {
+		return codexcontract.ActivationTriggerResponse{}, mapActivationGuardError(guardErr)
+	}
 	var selected []cpaext.RoutingTargetDTO
 	if len(filterSet) > 0 {
 		for _, id := range req.AccountIDs {
@@ -821,8 +834,11 @@ func (s *Service) RunSchedulerTick(ctx context.Context) {
 		}
 	}
 
-	// 2. 全局紧急总停或总开关关闭时，不触发任何新激活调度。
+	// 2. 全局紧急总停、总开关关闭或全局写入总闸未启用 probe_auto 时，不触发任何新激活调度。
 	if settings.EmergencyStop || !settings.Enabled {
+		return
+	}
+	if !cpaext.IsActionAllowedByPolicy(s.authority, cpaext.ActionProbeAuto) {
 		return
 	}
 
@@ -1799,13 +1815,33 @@ func (s *Service) dispatchAndPollDiagnosticRun(
 	if snap.BootID != "" {
 		headers.Set(cpaext.HeaderBootID, snap.BootID)
 	}
-	resp, err := s.authority.Do(ctx, cpaext.ManagementRequest{
+	resp, err := cpaext.DoGuardedWrite(ctx, s.authority, cpaext.WriteGuardSpec{
+		Action:                  cpaext.ActionProbeAuto,
+		RequiredCapabilities:    []string{cpaext.CapDiagnosticRunV1},
+		InstallationID:          snap.InstallationID,
+		ConnectionID:            snap.ConnectionID,
+		ExpectedServerID:        snap.ServerID,
+		ExpectedBootID:          snap.BootID,
+		ExpectedConnectionEpoch: cpaext.Uint64Ptr(snap.ConnectionEpoch),
+		RequirePersisted:        true,
+	}, cpaext.ManagementRequest{
 		Method:  http.MethodPost,
 		Path:    cpaDiagnosticRunsPath,
 		Headers: headers,
 		Body:    body,
 	})
 	if err != nil {
+		if cpaext.IsWritePolicyError(err) || errors.Is(err, cpaext.ErrGenerationMismatch) ||
+			errors.Is(err, cpaext.ErrExternalEpochReadFail) || errors.Is(err, cpaext.ErrRequiredCapability) ||
+			errors.Is(err, cpaext.ErrMissingPrecondition) {
+			return cpaext.DiagnosticRunResponseDTO{
+				RunID:        req.RunID,
+				StepID:       req.StepID,
+				Status:       cpaext.DiagnosticStatusFailed,
+				ErrorCode:    "write_guard_blocked",
+				ErrorMessage: err.Error(),
+			}, false, nil
+		}
 		return cpaext.DiagnosticRunResponseDTO{}, true, err
 	}
 	if resp.StatusCode >= 500 {
@@ -1976,6 +2012,31 @@ func (s *Service) resolveReadServerID(ctx context.Context) (serverID string, uns
 		return snap.ServerID, false, nil
 	}
 	return s.serverIDFallback, false, nil
+}
+
+func mapActivationGuardError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, cpaext.ErrWriteFrozen) {
+		return ErrWriteFrozen
+	}
+	if errors.Is(err, cpaext.ErrWriteModeObserve) {
+		return readOnlyAuthorityError(cpaext.ReasonWriteModeObserve)
+	}
+	if errors.Is(err, cpaext.ErrActionNotEnabled) {
+		return readOnlyAuthorityError(cpaext.ReasonActionNotEnabled)
+	}
+	if errors.Is(err, cpaext.ErrIdentityNotPersisted) {
+		return readOnlyAuthorityError(cpaext.ReasonIdentityNotPersisted)
+	}
+	if errors.Is(err, cpaext.ErrRequiredCapability) {
+		return readOnlyAuthorityError(cpaext.ReasonExtensionsUnsupported)
+	}
+	if errors.Is(err, cpaext.ErrGenerationMismatch) {
+		return &httpStatusError{status: http.StatusConflict, msg: err.Error()}
+	}
+	return readOnlyAuthorityError(err.Error())
 }
 
 func (s *Service) requireWritableAuthority(ctx context.Context) (cpaext.AuthoritySnapshot, error) {

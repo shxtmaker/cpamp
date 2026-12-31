@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -164,11 +166,29 @@ func buildExtensionRouter(
 	}
 }
 
+// resolveExtensionWritePolicy 统一解析 fresh 与 upgrade 入口的全局扩展写入总闸策略：
+// CPAMP_EXT_WRITE_MODE=observe|guarded（缺失、空值或非法值一律失败关闭为 observe）
+// 与 CPAMP_EXT_ENABLED_ACTIONS（默认空集合，仅允许 {quota_auto, probe_auto, auto_recover, group_write}）。
+func resolveExtensionWritePolicy(cfg config.Config) cpaext.WritePolicy {
+	modeRaw := strings.TrimSpace(cfg.ExtWriteMode)
+	if modeRaw == "" {
+		modeRaw = os.Getenv(cpaext.EnvExtWriteMode)
+	}
+	actionsRaw := strings.TrimSpace(cfg.ExtEnabledActions)
+	if actionsRaw == "" {
+		actionsRaw = os.Getenv(cpaext.EnvExtEnabledActions)
+	}
+	return cpaext.ParseWritePolicy(modeRaw, actionsRaw)
+}
+
 func (a *freshApplication) initExtensions(db *sql.DB, cfg config.Config) {
 	if a == nil || db == nil {
 		return
 	}
+	writePolicy := resolveExtensionWritePolicy(cfg)
 	authority := cpaext.NewAuthority(cpaext.AuthorityConfig{
+		WritePolicy:              writePolicy,
+		RequireConfirmedSnapshot: true,
 		SchemaReadyCheck: func(ctx context.Context) (bool, error) {
 			w1, err := sqliterepo.IsExtCPASchemaReady(ctx, db)
 			if err != nil || !w1 {
@@ -192,12 +212,15 @@ func (a *freshApplication) initExtensions(db *sql.DB, cfg config.Config) {
 			case isCommittedExternalStrategy(op.Strategy):
 				state.Mode = cpaext.ModeExternal
 				state.ExternalGate = a.runExternalSavedCredentialCall
-				state.ExternalEpochInLockFn = func(callCtx context.Context) uint64 {
+				state.ExternalEpochInLockFn = func(callCtx context.Context) (uint64, error) {
 					latest, loadErr := a.store.Load(callCtx)
 					if loadErr != nil {
-						return state.ConnectionEpoch
+						return 0, fmt.Errorf("read live fresh external connection epoch: %w", loadErr)
 					}
-					return latest.Operation.Strategy.TargetGeneration
+					if !isCommittedExternalStrategy(latest.Operation.Strategy) {
+						return 0, cpaext.ErrAuthorityNotConfigured
+					}
+					return latest.Operation.Strategy.TargetGeneration, nil
 				}
 			case !a.cfg.IsLinuxUserExternal() && freshkeyapply.ManagerOwnedStrategy(op.Strategy):
 				state.Mode = cpaext.ModeManaged
@@ -277,7 +300,10 @@ func (u *upgradeCanonicalServer) initExtensions(ctx context.Context, cfg config.
 		return observedOuterErr
 	}
 
+	writePolicy := resolveExtensionWritePolicy(cfg)
 	authority := cpaext.NewAuthority(cpaext.AuthorityConfig{
+		WritePolicy:              writePolicy,
+		RequireConfirmedSnapshot: true,
 		SchemaReadyCheck: func(ctx context.Context) (bool, error) {
 			w1, err := sqliterepo.IsExtCPASchemaReady(ctx, sqlDB)
 			if err != nil || !w1 {
@@ -300,12 +326,15 @@ func (u *upgradeCanonicalServer) initExtensions(ctx context.Context, cfg config.
 			case model.UpgradeTargetExternal:
 				state.Mode = cpaext.ModeExternal
 				state.ExternalGate = externalGate
-				state.ExternalEpochInLockFn = func(callCtx context.Context) uint64 {
+				if install, _, preErr := u.precheckExternalCredential(ctx); preErr == nil {
+					state.ConnectionEpoch = install.Checkpoint
+				}
+				state.ExternalEpochInLockFn = func(callCtx context.Context) (uint64, error) {
 					install, _, preErr := u.precheckExternalCredential(callCtx)
 					if preErr != nil {
-						return state.ConnectionEpoch
+						return 0, fmt.Errorf("read live upgrade external connection epoch: %w", preErr)
 					}
-					return install.Checkpoint
+					return install.Checkpoint, nil
 				}
 			case model.UpgradeTargetManaged:
 				if cfg.IsLinuxUserExternal() {

@@ -439,6 +439,19 @@ func (s *Service) RunSingleProbe(ctx context.Context, req codexcontract.ProbeTri
 			Reason: firstNonEmpty(beforeSnap.ReadOnlyReason, cpaext.ReasonIdentityNotPersisted),
 		}
 	}
+	probeGuardSpec := cpaext.WriteGuardSpec{
+		Action:                  cpaext.ActionProbeAuto,
+		RequiredCapabilities:    []string{cpaext.CapDiagnosticRunV1},
+		InstallationID:          beforeSnap.InstallationID,
+		ConnectionID:            beforeSnap.ConnectionID,
+		ExpectedServerID:        beforeSnap.ServerID,
+		ExpectedBootID:          beforeSnap.BootID,
+		ExpectedConnectionEpoch: cpaext.Uint64Ptr(beforeSnap.ConnectionEpoch),
+		RequirePersisted:        true,
+	}
+	if _, guardErr := cpaext.GuardWrite(ctx, s.authority, probeGuardSpec); guardErr != nil {
+		return codexcontract.ProbeRunRecord{}, mapWriteGuardError(guardErr)
+	}
 	serverID := beforeSnap.ServerID
 	s.rememberServerID(serverID)
 
@@ -531,7 +544,7 @@ func (s *Service) RunSingleProbe(ctx context.Context, req codexcontract.ProbeTri
 	}
 	_ = s.store.UpsertTaskStep(ctx, textStep)
 
-	textResp, textErr := s.executeDiagnosticStep(ctx, beforeSnap.BootID, cpaext.DiagnosticRunRequestDTO{
+	textResp, textErr := s.executeDiagnosticStep(ctx, beforeSnap, cpaext.DiagnosticRunRequestDTO{
 		RunID:           runID,
 		StepID:          "step-text",
 		Kind:            cpaext.DiagnosticKindProbeText,
@@ -599,7 +612,7 @@ func (s *Service) RunSingleProbe(ctx context.Context, req codexcontract.ProbeTri
 			}
 			_ = s.store.UpsertTaskStep(ctx, audioStep)
 
-			audioResp, audioErr := s.executeDiagnosticStep(ctx, beforeSnap.BootID, cpaext.DiagnosticRunRequestDTO{
+			audioResp, audioErr := s.executeDiagnosticStep(ctx, beforeSnap, cpaext.DiagnosticRunRequestDTO{
 				RunID:           runID,
 				StepID:          "step-audio",
 				Kind:            cpaext.DiagnosticKindProbeAudio,
@@ -1001,6 +1014,9 @@ func (s *Service) OnPassiveObservation(ctx context.Context, obs codexcontract.Re
 	if middleware.IsProcessTrialHoldActive() || middleware.IsProcessStartupWriteFreezeActive() {
 		return
 	}
+	if !cpaext.IsActionAllowedByPolicy(s.authority, cpaext.ActionProbeAuto) {
+		return
+	}
 
 	if ctx == nil {
 		ctx = context.Background()
@@ -1193,16 +1209,18 @@ func (s *Service) applyConfirmedDegradationPolicy(
 	}
 	if err := cpaext.ValidateGeneration(
 		cpaext.GenerationTuple{
-			ServerID:          beforeSnap.ServerID,
-			IdentityPersisted: beforeSnap.IdentityPersisted,
-			BootID:            beforeSnap.BootID,
-			ConnectionEpoch:   beforeSnap.ConnectionEpoch,
+			ServerID:           beforeSnap.ServerID,
+			IdentityPersisted:  beforeSnap.IdentityPersisted,
+			BootID:             beforeSnap.BootID,
+			ConnectionEpoch:    beforeSnap.ConnectionEpoch,
+			HasConnectionEpoch: true,
 		},
 		cpaext.GenerationTuple{
-			ServerID:          afterSnap.ServerID,
-			IdentityPersisted: afterSnap.IdentityPersisted,
-			BootID:            afterSnap.BootID,
-			ConnectionEpoch:   afterSnap.ConnectionEpoch,
+			ServerID:           afterSnap.ServerID,
+			IdentityPersisted:  afterSnap.IdentityPersisted,
+			BootID:             afterSnap.BootID,
+			ConnectionEpoch:    afterSnap.ConnectionEpoch,
+			HasConnectionEpoch: true,
 		},
 		true,
 	); err != nil {
@@ -1390,6 +1408,39 @@ func (s *Service) applyRecoveryRevocation(
 	if !afterSnap.Writable || !afterSnap.IdentityPersisted {
 		return
 	}
+	if valErr := cpaext.ValidateGeneration(
+		cpaext.GenerationTuple{
+			ServerID:           beforeSnap.ServerID,
+			IdentityPersisted:  beforeSnap.IdentityPersisted,
+			BootID:             beforeSnap.BootID,
+			ConnectionEpoch:    beforeSnap.ConnectionEpoch,
+			HasConnectionEpoch: true,
+		},
+		cpaext.GenerationTuple{
+			ServerID:           afterSnap.ServerID,
+			IdentityPersisted:  afterSnap.IdentityPersisted,
+			BootID:             afterSnap.BootID,
+			ConnectionEpoch:    afterSnap.ConnectionEpoch,
+			HasConnectionEpoch: true,
+		},
+		true,
+	); valErr != nil {
+		detail["revoke_error"] = valErr.Error()
+		return
+	}
+	if _, guardErr := cpaext.GuardWrite(ctx, s.authority, cpaext.WriteGuardSpec{
+		Action:                  cpaext.ActionAutoRecover,
+		RequiredCapabilities:    []string{cpaext.CapRuntimeLeaseV1},
+		InstallationID:          afterSnap.InstallationID,
+		ConnectionID:            afterSnap.ConnectionID,
+		ExpectedServerID:        afterSnap.ServerID,
+		ExpectedBootID:          afterSnap.BootID,
+		ExpectedConnectionEpoch: cpaext.Uint64Ptr(afterSnap.ConnectionEpoch),
+		RequirePersisted:        true,
+	}); guardErr != nil {
+		detail["revoke_blocked"] = guardErr.Error()
+		return
+	}
 
 	delInput := providerquota.LeaseDeleteInput{
 		InstallationID: firstNonEmpty(afterSnap.InstallationID, "default"),
@@ -1448,7 +1499,7 @@ func (s *Service) applyRecoveryRevocation(
 
 func (s *Service) executeDiagnosticStep(
 	ctx context.Context,
-	bootID string,
+	snap cpaext.AuthoritySnapshot,
 	reqDTO cpaext.DiagnosticRunRequestDTO,
 ) (cpaext.DiagnosticRunResponseDTO, error) {
 	body, err := json.Marshal(reqDTO)
@@ -1456,10 +1507,19 @@ func (s *Service) executeDiagnosticStep(
 		return cpaext.DiagnosticRunResponseDTO{}, err
 	}
 	hdr := http.Header{}
-	if bootID != "" {
-		hdr.Set(cpaext.BootIDHeader, bootID)
+	if snap.BootID != "" {
+		hdr.Set(cpaext.BootIDHeader, snap.BootID)
 	}
-	resp, err := s.authority.Do(ctx, cpaext.ManagementRequest{
+	resp, err := cpaext.DoGuardedWrite(ctx, s.authority, cpaext.WriteGuardSpec{
+		Action:                  cpaext.ActionProbeAuto,
+		RequiredCapabilities:    []string{cpaext.CapDiagnosticRunV1},
+		InstallationID:          snap.InstallationID,
+		ConnectionID:            snap.ConnectionID,
+		ExpectedServerID:        snap.ServerID,
+		ExpectedBootID:          snap.BootID,
+		ExpectedConnectionEpoch: cpaext.Uint64Ptr(snap.ConnectionEpoch),
+		RequirePersisted:        true,
+	}, cpaext.ManagementRequest{
 		Method:  http.MethodPost,
 		Path:    cpaDiagnosticRunsPath,
 		Headers: hdr,
@@ -1568,6 +1628,9 @@ func (s *Service) lookupRemoteSlotSuppression(ctx context.Context, bootID, slotI
 }
 
 func (s *Service) runScheduledCycle(ctx context.Context) {
+	if !cpaext.IsActionAllowedByPolicy(s.authority, cpaext.ActionProbeAuto) {
+		return
+	}
 	policyStatus, policy, err := s.GetPolicy(ctx)
 	if err != nil || policyStatus == cpaext.TrialHoldUninitializedStatus || !policy.ScheduledEnabled {
 		return
@@ -1625,6 +1688,28 @@ func (s *Service) canRunBackgroundMutation(ctx context.Context) bool {
 		return false
 	}
 	return true
+}
+
+func mapWriteGuardError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, cpaext.ErrWriteFrozen) {
+		return ErrWriteFrozen
+	}
+	if errors.Is(err, cpaext.ErrWriteModeObserve) {
+		return &WriteNotAllowedError{Reason: cpaext.ReasonWriteModeObserve}
+	}
+	if errors.Is(err, cpaext.ErrActionNotEnabled) {
+		return &WriteNotAllowedError{Reason: cpaext.ReasonActionNotEnabled}
+	}
+	if errors.Is(err, cpaext.ErrWriteBlockedByPolicy) {
+		return &WriteNotAllowedError{Reason: err.Error()}
+	}
+	if errors.Is(err, cpaext.ErrRequiredCapability) {
+		return &WriteNotAllowedError{Reason: cpaext.ReasonExtensionsUnsupported}
+	}
+	return err
 }
 
 func (s *Service) guardMutation(ctx context.Context) error {

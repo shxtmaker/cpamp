@@ -517,6 +517,77 @@ func (r *Repository) GetControlEpoch(ctx context.Context, installationID, connec
 	return rec, nil
 }
 
+// GetControlEpochByServer 按 server_id 查询最近更新的控制面代次记录（用于进程重启后恢复连接代次校验）。
+func (r *Repository) GetControlEpochByServer(ctx context.Context, serverID string) (ControlEpoch, error) {
+	if err := r.guardRead(ctx); err != nil {
+		return ControlEpoch{}, err
+	}
+	var rec ControlEpoch
+	var connEpoch, policyRev, writerEpoch, fencedEpoch int64
+	err := r.db.QueryRowContext(ctx,
+		`SELECT installation_id, connection_id, server_id, boot_id, connection_epoch, policy_rev,
+		        writer_epoch, writer_expires_at_ms, fenced_epoch, reconcile_status, updated_at_ms
+		 FROM ext_cpa_control_epochs
+		 WHERE server_id = ?
+		 ORDER BY updated_at_ms DESC, connection_epoch DESC
+		 LIMIT 1`,
+		serverID,
+	).Scan(
+		&rec.InstallationID, &rec.ConnectionID, &rec.ServerID, &rec.BootID,
+		&connEpoch, &policyRev, &writerEpoch, &rec.WriterExpiresAtMS,
+		&fencedEpoch, &rec.ReconcileStatus, &rec.UpdatedAtMS,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ControlEpoch{}, ErrNotFound
+	}
+	if err != nil {
+		return ControlEpoch{}, err
+	}
+	rec.ConnectionEpoch = uint64(max(0, connEpoch))
+	rec.PolicyRev = uint64(max(0, policyRev))
+	rec.WriterEpoch = uint64(max(0, writerEpoch))
+	rec.FencedEpoch = uint64(max(0, fencedEpoch))
+	return rec, nil
+}
+
+// CountPendingReconcile 统计当前仍待远端对账的记录总数（含 pending_reconcile 控制行与 pending outbox 项），
+// 防止将“队列已空”等同于“远端已撤销”。
+func (r *Repository) CountPendingReconcile(ctx context.Context, serverID string) (int, error) {
+	if err := r.guardRead(ctx); err != nil {
+		return 0, err
+	}
+	var epochPending, outboxPending int
+	trimmed := strings.TrimSpace(serverID)
+	if trimmed != "" {
+		if err := r.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM ext_cpa_control_epochs WHERE server_id = ? AND reconcile_status = ?`,
+			trimmed, ReconcileStatusPendingReconcile,
+		).Scan(&epochPending); err != nil {
+			return 0, err
+		}
+		if err := r.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM ext_cpa_lease_outbox WHERE server_id = ? AND status = ?`,
+			trimmed, OutboxStatusPending,
+		).Scan(&outboxPending); err != nil {
+			return 0, err
+		}
+	} else {
+		if err := r.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM ext_cpa_control_epochs WHERE reconcile_status = ?`,
+			ReconcileStatusPendingReconcile,
+		).Scan(&epochPending); err != nil {
+			return 0, err
+		}
+		if err := r.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM ext_cpa_lease_outbox WHERE status = ?`,
+			OutboxStatusPending,
+		).Scan(&outboxPending); err != nil {
+			return 0, err
+		}
+	}
+	return epochPending + outboxPending, nil
+}
+
 func (r *Repository) UpsertControlEpoch(ctx context.Context, rec ControlEpoch) error {
 	if err := r.guardWrite(ctx); err != nil {
 		return err

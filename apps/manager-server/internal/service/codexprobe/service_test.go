@@ -687,7 +687,7 @@ func TestHTTP200SilentDegradationPassivePlusActiveR06AndRecovery(t *testing.T) {
 	}))
 	defer cpaSrv.Close()
 
-	auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", cpaSrv.URL, "mgmt-secret", 1, cpaSrv.Client())
+	auth := cpaext.NewStaticManagedAuthority("inst-1", "conn-1", cpaSrv.URL, "mgmt-secret", 1, cpaSrv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 	store := newMemoryCodexStore()
 	quotaRepo, outboxWorker := newWave1LeaseFixture(t, auth, getNow)
 
@@ -943,7 +943,7 @@ func TestTwoConsecutiveDistinctRunsWithin3HTriggersCooldownSwitch(t *testing.T) 
 	}))
 	defer cpaSrv.Close()
 
-	auth := cpaext.NewStaticManagedAuthority("inst-2", "conn-2", cpaSrv.URL, "mgmt-secret", 1, cpaSrv.Client())
+	auth := cpaext.NewStaticManagedAuthority("inst-2", "conn-2", cpaSrv.URL, "mgmt-secret", 1, cpaSrv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 	store := newMemoryCodexStore()
 	quotaRepo, outboxWorker := newWave1LeaseFixture(t, auth, getNow)
 
@@ -1134,7 +1134,7 @@ func TestQualityGateEdgeCasesAndAlertOnlyAndCoverageSync(t *testing.T) {
 	}))
 	defer cpaSrv.Close()
 
-	auth := cpaext.NewStaticManagedAuthority("inst", "conn", cpaSrv.URL, "secret", 1, cpaSrv.Client())
+	auth := cpaext.NewStaticManagedAuthority("inst", "conn", cpaSrv.URL, "secret", 1, cpaSrv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 	store := newMemoryCodexStore()
 	_ = store.RecordResponseObservation(context.Background(), codexcontract.ResponseObservationRecord{
 		ServerID:     "srv-cov",
@@ -1217,7 +1217,7 @@ func TestAlertOnlyNeverMutatesLeaseAndBatchSkipsBudgetExhausted(t *testing.T) {
 	}))
 	defer cpaSrv.Close()
 
-	auth := cpaext.NewStaticManagedAuthority("inst", "conn", cpaSrv.URL, "secret", 1, cpaSrv.Client())
+	auth := cpaext.NewStaticManagedAuthority("inst", "conn", cpaSrv.URL, "secret", 1, cpaSrv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 	store := newMemoryCodexStore()
 	_, outboxWorker := newWave1LeaseFixture(t, auth, func() time.Time { return now })
 
@@ -1408,7 +1408,7 @@ func TestAudioOnlyDegradation422TransportErrorIsolationPolicyFenceAndConcurrency
 	}))
 	defer cpaSrv.Close()
 
-	auth := cpaext.NewStaticManagedAuthority("inst-a", "conn-a", cpaSrv.URL, "secret", 1, cpaSrv.Client())
+	auth := cpaext.NewStaticManagedAuthority("inst-a", "conn-a", cpaSrv.URL, "secret", 1, cpaSrv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 	store := newMemoryCodexStore()
 	quotaRepo, outboxWorker := newWave1LeaseFixture(t, auth, getNow)
 
@@ -1556,7 +1556,7 @@ func TestConcurrentOnPassiveObservationAndStopNoWaitGroupRace(t *testing.T) {
 	}))
 	defer cpaSrv.Close()
 
-	auth := cpaext.NewStaticManagedAuthority("inst-stop", "conn-stop", cpaSrv.URL, "secret", 1, cpaSrv.Client())
+	auth := cpaext.NewStaticManagedAuthority("inst-stop", "conn-stop", cpaSrv.URL, "secret", 1, cpaSrv.Client()).WithWritePolicy(cpaext.AllGuardedWritePolicy())
 	now := time.Date(2026, 12, 24, 19, 0, 0, 0, time.UTC)
 
 	// 多轮并发撞击 Start + OnPassiveObservation + Stop，验证在 -race 下无 WaitGroup Add/Wait 竞态或 panic。

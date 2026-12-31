@@ -19,20 +19,27 @@ import (
 
 const maxControllerBodyBytes = 1 << 20
 
-// ExtensionCapabilitiesResponse 严格对齐 apps/web/src/types/extensions.ts 的扁平顶层 JSON 契约。
+// ExtensionCapabilitiesResponse 严格对齐 apps/web/src/types/extensions.ts 的扁平顶层 JSON 契约，
+// 同时暴露 CPA 原始 capabilities 与 Manager 计算后的 allowed_actions、只读原因、最后确认时间与未决对账计数。
 type ExtensionCapabilitiesResponse struct {
-	Status            string                                      `json:"status,omitempty"`
-	Mode              cpaext.GatewayMode                          `json:"mode,omitempty"`
-	Supported         bool                                        `json:"supported"`
-	Writable          bool                                        `json:"writable"`
-	ReadOnlyReason    string                                      `json:"read_only_reason,omitempty"`
-	ServerID          string                                      `json:"server_id,omitempty"`
-	IdentityPersisted bool                                        `json:"identity_persisted,omitempty"`
-	BootID            string                                      `json:"boot_id,omitempty"`
-	ContractVersion   string                                      `json:"contract_version,omitempty"`
-	AppliedRev        uint64                                      `json:"applied_rev,omitempty"`
-	Capabilities      []string                                    `json:"capabilities"`
-	OAuthChannels     map[string]cpaext.OAuthChannelCapabilityDTO `json:"oauth_channels,omitempty"`
+	Status                string                                      `json:"status,omitempty"`
+	Mode                  cpaext.GatewayMode                          `json:"mode,omitempty"`
+	WriteMode             cpaext.WriteMode                            `json:"write_mode,omitempty"`
+	Supported             bool                                        `json:"supported"`
+	Writable              bool                                        `json:"writable"`
+	ReadOnlyReason        string                                      `json:"read_only_reason,omitempty"`
+	ReadOnlyReasons       []string                                    `json:"read_only_reasons,omitempty"`
+	ServerID              string                                      `json:"server_id,omitempty"`
+	IdentityPersisted     bool                                        `json:"identity_persisted,omitempty"`
+	BootID                string                                      `json:"boot_id,omitempty"`
+	ConnectionEpoch       uint64                                      `json:"connection_epoch,omitempty"`
+	ContractVersion       string                                      `json:"contract_version,omitempty"`
+	AppliedRev            uint64                                      `json:"applied_rev,omitempty"`
+	Capabilities          []string                                    `json:"capabilities"`
+	AllowedActions        []string                                    `json:"allowed_actions"`
+	LastConfirmedAtMS     int64                                       `json:"last_confirmed_at_ms,omitempty"`
+	PendingReconcileCount int                                         `json:"pending_reconcile_count"`
+	OAuthChannels         map[string]cpaext.OAuthChannelCapabilityDTO `json:"oauth_channels,omitempty"`
 }
 
 // QuotaQueryRequest 对应 POST /api/v2/extensions/quotas/query 请求体。
@@ -140,30 +147,70 @@ func (h *Handler) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	writeMode := cpaext.WriteModeObserve
+	var lastConfirmedAtMS int64
+	if h.authority != nil {
+		if pa, ok := h.authority.(interface{ WritePolicy() cpaext.WritePolicy }); ok {
+			writeMode = pa.WritePolicy().Normalized().Mode
+		}
+		if ca, ok := h.authority.(interface{ LastConfirmedAtMS() int64 }); ok {
+			lastConfirmedAtMS = ca.LastConfirmedAtMS()
+		}
+	}
+
+	countPending := func(serverID string) int {
+		if h.repo == nil {
+			return 0
+		}
+		cnt, err := h.repo.CountPendingReconcile(r.Context(), serverID)
+		if err != nil {
+			return 0
+		}
+		return cnt
+	}
+
 	// 60s Trial Hold 写冻结表未建时优雅返回 HTTP 200 + status="trial_hold_uninitialized"。
 	if h.repo != nil {
 		ready, err := h.repo.SchemaReady(r.Context())
 		if err == nil && !ready {
+			reasons := []string{cpaext.TrialHoldUninitializedStatus}
+			if writeMode != cpaext.WriteModeGuarded {
+				reasons = append(reasons, cpaext.ReasonWriteModeObserve)
+			}
 			writeJSON(w, http.StatusOK, ExtensionCapabilitiesResponse{
-				Status:         cpaext.TrialHoldUninitializedStatus,
-				Mode:           cpaext.ModeUnknown,
-				Supported:      false,
-				Writable:       false,
-				ReadOnlyReason: cpaext.TrialHoldUninitializedStatus,
-				Capabilities:   []string{},
+				Status:                cpaext.TrialHoldUninitializedStatus,
+				Mode:                  cpaext.ModeUnknown,
+				WriteMode:             writeMode,
+				Supported:             false,
+				Writable:              false,
+				ReadOnlyReason:        cpaext.TrialHoldUninitializedStatus,
+				ReadOnlyReasons:       reasons,
+				Capabilities:          []string{},
+				AllowedActions:        []string{},
+				LastConfirmedAtMS:     lastConfirmedAtMS,
+				PendingReconcileCount: 0,
 			})
 			return
 		}
 	}
 
 	if h.authority == nil {
+		reasons := []string{cpaext.ReasonAuthorityUnconfigured}
+		if writeMode != cpaext.WriteModeGuarded {
+			reasons = append(reasons, cpaext.ReasonWriteModeObserve)
+		}
 		writeJSON(w, http.StatusOK, ExtensionCapabilitiesResponse{
-			Status:         "unsupported",
-			Mode:           cpaext.ModeUnknown,
-			Supported:      false,
-			Writable:       false,
-			ReadOnlyReason: cpaext.ReasonAuthorityUnconfigured,
-			Capabilities:   []string{},
+			Status:                "unsupported",
+			Mode:                  cpaext.ModeUnknown,
+			WriteMode:             writeMode,
+			Supported:             false,
+			Writable:              false,
+			ReadOnlyReason:        cpaext.ReasonAuthorityUnconfigured,
+			ReadOnlyReasons:       reasons,
+			Capabilities:          []string{},
+			AllowedActions:        []string{},
+			LastConfirmedAtMS:     0,
+			PendingReconcileCount: countPending(""),
 		})
 		return
 	}
@@ -171,13 +218,22 @@ func (h *Handler) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 	snap, err := h.authority.Snapshot(r.Context())
 	if err != nil {
 		if errors.Is(err, cpaext.ErrAuthorityNotConfigured) {
+			reasons := []string{cpaext.ReasonAuthorityUnconfigured}
+			if writeMode != cpaext.WriteModeGuarded {
+				reasons = append(reasons, cpaext.ReasonWriteModeObserve)
+			}
 			writeJSON(w, http.StatusOK, ExtensionCapabilitiesResponse{
-				Status:         "unsupported",
-				Mode:           snap.Mode,
-				Supported:      false,
-				Writable:       false,
-				ReadOnlyReason: cpaext.ReasonAuthorityUnconfigured,
-				Capabilities:   []string{},
+				Status:                "unsupported",
+				Mode:                  snap.Mode,
+				WriteMode:             writeMode,
+				Supported:             false,
+				Writable:              false,
+				ReadOnlyReason:        cpaext.ReasonAuthorityUnconfigured,
+				ReadOnlyReasons:       reasons,
+				Capabilities:          []string{},
+				AllowedActions:        []string{},
+				LastConfirmedAtMS:     lastConfirmedAtMS,
+				PendingReconcileCount: countPending(""),
 			})
 			return
 		}
@@ -196,21 +252,41 @@ func (h *Handler) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 	if caps == nil {
 		caps = []string{}
 	}
+	allowedActions := snap.AllowedActions
+	if allowedActions == nil {
+		allowedActions = []string{}
+	}
+	if snap.WriteMode != "" {
+		writeMode = snap.WriteMode
+	}
+	if snap.LastConfirmedAtMS > 0 {
+		lastConfirmedAtMS = snap.LastConfirmedAtMS
+	}
+	reasons := snap.ReadOnlyReasons
+	if len(reasons) == 0 && snap.ReadOnlyReason != "" {
+		reasons = []string{snap.ReadOnlyReason}
+	}
 
-	// 按 apps/web/src/types/extensions.ts 契约扁平输出顶层字段。
+	// 按 apps/web/src/types/extensions.ts 契约扁平输出顶层字段，并区分 CPA 原始 capabilities 与 Manager allowed_actions。
 	writeJSON(w, http.StatusOK, ExtensionCapabilitiesResponse{
-		Status:            status,
-		Mode:              snap.Mode,
-		Supported:         snap.Supported,
-		Writable:          snap.Writable,
-		ReadOnlyReason:    snap.ReadOnlyReason,
-		ServerID:          snap.ServerID,
-		IdentityPersisted: snap.IdentityPersisted,
-		BootID:            snap.BootID,
-		ContractVersion:   snap.Capabilities.ContractVersion,
-		AppliedRev:        snap.Capabilities.AppliedRev,
-		Capabilities:      caps,
-		OAuthChannels:     snap.Capabilities.OAuthChannels,
+		Status:                status,
+		Mode:                  snap.Mode,
+		WriteMode:             writeMode,
+		Supported:             snap.Supported,
+		Writable:              snap.Writable,
+		ReadOnlyReason:        snap.ReadOnlyReason,
+		ReadOnlyReasons:       reasons,
+		ServerID:              snap.ServerID,
+		IdentityPersisted:     snap.IdentityPersisted,
+		BootID:                snap.BootID,
+		ConnectionEpoch:       snap.ConnectionEpoch,
+		ContractVersion:       snap.Capabilities.ContractVersion,
+		AppliedRev:            snap.Capabilities.AppliedRev,
+		Capabilities:          caps,
+		AllowedActions:        allowedActions,
+		LastConfirmedAtMS:     lastConfirmedAtMS,
+		PendingReconcileCount: countPending(snap.ServerID),
+		OAuthChannels:         snap.Capabilities.OAuthChannels,
 	})
 }
 

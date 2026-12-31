@@ -36,7 +36,7 @@ func TestAuthorityManagedPostureAndCapabilities(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	auth := NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "mgmt-secret", 3, srv.Client())
+	auth := NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "mgmt-secret", 3, srv.Client()).WithWritePolicy(AllGuardedWritePolicy())
 	snap, err := auth.Snapshot(context.Background())
 	if err != nil {
 		t.Fatalf("Snapshot() error = %v", err)
@@ -120,9 +120,9 @@ func TestAuthorityExternalGateSingleSnapshotAndInnerVsOuter401(t *testing.T) {
 		return call(observedCtx, target)
 	}
 
-	auth := NewStaticExternalAuthority("inst-ext", "conn-ext", gate, func(context.Context) uint64 {
-		return currentEpoch.Load()
-	}, srv.Client())
+	auth := NewStaticExternalAuthority("inst-ext", "conn-ext", gate, func(context.Context) (uint64, error) {
+		return currentEpoch.Load(), nil
+	}, srv.Client()).WithWritePolicy(AllGuardedWritePolicy())
 
 	// 1. 内层 JSON 401 不得触发管理拒权冻结。
 	resp, err := auth.Do(context.Background(), ManagementRequest{
@@ -212,7 +212,7 @@ func TestAuthorityIdentityNotPersistedAndABACrossTalkGuard(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	auth := NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "mgmt-secret", 1, srv.Client())
+	auth := NewStaticManagedAuthority("inst-1", "conn-1", srv.URL, "mgmt-secret", 1, srv.Client()).WithWritePolicy(AllGuardedWritePolicy())
 
 	// identity_persisted == false 必须只读。
 	snap, err := auth.Snapshot(context.Background())
