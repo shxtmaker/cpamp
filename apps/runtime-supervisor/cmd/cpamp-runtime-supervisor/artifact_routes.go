@@ -31,13 +31,15 @@ const (
 )
 
 type artifactErrorResponse struct {
-	Code string `json:"code"`
+	Code   string `json:"code"`
+	Reason string `json:"reason,omitempty"`
 }
 
 type artifactRoutesHandler struct {
-	tokenDigest [sha256.Size]byte
-	executor    *lifecycle.Executor
-	next        http.Handler
+	tokenDigest  [sha256.Size]byte
+	executor     *lifecycle.Executor
+	customBundle bool
+	next         http.Handler
 }
 
 // enableArtifactRoutes mounts the /v1/runtime/artifact* surface alongside the
@@ -52,19 +54,24 @@ func enableArtifactRoutes(cfg config, runtime *runtimeHandler, opts ...lifecycle
 	if runtime == nil {
 		return errors.New("runtime handler is required")
 	}
+	customBundle, _ := resolveBundlePolicy(cfg)
+	if runtime.customBundle || (runtime.executor != nil && runtime.executor.IsCustomBundlePairedUpgradeOnly()) {
+		customBundle = true
+	}
 	if !cfg.privateConfiguration && runtime.executor != nil && strings.TrimSpace(cfg.cpaArtifactManifest) != "" {
 		options := append([]lifecycle.AcquisitionOption{lifecycle.WithBundledArtifactExecutable(cfg.cpaExecutable)}, opts...)
 		_ = runtime.executor.EnableArtifactAcquisition(cfg.cpaArtifactManifest, options...)
 	}
-	runtime.Handler = newArtifactRoutesHandler(cfg.token, runtime.executor, runtime.Handler)
+	runtime.Handler = newArtifactRoutesHandler(cfg.token, runtime.executor, customBundle, runtime.Handler)
 	return nil
 }
 
-func newArtifactRoutesHandler(token string, executor *lifecycle.Executor, next http.Handler) http.Handler {
+func newArtifactRoutesHandler(token string, executor *lifecycle.Executor, customBundle bool, next http.Handler) http.Handler {
 	return &artifactRoutesHandler{
-		tokenDigest: sha256.Sum256([]byte(token)),
-		executor:    executor,
-		next:        next,
+		tokenDigest:  sha256.Sum256([]byte(token)),
+		executor:     executor,
+		customBundle: customBundle,
+		next:         next,
 	}
 }
 
@@ -97,6 +104,15 @@ func (h *artifactRoutesHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 	if r.Method != expectedMethod {
 		w.Header().Set("Allow", expectedMethod)
 		writeArtifactError(w, http.StatusMethodNotAllowed, lifecycle.ArtifactCodeInvalidRequest)
+		return
+	}
+	if h.customBundle && r.URL.Path != artifactStatusPath {
+		writeArtifactErrorWithReason(
+			w,
+			http.StatusConflict,
+			lifecycle.ArtifactCodeCustomBundlePairedUpgradeOnly,
+			lifecycle.CustomBundlePairedUpgradeOnlyReason,
+		)
 		return
 	}
 	if h.executor == nil {
@@ -271,6 +287,10 @@ func decodeStrictArtifactJSON(body io.Reader, target any) error {
 
 func writeMappedArtifactError(w http.ResponseWriter, err error) {
 	code := lifecycle.ArtifactErrorCode(err)
+	if code == lifecycle.ArtifactCodeCustomBundlePairedUpgradeOnly {
+		writeArtifactErrorWithReason(w, http.StatusConflict, code, lifecycle.CustomBundlePairedUpgradeOnlyReason)
+		return
+	}
 	writeArtifactError(w, artifactHTTPStatus(code), code)
 }
 
@@ -283,7 +303,8 @@ func artifactHTTPStatus(code string) int {
 	case lifecycle.ArtifactCodeUnsupportedPlatform,
 		lifecycle.ArtifactCodeAcquisitionInProgress,
 		lifecycle.ArtifactCodeArtifactConflict,
-		lifecycle.ArtifactCodeArtifactAlreadyActive:
+		lifecycle.ArtifactCodeArtifactAlreadyActive,
+		lifecycle.ArtifactCodeCustomBundlePairedUpgradeOnly:
 		return http.StatusConflict
 	case lifecycle.ArtifactCodeArchiveTooLarge:
 		return http.StatusRequestEntityTooLarge
@@ -302,6 +323,10 @@ func artifactHTTPStatus(code string) int {
 
 func writeArtifactError(w http.ResponseWriter, status int, code string) {
 	writeArtifactJSON(w, status, artifactErrorResponse{Code: code})
+}
+
+func writeArtifactErrorWithReason(w http.ResponseWriter, status int, code, reason string) {
+	writeArtifactJSON(w, status, artifactErrorResponse{Code: code, Reason: reason})
 }
 
 func writeArtifactJSON(w http.ResponseWriter, status int, value any) {

@@ -440,8 +440,10 @@ func (f *AdapterFetcher) fetchViaCPAQuotaRead(ctx context.Context, serverID, bin
 		return res, err
 	}
 
-	// 若 CPA 返回 202 异步任务，在有界次数内轮询 GET /v8/management/extensions/quota-read/:id。
+	// If CPA returns 202 async job, poll GET /v8/management/extensions/quota-read/:id
+	// a bounded number of times and reject mismatched/stale job_id responses (V16).
 	if (resp.StatusCode == http.StatusAccepted || dto.Status == "pending" || dto.Status == "running") && dto.JobID != "" {
+		expectedJobID := strings.TrimSpace(dto.JobID)
 		for i := 0; i < maxQuotaJobPollAttempts; i++ {
 			if f.pollWait > 0 {
 				timer := time.NewTimer(f.pollWait)
@@ -454,7 +456,7 @@ func (f *AdapterFetcher) fetchViaCPAQuotaRead(ctx context.Context, serverID, bin
 			}
 			pollResp, pollErr := f.authority.Do(ctx, cpaext.ManagementRequest{
 				Method: http.MethodGet,
-				Path:   cpaQuotaReadPath + "/" + url.PathEscape(dto.JobID),
+				Path:   cpaQuotaReadPath + "/" + url.PathEscape(expectedJobID),
 			})
 			if pollErr != nil {
 				res.ErrorCode = "cpa_poll_error"
@@ -464,12 +466,22 @@ func (f *AdapterFetcher) fetchViaCPAQuotaRead(ctx context.Context, serverID, bin
 			if pollResp.StatusCode == http.StatusOK || pollResp.StatusCode == http.StatusAccepted {
 				var nextDTO cpaext.QuotaReadResponseDTO
 				if err := json.Unmarshal(pollResp.Body, &nextDTO); err == nil {
+					if gotID := strings.TrimSpace(nextDTO.JobID); gotID != "" && gotID != expectedJobID {
+						res.ErrorCode = "stale_async_job_id"
+						res.ErrorMessage = fmt.Sprintf("polled job_id %q does not match requested job_id %q", gotID, expectedJobID)
+						return res, errors.New(res.ErrorMessage)
+					}
 					dto = nextDTO
 					if dto.Status != "pending" && dto.Status != "running" {
 						break
 					}
 				}
 			}
+		}
+		if dto.Status == "pending" || dto.Status == "running" {
+			res.ErrorCode = "async_job_incomplete"
+			res.ErrorMessage = "async quota-read job did not reach terminal state within poll budget"
+			return res, errors.New(res.ErrorMessage)
 		}
 	}
 

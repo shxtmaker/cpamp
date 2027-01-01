@@ -56,6 +56,7 @@ import (
 	codexinspectionservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/codexinspection"
 	collectorservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaauthfiles"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaext"
 	cpaupdateservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaupdate"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/legacypreflight"
 	runtimeservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/runtime"
@@ -859,7 +860,8 @@ func wireLegacyOrUpgradeRuntime(
 		}
 		appCtx.CPAUpdateService = cpaupdateservice.New(db, runtimeClient, mode).
 			WithArtifactClient(artifactClient).
-			WithProductCompleteProbe(newServerProductCompleteProbe(serverApp))
+			WithProductCompleteProbe(newServerProductCompleteProbe(serverApp)).
+			WithCustomBundleDetector(cpaext.IsCustomBundleFromEnv)
 	}
 	upgradeUsageSvc := usageapp.New(identityusagerepo.New(db.SQLDB()), func() usageapp.CollectionPhase { return collectionPhaseFor(manager.Status().Collector) })
 	upgradeKeysHandler, closeUpgradeKeys, err := newUpgradeAPIKeysHandler(upgradeAPIKeysConfig{

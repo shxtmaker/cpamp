@@ -47,7 +47,6 @@ type artifactObservationInvalidator interface {
 	Invalidate(error)
 }
 
-
 type updatePreparer interface {
 	Resolve(context.Context, string) (runtimeupdate.Release, error)
 	Stage(context.Context, runtimeupdate.Release) (runtimeupdate.Metadata, error)
@@ -170,6 +169,9 @@ func (e *Executor) clearPrepareProgress(operationID string) {
 }
 
 func (e *Executor) PrepareUpdate(ctx context.Context, request PrepareUpdateRequest) (journal.Operation, error) {
+	if e.IsCustomBundlePairedUpgradeOnly() {
+		return journal.Operation{}, ErrCustomBundlePairedUpgradeOnly
+	}
 	if err := request.Validate(); err != nil {
 		return journal.Operation{}, err
 	}
@@ -180,6 +182,9 @@ func (e *Executor) PrepareUpdate(ctx context.Context, request PrepareUpdateReque
 }
 
 func (e *Executor) PrepareUpdateUpload(ctx context.Context, request PrepareUpdateUploadRequest) (journal.Operation, error) {
+	if e.IsCustomBundlePairedUpgradeOnly() {
+		return journal.Operation{}, ErrCustomBundlePairedUpgradeOnly
+	}
 	if err := request.Validate(); err != nil {
 		return journal.Operation{}, err
 	}

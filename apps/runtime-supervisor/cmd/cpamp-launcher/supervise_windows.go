@@ -745,7 +745,7 @@ func setEnvCaseInsensitive(env map[string]string, key, value string) {
 
 func buildWindowsSupervisorEnv(cfg windowsSupervisorConfig) []string {
 	env := baseWindowsScratchEnv(cfg.EnvMap)
-	for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "GOMEMLIMIT", "CPAMP_RUNTIME_CPA_GOMEMLIMIT"} {
+	for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "GOMEMLIMIT", "CPAMP_RUNTIME_CPA_GOMEMLIMIT", "CPAMP_BUNDLE_FLAVOR"} {
 		if k, v, ok := lookupEnvCaseInsensitive(cfg.EnvMap, name); ok && strings.TrimSpace(v) != "" {
 			env[k] = strings.TrimSpace(v)
 		}
@@ -795,6 +795,9 @@ func buildWindowsManagerEnv(cfg windowsSupervisorConfig) []string {
 	setEnvCaseInsensitive(env, "CPAMP_BASE_VERSION", Version)
 	setEnvCaseInsensitive(env, "CPAMP_BASE_INSTALL_ROOT", cfg.Paths.HomeDir)
 	setEnvCaseInsensitive(env, "CPAMP_RUNNING_SLOT", "")
+	if strings.TrimSpace(cfg.Bins.CPAManifest) != "" {
+		setEnvCaseInsensitive(env, "CPAMP_CPA_ARTIFACT_MANIFEST", cfg.Bins.CPAManifest)
+	}
 	return formatEnvMap(env)
 }
 

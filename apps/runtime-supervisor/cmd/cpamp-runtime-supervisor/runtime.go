@@ -23,7 +23,22 @@ import (
 
 type runtimeHandler struct {
 	http.Handler
-	executor *lifecycle.Executor
+	executor     *lifecycle.Executor
+	customBundle bool
+}
+
+func resolveBundlePolicy(cfg config) (bool, *artifact.Manifest) {
+	customBundle := artifact.IsCustomBundleFlavor(cfg.bundleFlavor)
+	var pinned *artifact.Manifest
+	if strings.TrimSpace(cfg.cpaArtifactManifest) != "" {
+		if loaded, err := artifact.LoadManifest(cfg.cpaArtifactManifest); err == nil {
+			pinned = &loaded
+			if loaded.IsCustomPinned() {
+				customBundle = true
+			}
+		}
+	}
+	return customBundle, pinned
 }
 
 func validateLifecycleConfig(journalPath, executable, artifactManifest string) error {
@@ -66,12 +81,16 @@ func newRuntimeHandler(ctx context.Context, cfg config) (*runtimeHandler, error)
 		}
 		cpaAddr = net.JoinHostPort(listenHost, port)
 	}
+	customBundle, pinnedManifest := resolveBundlePolicy(cfg)
 	settings := protocol.Config{
-		RuntimeIdentity:   cfg.runtimeIdentity,
-		RuntimeGeneration: cfg.runtimeGeneration,
-		Token:             cfg.token,
+		RuntimeIdentity:               cfg.runtimeIdentity,
+		RuntimeGeneration:             cfg.runtimeGeneration,
+		Token:                         cfg.token,
+		CustomBundlePairedUpgradeOnly: customBundle,
+		BundleFlavor:                  strings.TrimSpace(cfg.bundleFlavor),
+		PinnedArtifact:                pinnedManifest,
 	}
-	runtime := &runtimeHandler{}
+	runtime := &runtimeHandler{customBundle: customBundle}
 	if cfg.journalPath != "" {
 		supervisorRoot := filepath.Dir(cfg.journalPath)
 		stageRoot := filepath.Join(supervisorRoot, "artifacts", "cpa")
@@ -139,7 +158,15 @@ func newRuntimeHandler(ctx context.Context, cfg config) (*runtimeHandler, error)
 		}
 		settings.ObserveUpdate = runtime.executor
 		settings.ObservePrepareProgress = runtime.executor
-		if runtimeupdate.SupportedPlatform(goruntime.GOOS, goruntime.GOARCH) {
+		if customBundle {
+			runtime.executor.SetCustomBundlePairedUpgradeOnly(true, strings.TrimSpace(cfg.bundleFlavor))
+			// Bind the actual active selection (including any stale persistent
+			// selection.json) and observer for truthful status/lifecycle while
+			// withholding standalone official-index update preparers and caps.
+			if err := runtime.executor.EnableActivateUpdate(selected, artifactObserver, selectionStore, observer); err != nil {
+				return nil, errors.Join(fmt.Errorf("bind active runtime selection: %w", err), runtime.executor.Close())
+			}
+		} else if runtimeupdate.SupportedPlatform(goruntime.GOOS, goruntime.GOARCH) {
 			if err := runtime.executor.EnableActivateUpdate(selected, artifactObserver, selectionStore, observer); err != nil {
 				return nil, errors.Join(fmt.Errorf("enable update activation: %w", err), runtime.executor.Close())
 			}

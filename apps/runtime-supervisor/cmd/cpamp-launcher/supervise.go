@@ -160,7 +160,7 @@ func BuildSupervisorChildEnv(prepared *PreparedRuntime, containerEnv map[string]
 			env[key] = val
 		}
 	}
-	for _, key := range []string{"GOMEMLIMIT", "CPAMP_RUNTIME_CPA_GOMEMLIMIT"} {
+	for _, key := range []string{"GOMEMLIMIT", "CPAMP_RUNTIME_CPA_GOMEMLIMIT", "CPAMP_BUNDLE_FLAVOR"} {
 		if val := strings.TrimSpace(containerEnv[key]); val != "" {
 			env[key] = val
 		}
@@ -287,6 +287,13 @@ func BuildManagerChildEnvWithPublicAddr(
 		env["CPAMP_BASE_INSTALL_ROOT"] = baseInstallRoot
 	} else {
 		delete(env, "CPAMP_BASE_INSTALL_ROOT")
+	}
+
+	if manifestPath := strings.TrimSpace(prepared.CPAArtifactManifestPath); manifestPath != "" {
+		env["CPAMP_CPA_ARTIFACT_MANIFEST"] = manifestPath
+	}
+	if flavor := strings.TrimSpace(prepared.BundleFlavor); flavor != "" {
+		env["CPAMP_BUNDLE_FLAVOR"] = flavor
 	}
 
 	delete(env, "CPAMP_RUNTIME_TOKEN")

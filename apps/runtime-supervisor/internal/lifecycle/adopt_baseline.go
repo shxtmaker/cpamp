@@ -18,6 +18,9 @@ import (
 // AdoptBaseline changes the selection back to the newer, verified bundled
 // artifact. The acquisition mutex precedes the lifecycle mutex, as in acquire.
 func (e *Executor) AdoptBaseline(ctx context.Context, expectedActiveArtifactID artifact.ID) (ArtifactStatusResponse, error) {
+	if e.IsCustomBundlePairedUpgradeOnly() {
+		return ArtifactStatusResponse{}, customBundlePairedUpgradeOnlyArtifactError()
+	}
 	if !expectedActiveArtifactID.IsValid() {
 		return ArtifactStatusResponse{}, &ArtifactError{Code: ArtifactCodeInvalidRequest, Err: ErrInvalidRequest}
 	}
@@ -26,6 +29,10 @@ func (e *Executor) AdoptBaseline(ctx context.Context, expectedActiveArtifactID a
 		return ArtifactStatusResponse{}, err
 	}
 	state.mu.Lock()
+	if pinned, pinErr := state.resolvePinnedLocked(); pinErr == nil && e.isCustomBundleLockedByPinned(pinned) {
+		state.mu.Unlock()
+		return ArtifactStatusResponse{}, customBundlePairedUpgradeOnlyArtifactError()
+	}
 	if state.inFlight {
 		state.mu.Unlock()
 		return ArtifactStatusResponse{}, &ArtifactError{Code: ArtifactCodeAcquisitionInProgress, Err: ErrAcquisitionInProgress}
@@ -52,6 +59,9 @@ func (e *Executor) AdoptBaseline(ctx context.Context, expectedActiveArtifactID a
 	pinned, err := loadPinnedArtifactManifest(state.manifestPath)
 	if err != nil {
 		return ArtifactStatusResponse{}, &ArtifactError{Code: ArtifactCodeInstallFailed, Err: err}
+	}
+	if e.isCustomBundleLockedByPinned(pinned) {
+		return ArtifactStatusResponse{}, customBundlePairedUpgradeOnlyArtifactError()
 	}
 	prior := e.currentDescriptorLocked()
 	observed := e.artifact.Observation()

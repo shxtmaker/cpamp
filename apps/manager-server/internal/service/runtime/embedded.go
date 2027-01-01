@@ -114,20 +114,27 @@ func newRuntimeHTTPClient(transport http.RoundTripper, timeout time.Duration) *h
 }
 
 type embeddedStatusResponse struct {
-	ProtocolVersion       string                         `json:"protocolVersion"`
-	RuntimeIdentity       string                         `json:"runtimeIdentity"`
-	RuntimeGeneration     uint64                         `json:"runtimeGeneration"`
-	State                 string                         `json:"state"`
-	CPAObservedVersion    string                         `json:"cpaObservedVersion"`
-	ActiveGatewayArtifact *embeddedActiveGatewayArtifact `json:"activeGatewayArtifact"`
-	Capabilities          []string                       `json:"capabilities"`
-	Recovery              *embeddedRecoveryResponse      `json:"recovery"`
+	ProtocolVersion         string                         `json:"protocolVersion"`
+	RuntimeIdentity         string                         `json:"runtimeIdentity"`
+	RuntimeGeneration       uint64                         `json:"runtimeGeneration"`
+	State                   string                         `json:"state"`
+	CPAObservedVersion      string                         `json:"cpaObservedVersion"`
+	ActiveGatewayArtifact   *embeddedActiveGatewayArtifact `json:"activeGatewayArtifact"`
+	PinnedGatewayArtifactID string                         `json:"pinnedGatewayArtifactId,omitempty"`
+	PinnedGatewayVersion    string                         `json:"pinnedGatewayVersion,omitempty"`
+	SourceType              string                         `json:"sourceType,omitempty"`
+	SourceCommit            string                         `json:"sourceCommit,omitempty"`
+	BundleFlavor            string                         `json:"bundleFlavor,omitempty"`
+	Capabilities            []string                       `json:"capabilities"`
+	Recovery                *embeddedRecoveryResponse      `json:"recovery"`
 }
 
 type embeddedActiveGatewayArtifact struct {
-	Engine     string `json:"engine"`
-	ArtifactID string `json:"artifactId"`
-	Version    string `json:"version"`
+	Engine       string `json:"engine"`
+	ArtifactID   string `json:"artifactId"`
+	Version      string `json:"version"`
+	SourceType   string `json:"sourceType,omitempty"`
+	SourceCommit string `json:"sourceCommit,omitempty"`
 }
 
 type embeddedRecoveryResponse struct {
@@ -173,18 +180,25 @@ func (c *EmbeddedClient) Status(ctx context.Context) (model.RuntimeObservedStatu
 		capabilities[i] = model.RuntimeCapability(capability)
 	}
 	status := model.RuntimeObservedStatus{
-		Identity:           model.RuntimeIdentity(response.RuntimeIdentity),
-		Generation:         model.RuntimeGeneration(response.RuntimeGeneration),
-		ProtocolVersion:    model.RuntimeProtocolVersion(response.ProtocolVersion),
-		State:              model.RuntimeState(response.State),
-		CPAObservedVersion: model.CPAObservedVersion(response.CPAObservedVersion),
-		Capabilities:       capabilities,
+		Identity:                model.RuntimeIdentity(response.RuntimeIdentity),
+		Generation:              model.RuntimeGeneration(response.RuntimeGeneration),
+		ProtocolVersion:         model.RuntimeProtocolVersion(response.ProtocolVersion),
+		State:                   model.RuntimeState(response.State),
+		CPAObservedVersion:      model.CPAObservedVersion(response.CPAObservedVersion),
+		PinnedGatewayArtifactID: model.RuntimeArtifactID(response.PinnedGatewayArtifactID),
+		PinnedGatewayVersion:    response.PinnedGatewayVersion,
+		SourceType:              response.SourceType,
+		SourceCommit:            response.SourceCommit,
+		BundleFlavor:            response.BundleFlavor,
+		Capabilities:            capabilities,
 	}
 	if response.ActiveGatewayArtifact != nil {
 		status.ActiveGatewayArtifact = &model.ActiveGatewayArtifact{
-			Engine:     response.ActiveGatewayArtifact.Engine,
-			ArtifactID: model.RuntimeArtifactID(response.ActiveGatewayArtifact.ArtifactID),
-			Version:    response.ActiveGatewayArtifact.Version,
+			Engine:       response.ActiveGatewayArtifact.Engine,
+			ArtifactID:   model.RuntimeArtifactID(response.ActiveGatewayArtifact.ArtifactID),
+			Version:      response.ActiveGatewayArtifact.Version,
+			SourceType:   response.ActiveGatewayArtifact.SourceType,
+			SourceCommit: response.ActiveGatewayArtifact.SourceCommit,
 		}
 	}
 	if response.Recovery != nil {

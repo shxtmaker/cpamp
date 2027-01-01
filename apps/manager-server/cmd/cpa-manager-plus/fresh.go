@@ -35,6 +35,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/bootstrapdiscovery"
 	collectorservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaext"
 	cpaupdateservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaupdate"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/fresh"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshconfig"
@@ -611,7 +612,7 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 	}).WithProductCompleteProbe(func(ctx context.Context) (bool, error) {
 		op, err := a.current(ctx)
 		return op.ProductComplete, err
-	})
+	}).WithCustomBundleDetector(cpaext.IsCustomBundleFromEnv)
 	// Attach the same durable mutation services as the normal Embedded app
 	// before publishing its routes. An incomplete graph must never fall back to
 	// unjournaled API-key rotation or credential deletion; a committed External

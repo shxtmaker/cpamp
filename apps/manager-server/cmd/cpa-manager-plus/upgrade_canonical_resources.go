@@ -41,6 +41,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 	collectorsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaext"
 	cpaupdateservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaupdate"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshconfig"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeyapply"
@@ -205,7 +206,7 @@ func (u *upgradeCanonicalServer) initCanonicalResources(
 		}).WithProductCompleteProbe(func(ctx context.Context) (bool, error) {
 			op, err := u.loadCurrentOp(ctx)
 			return op.Stage == model.UpgradeStageComplete, err
-		})
+		}).WithCustomBundleDetector(cpaext.IsCustomBundleFromEnv)
 		if artifactClient != nil {
 			svc = svc.WithArtifactClient(upgradeBaselineArtifactAdapter{owner: u})
 		}

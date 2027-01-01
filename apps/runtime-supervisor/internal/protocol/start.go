@@ -145,6 +145,8 @@ func writeMutationError(w http.ResponseWriter, err error, operationName string) 
 	case errors.Is(err, lifecycle.ErrExecutionFailed):
 		// Post-spawn/result failures remain internal errors even when their
 		// cause is a journal state conflict; retained evidence owns replay.
+	case errors.Is(err, lifecycle.ErrCustomBundlePairedUpgradeOnly):
+		code, message, status = ErrorCodeCustomBundlePairedUpgradeOnly, CustomBundlePairedUpgradeOnlyMessage, http.StatusConflict
 	case errors.Is(err, lifecycle.ErrPersistenceUnavailable):
 		code, message, status = "operation_persistence_unavailable", "operation persistence is unavailable", http.StatusServiceUnavailable
 	case errors.Is(err, lifecycle.ErrInvalidRequest):

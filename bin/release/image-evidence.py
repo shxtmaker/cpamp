@@ -13,6 +13,18 @@ import tarfile
 from pathlib import Path, PurePosixPath
 SOURCE = "https://github.com/cpamp-hq/cpamp"
 CPA_SOURCE = "https://github.com/router-for-me/CLIProxyAPI"
+CPA_SOURCE_TYPE_OFFICIAL = "official"
+CPA_SOURCE_TYPE_CUSTOM_PINNED = "custom-pinned"
+CUSTOM_PINNED_CPA_SOURCE = "custom-pinned"
+CUSTOM_BUNDLE_FLAVOR = "full-custom"
+CUSTOM_REQUIRED_CAPABILITIES = (
+    "lease_guard_v1",
+    "diagnostic_binding_v1",
+    "group_binding_guard_v1",
+)
+GITHUB_REPO_RE = re.compile(r"^https://github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)$")
+COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 # An image carries these paths inside the container root; the Native tarball
 # carries the same relative layout under its package root.
 LAYOUTS = {
@@ -119,6 +131,74 @@ def identity(version, commit):
             and version.lower() != "unknown", "VERSION must be non-empty and not unknown")
     require(isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit),
             "SOURCE_COMMIT must be an exact non-unknown 40-hex commit")
+
+
+def validate_custom_cpa_repo(repo_url):
+    require(isinstance(repo_url, str), "custom-pinned CPA sourceRepo must be a string")
+    match = GITHUB_REPO_RE.fullmatch(repo_url)
+    require(match is not None, "custom-pinned CPA sourceRepo must be a canonical https://github.com/<owner>/<repo> URL")
+    owner, repo = match.groups()
+    require(owner not in (".", "..") and repo not in (".", ".."), "unsafe custom-pinned CPA sourceRepo")
+    require(repo_url.lower() != CPA_SOURCE.lower(),
+            "custom-pinned CPA sourceRepo must not impersonate the official CLIProxyAPI repository")
+    return repo_url
+
+
+def normalize_custom_cpa_allowlist(raw):
+    require(type(raw) is dict, "custom CPA allowlist must be a JSON object")
+    schema_ver = raw.get("schemaVersion", raw.get("schema_version"))
+    require(type(schema_ver) is int and schema_ver == 1, "invalid custom CPA allowlist schemaVersion")
+    # Accept either a dedicated allowlist object or a Layer 1 input lock manifest.
+    cpa_section = raw.get("cpa") if raw.get("layer") == "pre-build-input-lock" else raw
+    require(type(cpa_section) is dict, "custom CPA allowlist missing cpa section")
+    source_type = cpa_section.get("sourceType", cpa_section.get("source_type", raw.get("cpaSourceType")))
+    require(source_type == CPA_SOURCE_TYPE_CUSTOM_PINNED,
+            "custom CPA allowlist must declare sourceType=custom-pinned")
+    repos_raw = cpa_section.get("allowedRepositories")
+    if repos_raw is None:
+        single_repo = cpa_section.get("repository", cpa_section.get("sourceRepo", cpa_section.get("source_repo")))
+        repos_raw = [single_repo] if single_repo is not None else []
+    require(isinstance(repos_raw, list) and len(repos_raw) > 0, "custom CPA allowlist requires at least one repository")
+    allowed_repos = tuple(validate_custom_cpa_repo(repo) for repo in repos_raw)
+    source_commit = cpa_section.get("sourceCommit", cpa_section.get("source_commit"))
+    require(isinstance(source_commit, str) and COMMIT_RE.fullmatch(source_commit) is not None,
+            "custom CPA allowlist requires a 40-hex sourceCommit")
+    version = cpa_section.get("version")
+    require(isinstance(version, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}", version)
+            and version.lower() not in ("latest", "unknown"),
+            "custom CPA allowlist requires a valid non-mutable version")
+    req_caps = cpa_section.get("requiredCapabilities", cpa_section.get("required_capabilities"))
+    require(isinstance(req_caps, list) and set(CUSTOM_REQUIRED_CAPABILITIES) <= set(req_caps),
+            "custom CPA allowlist missing required extension capabilities")
+    platforms_raw = cpa_section.get("platforms")
+    require(type(platforms_raw) is dict and set(platforms_raw.keys()) == set(LAYOUTS["image"]["platforms"]),
+            "custom CPA allowlist must pin exact linux/amd64 and linux/arm64 platforms")
+    platforms = {}
+    for plat in LAYOUTS["image"]["platforms"]:
+        entry = platforms_raw[plat]
+        require(type(entry) is dict, "invalid custom CPA allowlist platform entry: " + plat)
+        artifact_id = entry.get("artifactId", entry.get("artifact_id"))
+        exe_sha = entry.get("executableSha256", entry.get("executable_sha256"))
+        if artifact_id is None and isinstance(exe_sha, str) and HEX_SHA256_RE.fullmatch(exe_sha):
+            artifact_id = "sha256:" + exe_sha
+        require(isinstance(artifact_id, str) and SHA.fullmatch(artifact_id) is not None,
+                "invalid custom CPA allowlist artifactId for " + plat)
+        if exe_sha is not None:
+            require(isinstance(exe_sha, str) and ("sha256:" + exe_sha) == artifact_id,
+                    "custom CPA allowlist executableSha256 differs from artifactId for " + plat)
+        lic_sha = entry.get("licenseSha256", entry.get("license_sha256",
+                  cpa_section.get("licenseSha256", cpa_section.get("license_sha256"))))
+        require(isinstance(lic_sha, str) and HEX_SHA256_RE.fullmatch(lic_sha) is not None,
+                "invalid custom CPA allowlist licenseSha256 for " + plat)
+        platforms[plat] = {"artifactId": artifact_id, "licenseSha256": lic_sha}
+    return {
+        "sourceType": CPA_SOURCE_TYPE_CUSTOM_PINNED,
+        "allowedRepositories": allowed_repos,
+        "sourceCommit": source_commit,
+        "version": version,
+        "requiredCapabilities": tuple(CUSTOM_REQUIRED_CAPABILITIES),
+        "platforms": platforms,
+    }
 
 
 def layout(role):
@@ -280,9 +360,18 @@ def validate_base_abi(value, role, expected_platform=None):
         require(value.get("platform") == expected_platform, "base-abi platform mismatch")
 
 
-def validate_provenance(value, role, version, commit, read_file, allow_unpinned=False, cpa_bundled=None, require_base_abi=False):
+def validate_provenance(value, role, version, commit, read_file, allow_unpinned=False, cpa_bundled=None, require_base_abi=False, cpa_source_type=CPA_SOURCE_TYPE_OFFICIAL, cpa_allowlist=None):
     lay = layout(role)
     identity(version, commit)
+    require(cpa_source_type in (CPA_SOURCE_TYPE_OFFICIAL, CPA_SOURCE_TYPE_CUSTOM_PINNED),
+            "unsupported cpa_source_type: " + str(cpa_source_type))
+    if cpa_source_type == CPA_SOURCE_TYPE_CUSTOM_PINNED:
+        require(not allow_unpinned, "custom-pinned CPA evidence cannot be combined with allow_unpinned")
+        require(role == "cpamp", "custom-pinned CPA evidence is only valid for the cpamp image role")
+    parsed_allowlist = normalize_custom_cpa_allowlist(cpa_allowlist) if cpa_allowlist is not None else None
+    if parsed_allowlist is not None:
+        require(cpa_source_type == CPA_SOURCE_TYPE_CUSTOM_PINNED,
+                "custom CPA allowlist requires cpa_source_type=custom-pinned")
     require(type(value) is dict and type(value.get("schemaVersion")) is int and value["schemaVersion"] == 1,
             "invalid provenance schemaVersion")
     require(value.get("role") == role and value.get("version") == version and
@@ -293,6 +382,18 @@ def validate_provenance(value, role, version, commit, read_file, allow_unpinned=
         # validator never accepts the local marker.
         expected_status = UNPINNED_STATUS if allow_unpinned else VERIFIED_STATUS
         require(value.get("status") == expected_status, "unverified provenance status")
+    else:
+        require(value.get("status") != UNPINNED_STATUS, "image provenance must never claim UNPINNED_LOCAL_CPA")
+    if cpa_source_type == CPA_SOURCE_TYPE_CUSTOM_PINNED:
+        require(value.get("cpaSourceType") == CPA_SOURCE_TYPE_CUSTOM_PINNED,
+                "custom-pinned provenance must declare cpaSourceType=custom-pinned")
+        require(value.get("bundleFlavor") == CUSTOM_BUNDLE_FLAVOR,
+                "custom-pinned provenance must declare bundleFlavor=full-custom")
+    else:
+        require(value.get("cpaSourceType", CPA_SOURCE_TYPE_OFFICIAL) == CPA_SOURCE_TYPE_OFFICIAL,
+                "official provenance validator rejects non-official cpaSourceType")
+        require(value.get("bundleFlavor") != CUSTOM_BUNDLE_FLAVOR,
+                "official provenance validator rejects full-custom bundleFlavor")
     require(value.get("platform") in lay["platforms"], "invalid provenance platform")
     aggregate = read_file(lay["inventory"])
     require(value.get("licenseInventorySHA256") == digest(aggregate), "provenance inventory hash mismatch")
@@ -302,6 +403,8 @@ def validate_provenance(value, role, version, commit, read_file, allow_unpinned=
     if cpa_bundled is None:
         cpa_bundled = value.get("cpaBundled", True) if role == "cpamp" else True
     require(type(cpa_bundled) is bool and (cpa_bundled or role == "cpamp"), "invalid cpaBundled claim")
+    if cpa_source_type == CPA_SOURCE_TYPE_CUSTOM_PINNED:
+        require(cpa_bundled is True, "custom-pinned image evidence requires bundled CPA")
     components = value.get("components")
     expected = [name for name in PROVENANCE_COMPONENTS[role] if cpa_bundled or name != "cpa"]
     require(isinstance(components, list) and [item.get("name") for item in components] == expected,
@@ -323,11 +426,47 @@ def validate_provenance(value, role, version, commit, read_file, allow_unpinned=
             require(artifact.get("schemaVersion") == 1 and artifact.get("engine") == "cpa" and
                     artifact.get("version") == item.get("version") and artifact.get("artifactId") == item["sha256"],
                     "CPA provenance differs from verified artifact")
-            if allow_unpinned:
+            if cpa_source_type == CPA_SOURCE_TYPE_CUSTOM_PINNED:
+                require(artifact.get("sourceType") == CPA_SOURCE_TYPE_CUSTOM_PINNED,
+                        "custom-pinned CPA artifact manifest must declare sourceType=custom-pinned")
+                art_repo = validate_custom_cpa_repo(artifact.get("sourceRepo", ""))
+                art_commit = artifact.get("sourceCommit")
+                require(isinstance(art_commit, str) and COMMIT_RE.fullmatch(art_commit) is not None,
+                        "custom-pinned CPA artifact manifest requires 40-hex sourceCommit")
+                art_caps = artifact.get("requiredCapabilities")
+                require(isinstance(art_caps, list) and set(CUSTOM_REQUIRED_CAPABILITIES) <= set(art_caps),
+                        "custom-pinned CPA artifact manifest missing required extension capabilities")
+                require(item.get("source") == CUSTOM_PINNED_CPA_SOURCE and
+                        item.get("sourceType") == CPA_SOURCE_TYPE_CUSTOM_PINNED and
+                        item.get("sourceRepo") == art_repo and
+                        item.get("sourceCommit") == art_commit and
+                        "release" not in item,
+                        "custom-pinned CPA provenance differs from verified custom artifact")
+                require(isinstance(item.get("requiredCapabilities"), list) and
+                        set(CUSTOM_REQUIRED_CAPABILITIES) <= set(item["requiredCapabilities"]),
+                        "custom-pinned CPA provenance missing required extension capabilities")
+                if parsed_allowlist is not None:
+                    require(art_repo in parsed_allowlist["allowedRepositories"],
+                            "custom-pinned CPA sourceRepo is not in allowlist: " + art_repo)
+                    require(art_commit == parsed_allowlist["sourceCommit"],
+                            "custom-pinned CPA sourceCommit differs from allowlist")
+                    require(item.get("version") == parsed_allowlist["version"],
+                            "custom-pinned CPA version differs from allowlist")
+                    plat_allow = parsed_allowlist["platforms"][value["platform"]]
+                    require(item["sha256"] == plat_allow["artifactId"],
+                            "custom-pinned CPA binary digest differs from allowlist for " + value["platform"])
+                    actual_cpa_license = digest(read_file(lay["licenseRoot"] + "cli-proxy-api/LICENSE"))
+                    require(actual_cpa_license == "sha256:" + plat_allow["licenseSha256"],
+                            "custom-pinned CPA LICENSE digest differs from allowlist for " + value["platform"])
+            elif allow_unpinned:
                 require(item.get("source") == UNPINNED_CPA_SOURCE and "release" not in item,
                         "unpinned CPA provenance must not claim an official release")
             else:
+                require(artifact.get("sourceType", CPA_SOURCE_TYPE_OFFICIAL) == CPA_SOURCE_TYPE_OFFICIAL,
+                        "official CPA provenance validator rejects custom-pinned artifact manifest")
                 require(item.get("source") == CPA_SOURCE and
+                        item.get("sourceType", CPA_SOURCE_TYPE_OFFICIAL) == CPA_SOURCE_TYPE_OFFICIAL and
+                        "sourceCommit" not in item and
                         item.get("release") == CPA_SOURCE + "/releases/tag/v" + item["version"],
                         "CPA provenance differs from verified artifact")
         else:
@@ -346,14 +485,23 @@ def validate_provenance(value, role, version, commit, read_file, allow_unpinned=
         validate_base_abi(json.loads(base_abi_bytes), role, expected_platform=value.get("platform"))
 
 
-def build(root, role, version, commit, platform, source_inventory, cpa_official=True, cpa_bundled=True):
+def build(root, role, version, commit, platform, source_inventory, cpa_official=True, cpa_bundled=True,
+          cpa_source_type=CPA_SOURCE_TYPE_OFFICIAL, cpa_source_repo=None, cpa_source_commit=None, cpa_allowlist=None):
     lay = layout(role)
     target = ROLE_TARGET[role]
     identity(version, commit)
+    require(cpa_source_type in (CPA_SOURCE_TYPE_OFFICIAL, CPA_SOURCE_TYPE_CUSTOM_PINNED),
+            "unsupported cpa_source_type: " + str(cpa_source_type))
     if not cpa_official and role != "native":
         raise ValueError("only the Native package can carry unpinned CPA evidence")
     if not cpa_bundled and role != "cpamp":
         raise ValueError("only the cpamp image role can omit bundled CPA")
+    if cpa_source_type == CPA_SOURCE_TYPE_CUSTOM_PINNED:
+        require(cpa_official, "custom-pinned CPA evidence cannot be unpinned")
+        require(role == "cpamp" and cpa_bundled, "custom-pinned CPA evidence requires cpamp image role with bundled CPA")
+    else:
+        require(cpa_source_repo is None and cpa_source_commit is None and cpa_allowlist is None,
+                "custom CPA source flags require cpa_source_type=custom-pinned")
     status = VERIFIED_STATUS if cpa_official else UNPINNED_STATUS
     def read_file(path):
         return (root / path.lstrip("/")).read_bytes()
@@ -380,7 +528,31 @@ def build(root, role, version, commit, platform, source_inventory, cpa_official=
         item = {"name": name, "path": path, "sha256": digest(read_file(path))}
         if name == "cpa":
             artifact = json.loads(read_file(lay["artifact"]))
-            if cpa_official:
+            if cpa_source_type == CPA_SOURCE_TYPE_CUSTOM_PINNED:
+                require(artifact.get("sourceType") == CPA_SOURCE_TYPE_CUSTOM_PINNED,
+                        "custom-pinned CPA artifact manifest must declare sourceType=custom-pinned")
+                art_repo = validate_custom_cpa_repo(artifact.get("sourceRepo", ""))
+                art_commit = artifact.get("sourceCommit")
+                require(isinstance(art_commit, str) and COMMIT_RE.fullmatch(art_commit) is not None,
+                        "custom-pinned CPA artifact manifest requires 40-hex sourceCommit")
+                if cpa_source_repo is not None:
+                    require(validate_custom_cpa_repo(cpa_source_repo) == art_repo,
+                            "CPA custom sourceRepo differs from cpa-artifact.json")
+                if cpa_source_commit is not None:
+                    require(COMMIT_RE.fullmatch(cpa_source_commit) is not None and cpa_source_commit == art_commit,
+                            "CPA custom sourceCommit differs from cpa-artifact.json")
+                art_caps = artifact.get("requiredCapabilities")
+                require(isinstance(art_caps, list) and set(CUSTOM_REQUIRED_CAPABILITIES) <= set(art_caps),
+                        "custom-pinned CPA artifact manifest missing required extension capabilities")
+                item.update(
+                    version=artifact["version"],
+                    source=CUSTOM_PINNED_CPA_SOURCE,
+                    sourceType=CPA_SOURCE_TYPE_CUSTOM_PINNED,
+                    sourceRepo=art_repo,
+                    sourceCommit=art_commit,
+                    requiredCapabilities=list(CUSTOM_REQUIRED_CAPABILITIES),
+                )
+            elif cpa_official:
                 item.update(version=artifact["version"], source=CPA_SOURCE,
                             release=CPA_SOURCE + "/releases/tag/v" + artifact["version"])
             else:
@@ -414,9 +586,13 @@ def build(root, role, version, commit, platform, source_inventory, cpa_official=
         provenance["status"] = status
     if not cpa_bundled:
         provenance["cpaBundled"] = False
+    if cpa_source_type == CPA_SOURCE_TYPE_CUSTOM_PINNED:
+        provenance["cpaSourceType"] = CPA_SOURCE_TYPE_CUSTOM_PINNED
+        provenance["bundleFlavor"] = CUSTOM_BUNDLE_FLAVOR
     validate_provenance(provenance, role, version, commit, read_file,
                         allow_unpinned=not cpa_official, cpa_bundled=cpa_bundled,
-                        require_base_abi=True)
+                        require_base_abi=True, cpa_source_type=cpa_source_type,
+                        cpa_allowlist=cpa_allowlist)
     prov_path = root / lay["provenance"].lstrip("/")
     if prov_path.exists():
         prov_path.chmod(0o644)
@@ -533,6 +709,16 @@ def main():
                         help="Native only: label evidence as local, never as the official CPA release")
     parser.add_argument("--without-cpa", action="store_true",
                         help="cpamp role only: slim target without bundled cli-proxy-api binary")
+    parser.add_argument("--cpa-source-type",
+                        choices=(CPA_SOURCE_TYPE_OFFICIAL, CPA_SOURCE_TYPE_CUSTOM_PINNED),
+                        default=CPA_SOURCE_TYPE_OFFICIAL,
+                        help="CPA provenance source type (official or custom-pinned)")
+    parser.add_argument("--cpa-source-repo",
+                        help="Custom-pinned only: canonical fork repository URL (https://github.com/<owner>/<repo>)")
+    parser.add_argument("--cpa-source-commit",
+                        help="Custom-pinned only: 40-hex commit SHA of the paired custom CPA source")
+    parser.add_argument("--cpa-allowlist", type=Path,
+                        help="Custom-pinned only: JSON allowlist or Layer 1 input lock manifest path")
     args = parser.parse_args()
     if args.validate_slot_dir is not None or args.validate_slot_archive is not None:
         try:
@@ -567,9 +753,12 @@ def main():
             raise ValueError("--cpa-unpinned is only valid for the Native role")
         if args.without_cpa and args.role != "cpamp":
             raise ValueError("--without-cpa is only valid for the cpamp role")
+        allowlist_obj = json.loads(args.cpa_allowlist.read_bytes()) if args.cpa_allowlist is not None else None
         build(args.root, args.role, args.version, args.source_commit, args.platform,
               args.source_inventory, cpa_official=not args.cpa_unpinned,
-              cpa_bundled=not args.without_cpa)
+              cpa_bundled=not args.without_cpa, cpa_source_type=args.cpa_source_type,
+              cpa_source_repo=args.cpa_source_repo, cpa_source_commit=args.cpa_source_commit,
+              cpa_allowlist=allowlist_obj)
     except (ValueError, OSError, KeyError, TypeError) as exc:
         # Keep the published image diagnostic prefix stable; only the Native
         # package uses the generalized wording.

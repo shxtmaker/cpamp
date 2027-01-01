@@ -312,6 +312,149 @@ EXPOSE 18317
 HEALTHCHECK --interval=5s --timeout=3s --retries=3 CMD ["sh", "-c", "nc -z 127.0.0.1 18317 && nc -z 127.0.0.1 18319 && nc -z 127.0.0.1 9081"]
 ENTRYPOINT ["/usr/local/bin/cpamp-launcher"]
 
+# Controlled custom CPA input for explicit full-custom paired builds.
+# Fails closed unless exact non-official source identity and per-arch SHA-256
+# pins are supplied; never accepts unpinned local binaries.
+FROM --platform=$BUILDPLATFORM alpine:3.21 AS cpa-custom-input
+ARG VERSION
+ARG SOURCE_COMMIT
+# Fail closed on malformed identity before any package or network operation.
+# The format is the same one bin/release/image-evidence.py enforces.
+RUN set -eu; \
+    test -n "$VERSION"; \
+    test "${#VERSION}" -le 128; \
+    case "$VERSION" in [!A-Za-z0-9]* | *[!A-Za-z0-9._+-]*) exit 1 ;; esac; \
+    case "$(printf '%s' "$VERSION" | tr 'A-Z' 'a-z')" in unknown) exit 1 ;; esac; \
+    test "${#SOURCE_COMMIT}" -eq 40; \
+    case "$SOURCE_COMMIT" in *[!0-9a-f]*) exit 1 ;; esac
+ARG TARGETOS
+ARG TARGETARCH
+ARG CPA_CUSTOM_VERSION
+ARG CPA_CUSTOM_SOURCE_REPO
+ARG CPA_CUSTOM_SOURCE_COMMIT
+ARG CPA_CUSTOM_ARCHIVE_BASE_URL
+ARG CPA_CUSTOM_ARCHIVE_SHA256_AMD64
+ARG CPA_CUSTOM_ARCHIVE_SHA256_ARM64
+ARG CPA_CUSTOM_EXECUTABLE_SHA256_AMD64
+ARG CPA_CUSTOM_EXECUTABLE_SHA256_ARM64
+ARG CPA_CUSTOM_LICENSE_SHA256
+RUN set -eu; \
+    test "$TARGETOS" = "linux"; \
+    test -n "$CPA_CUSTOM_VERSION"; \
+    test "${#CPA_CUSTOM_VERSION}" -le 128; \
+    case "$CPA_CUSTOM_VERSION" in [!A-Za-z0-9]* | *[!A-Za-z0-9._+-]*) exit 1 ;; esac; \
+    case "$(printf '%s' "$CPA_CUSTOM_VERSION" | tr 'A-Z' 'a-z')" in latest|unknown) exit 1 ;; esac; \
+    test "${#CPA_CUSTOM_SOURCE_COMMIT}" -eq 40; \
+    case "$CPA_CUSTOM_SOURCE_COMMIT" in *[!0-9a-f]*) exit 1 ;; esac; \
+    case "$CPA_CUSTOM_SOURCE_REPO" in https://github.com/*/*) ;; *) echo "invalid CPA_CUSTOM_SOURCE_REPO" >&2; exit 1 ;; esac; \
+    case "$(printf '%s' "$CPA_CUSTOM_SOURCE_REPO" | tr 'A-Z' 'a-z')" in https://github.com/router-for-me/cliproxyapi) echo "custom-pinned input must not claim official CPA repo" >&2; exit 1 ;; esac; \
+    case "$CPA_CUSTOM_ARCHIVE_BASE_URL" in https://*) ;; *) echo "CPA_CUSTOM_ARCHIVE_BASE_URL must use https://" >&2; exit 1 ;; esac; \
+    test "${#CPA_CUSTOM_LICENSE_SHA256}" -eq 64; \
+    case "$CPA_CUSTOM_LICENSE_SHA256" in *[!0-9a-f]*) exit 1 ;; esac; \
+    case "$TARGETARCH" in \
+      amd64) asset_arch="amd64"; \
+        archive_sha256="$CPA_CUSTOM_ARCHIVE_SHA256_AMD64"; \
+        executable_sha256="$CPA_CUSTOM_EXECUTABLE_SHA256_AMD64" ;; \
+      arm64) asset_arch="aarch64"; \
+        archive_sha256="$CPA_CUSTOM_ARCHIVE_SHA256_ARM64"; \
+        executable_sha256="$CPA_CUSTOM_EXECUTABLE_SHA256_ARM64" ;; \
+      *) echo "unsupported custom CPA target: $TARGETOS/$TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    test "${#archive_sha256}" -eq 64; \
+    case "$archive_sha256" in *[!0-9a-f]*) exit 1 ;; esac; \
+    test "${#executable_sha256}" -eq 64; \
+    case "$executable_sha256" in *[!0-9a-f]*) exit 1 ;; esac; \
+    asset_name="CLIProxyAPI-custom_${CPA_CUSTOM_VERSION}_linux_${asset_arch}.tar.gz"; \
+    base_url="${CPA_CUSTOM_ARCHIVE_BASE_URL%/}"; \
+    apk add --no-cache ca-certificates wget; \
+    wget -qO "/tmp/${asset_name}" "${base_url}/${asset_name}"; \
+    printf '%s  %s\n' "$archive_sha256" "/tmp/${asset_name}" | sha256sum -c -; \
+    mkdir -p /out; \
+    tar -xOzf "/tmp/${asset_name}" cli-proxy-api > /out/cli-proxy-api; \
+    printf '%s  %s\n' "$executable_sha256" /out/cli-proxy-api | sha256sum -c -; \
+    tar -xOzf "/tmp/${asset_name}" LICENSE > /out/CPA-LICENSE; \
+    test -s /out/CPA-LICENSE; \
+    printf '%s  %s\n' "$CPA_CUSTOM_LICENSE_SHA256" /out/CPA-LICENSE | sha256sum -c -; \
+    chmod 0755 /out/cli-proxy-api; \
+    printf '{"schemaVersion":1,"engine":"cpa","version":"%s","artifactId":"sha256:%s","sourceType":"custom-pinned","sourceRepo":"%s","sourceCommit":"%s","requiredCapabilities":["lease_guard_v1","diagnostic_binding_v1","group_binding_guard_v1"]}\n' \
+      "$CPA_CUSTOM_VERSION" "$executable_sha256" "$CPA_CUSTOM_SOURCE_REPO" "$CPA_CUSTOM_SOURCE_COMMIT" > /out/cpa-artifact.json; \
+    chmod 0444 /out/cpa-artifact.json /out/CPA-LICENSE
+
+# Enforce the same strict dynamic-library allowlist on the custom CPA binary.
+FROM debian:bookworm-slim AS glibc-runtime-custom
+ARG VERSION
+ARG SOURCE_COMMIT
+ARG TARGETOS
+ARG TARGETARCH
+RUN set -eu; \
+    test -n "$VERSION"; \
+    test "${#VERSION}" -le 128; \
+    case "$VERSION" in [!A-Za-z0-9]* | *[!A-Za-z0-9._+-]*) exit 1 ;; esac; \
+    case "$(printf '%s' "$VERSION" | tr 'A-Z' 'a-z')" in unknown) exit 1 ;; esac; \
+    test "${#SOURCE_COMMIT}" -eq 40; \
+    case "$SOURCE_COMMIT" in *[!0-9a-f]*) exit 1 ;; esac
+COPY --from=cpa-custom-input /out/cli-proxy-api /tmp/cli-proxy-api
+RUN set -eu; \
+    test "$TARGETOS" = "linux"; \
+    case "$TARGETARCH" in \
+      amd64) loader_name="ld-linux-x86-64.so.2" ;; \
+      arm64) loader_name="ld-linux-aarch64.so.1" ;; \
+      *) echo "unsupported target architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    if ldd_out="$(ldd /tmp/cli-proxy-api 2>&1)"; then \
+      printf '%s\n' "$ldd_out"; \
+      if printf '%s\n' "$ldd_out" | grep -E 'not a dynamic executable|statically linked' >/dev/null; then \
+        printf 'static custom CPA binary verified (%s/%s)\n' "$TARGETOS" "$TARGETARCH"; \
+      else \
+        for soname in libc.so.6 libdl.so.2 libresolv.so.2 libpthread.so.0 "$loader_name"; do \
+          printf '%s\n' "$ldd_out" | grep -F "$soname" >/dev/null; \
+        done; \
+        unexpected="$(printf '%s\n' "$ldd_out" | awk '{print $1}' | grep -vE '^(linux-vdso\.so\.1|libc\.so\.6|libdl\.so\.2|libresolv\.so\.2|libpthread\.so\.0|/lib64/ld-linux-x86-64\.so\.2|/lib/ld-linux-aarch64\.so\.1)$' || true)"; \
+        test -z "$unexpected"; \
+      fi; \
+    else \
+      printf '%s\n' "$ldd_out" | grep -E 'not a dynamic executable|statically linked' >/dev/null; \
+    fi; \
+    rm -f /tmp/cli-proxy-api; \
+    mkdir -p /custom-abi; \
+    printf 'verified:%s/%s\n' "$TARGETOS" "$TARGETARCH" > /custom-abi/ldd-allowlist.ok
+
+FROM slim-evidence AS full-custom-evidence
+ARG VERSION
+ARG SOURCE_COMMIT
+ARG TARGETOS
+ARG TARGETARCH
+ARG CPA_CUSTOM_SOURCE_REPO
+ARG CPA_CUSTOM_SOURCE_COMMIT
+COPY --from=glibc-runtime-custom /custom-abi/ldd-allowlist.ok /tmp/custom-ldd-allowlist.ok
+COPY --from=cpa-custom-input /out/cli-proxy-api /image/usr/local/bin/cli-proxy-api
+COPY --from=cpa-custom-input /out/cpa-artifact.json /image/usr/local/share/cpamp/runtime/cpa-artifact.json
+COPY --from=cpa-custom-input /out/CPA-LICENSE /image/usr/local/share/licenses/cli-proxy-api/LICENSE
+RUN test -s /tmp/custom-ldd-allowlist.ok \
+    && python3 /tools/image-evidence.py --root /image --role cpamp --version "$VERSION" --source-commit "$SOURCE_COMMIT" \
+      --platform "$TARGETOS/$TARGETARCH" --source-inventory /source-inventory.json \
+      --cpa-source-type custom-pinned --cpa-source-repo "$CPA_CUSTOM_SOURCE_REPO" \
+      --cpa-source-commit "$CPA_CUSTOM_SOURCE_COMMIT"
+
+# Explicit paired custom bundle target (never the untargeted default).
+FROM slim AS full-custom
+ARG VERSION
+ARG SOURCE_COMMIT
+ARG CPA_CUSTOM_VERSION
+ARG CPA_CUSTOM_SOURCE_REPO
+ARG CPA_CUSTOM_SOURCE_COMMIT
+LABEL io.cpamp.bundle.flavor="full-custom" \
+      io.cpamp.cpa.source_type="custom-pinned" \
+      io.cpamp.cpa.source_repo=$CPA_CUSTOM_SOURCE_REPO \
+      io.cpamp.cpa.source_commit=$CPA_CUSTOM_SOURCE_COMMIT \
+      io.cpamp.cpa.version=$CPA_CUSTOM_VERSION
+COPY --from=cpa-custom-input /out/cli-proxy-api /usr/local/bin/cli-proxy-api
+COPY --from=full-custom-evidence /image/usr/local/share/licenses/cli-proxy-api/LICENSE /usr/local/share/licenses/cli-proxy-api/LICENSE
+COPY --from=full-custom-evidence /image/usr/local/share/cpamp/ /usr/local/share/cpamp/
+ENV CPAMP_BUNDLE_FLAVOR=full-custom \
+    CPAMP_EXT_WRITE_MODE=observe \
+    CPAMP_EXT_ENABLED_ACTIONS=
+
 # Default v2 full bundle: slim + official pinned CPA v8.1.29.
 FROM slim AS full
 COPY --from=cpa-v8-download /out/cli-proxy-api /usr/local/bin/cli-proxy-api

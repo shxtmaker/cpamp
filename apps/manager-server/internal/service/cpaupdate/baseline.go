@@ -46,12 +46,19 @@ func (s *Service) AdoptBaseline(ctx context.Context, expected model.RuntimeArtif
 	if err := s.requireEmbeddedProductComplete(ctx); err != nil {
 		return AdoptBaselineResult{}, err
 	}
+	if s.isCustomBundleStatic() || s.isObservedCustomBundle() {
+		return AdoptBaselineResult{}, newMutationError(MutationErrorConflict, CodeCustomBundlePairedUpgradeOnly)
+	}
 	if s.runtime == nil || s.artifact == nil {
 		return AdoptBaselineResult{}, newMutationError(MutationErrorUnavailable, "runtime_unavailable")
 	}
 	observed, err := s.runtime.Status(ctx)
 	if err != nil {
 		return AdoptBaselineResult{}, newMutationError(MutationErrorUnavailable, "runtime_observation_unavailable")
+	}
+	s.setObservedCustomBundle(observed.IsCustomBundle())
+	if observed.IsCustomBundle() {
+		return AdoptBaselineResult{}, newMutationError(MutationErrorConflict, CodeCustomBundlePairedUpgradeOnly)
 	}
 	if err := observed.Validate(); err != nil {
 		return AdoptBaselineResult{}, newMutationError(MutationErrorUnavailable, "runtime_observation_invalid")

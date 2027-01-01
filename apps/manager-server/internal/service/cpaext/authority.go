@@ -224,6 +224,11 @@ type AuthorityConfig struct {
 	// SchemaReadyCheck 可选的扩展表就绪探针，用于在 60s Trial Hold 期间精准识别未建表只读态。
 	SchemaReadyCheck func(ctx context.Context) (bool, error)
 
+	// BundleIntegrityCheck verifies custom-bundle managed binary digest,
+	// persisted CPA identity, and required Stage 3 capabilities on startup and
+	// every snapshot/write check. Failures force effective write mode to observe.
+	BundleIntegrityCheck BundleIntegrityChecker
+
 	// WritePolicy 全局扩展写入总闸策略；零值或非法配置一律失败关闭为 observe + 空允许集。
 	WritePolicy WritePolicy
 
@@ -247,18 +252,20 @@ type AuthorityConfig struct {
 type Authority struct {
 	cfg AuthorityConfig
 
-	mu                  sync.RWMutex
-	writePolicy         WritePolicy
-	hasBoundIdentity    bool
-	boundServerID       string
-	boundConnEpoch      uint64
-	hasMaxObservedEpoch bool
-	maxObservedEpoch    uint64
-	lastBootID          string
-	hasLastCaps         bool
-	lastCaps            CapabilitiesDTO
-	lastCapsEpoch       uint64
-	lastConfirmedAtMS   int64
+	mu                        sync.RWMutex
+	writePolicy               WritePolicy
+	hasBoundIdentity          bool
+	boundServerID             string
+	boundConnEpoch            uint64
+	hasMaxObservedEpoch       bool
+	maxObservedEpoch          uint64
+	lastBootID                string
+	hasLastCaps               bool
+	lastCaps                  CapabilitiesDTO
+	lastCapsEpoch             uint64
+	lastConfirmedAtMS         int64
+	lastBundleIntegrityFailed bool
+	lastBundleIntegrityReason string
 }
 
 // NewAuthority 构造双姿态网关扩展权威实例（默认失败关闭为 observe 写入策略）。
@@ -533,7 +540,14 @@ func (a *Authority) GuardWrite(ctx context.Context, spec WriteGuardSpec) (Author
 	if err := a.checkLiveEpoch(liveEpoch, *spec.ExpectedConnectionEpoch); err != nil {
 		return AuthoritySnapshot{}, err
 	}
-	return a.verifyConfirmedSnapshotForWrite(ctx, posture, liveEpoch, spec)
+	snap, err := a.verifyConfirmedSnapshotForWrite(ctx, posture, liveEpoch, spec)
+	if err != nil {
+		return AuthoritySnapshot{}, err
+	}
+	if err := a.enforceBundleIntegrityForWrite(ctx, posture, snap.Capabilities, snap.Supported); err != nil {
+		return AuthoritySnapshot{}, err
+	}
+	return snap, nil
 }
 
 // DoGuardedWrite 为全部严格扩展写操作提供统一写前门禁与出站执行入口：
@@ -581,6 +595,9 @@ func (a *Authority) DoGuardedWrite(ctx context.Context, spec WriteGuardSpec, req
 		}
 		verifiedSnap, err := a.verifyConfirmedSnapshotForWrite(ctx, posture, posture.ConnectionEpoch, spec)
 		if err != nil {
+			return ManagementResponse{}, err
+		}
+		if err := a.enforceBundleIntegrityForWrite(ctx, posture, verifiedSnap.Capabilities, verifiedSnap.Supported); err != nil {
 			return ManagementResponse{}, err
 		}
 		baseURL, err := cpa.ValidateBaseURL(posture.ManagedBaseURL)
@@ -738,6 +755,31 @@ func (a *Authority) checkLiveEpoch(liveEpoch, expectedEpoch uint64) error {
 	if liveEpoch != expectedEpoch {
 		return fmt.Errorf("%w: expected=%d actual=%d", ErrConnectionEpochMismatch, expectedEpoch, liveEpoch)
 	}
+	return nil
+}
+
+func (a *Authority) enforceBundleIntegrityForWrite(
+	ctx context.Context,
+	posture PostureState,
+	caps CapabilitiesDTO,
+	supported bool,
+) error {
+	if a == nil || a.cfg.BundleIntegrityCheck == nil {
+		return nil
+	}
+	res := a.cfg.BundleIntegrityCheck(ctx, posture, caps, supported)
+	if res.CustomBundle && !res.Verified {
+		reason := firstNonEmptyString(res.ReadOnlyReason, ReasonCustomBundleIntegrityUnverified)
+		a.mu.Lock()
+		a.lastBundleIntegrityFailed = true
+		a.lastBundleIntegrityReason = reason
+		a.mu.Unlock()
+		return fmt.Errorf("%w: %s", ErrWriteModeObserve, reason)
+	}
+	a.mu.Lock()
+	a.lastBundleIntegrityFailed = false
+	a.lastBundleIntegrityReason = ""
+	a.mu.Unlock()
 	return nil
 }
 
@@ -1056,6 +1098,22 @@ func (a *Authority) Snapshot(ctx context.Context) (AuthoritySnapshot, error) {
 
 	caps, supported, resp, err := a.capabilitiesWithMeta(ctx)
 	if err != nil {
+		if a.cfg.BundleIntegrityCheck != nil && posture.Mode == ModeManaged {
+			integrity := a.cfg.BundleIntegrityCheck(ctx, posture, CapabilitiesDTO{}, false)
+			if integrity.CustomBundle && !integrity.Verified && integrity.ReadOnlyReason != ReasonCustomBundleCapabilityMissing {
+				reason := firstNonEmptyString(integrity.ReadOnlyReason, ReasonCustomBundleIntegrityUnverified)
+				a.mu.Lock()
+				a.lastBundleIntegrityFailed = true
+				a.lastBundleIntegrityReason = reason
+				a.mu.Unlock()
+				snap.WriteMode = WriteModeObserve
+				snap.Writable = false
+				snap.AllowedActions = []string{}
+				addReason(reason)
+				addReason(ReasonWriteModeObserve)
+				return snap, nil
+			}
+		}
 		return snap, err
 	}
 	if resp.HasConnectionEpoch {
@@ -1067,8 +1125,21 @@ func (a *Authority) Snapshot(ctx context.Context) (AuthoritySnapshot, error) {
 		a.hasLastCaps = false
 		a.mu.Unlock()
 		snap.Writable = false
+		if a.cfg.BundleIntegrityCheck != nil && posture.Mode == ModeManaged {
+			integrity := a.cfg.BundleIntegrityCheck(ctx, posture, CapabilitiesDTO{}, false)
+			if integrity.CustomBundle && !integrity.Verified {
+				reason := firstNonEmptyString(integrity.ReadOnlyReason, ReasonCustomBundleIntegrityUnverified)
+				a.mu.Lock()
+				a.lastBundleIntegrityFailed = true
+				a.lastBundleIntegrityReason = reason
+				a.mu.Unlock()
+				snap.WriteMode = WriteModeObserve
+				snap.AllowedActions = []string{}
+				addReason(reason)
+			}
+		}
 		addReason(ReasonExtensionsUnsupported)
-		if policy.Mode != WriteModeGuarded {
+		if snap.WriteMode != WriteModeGuarded {
 			addReason(ReasonWriteModeObserve)
 		}
 		return snap, nil
@@ -1093,6 +1164,28 @@ func (a *Authority) Snapshot(ctx context.Context) (AuthoritySnapshot, error) {
 		return snap, nil
 	}
 
+	bundleIntegrityLocked := false
+	if a.cfg.BundleIntegrityCheck != nil && posture.Mode == ModeManaged {
+		integrity := a.cfg.BundleIntegrityCheck(ctx, posture, caps, supported)
+		if integrity.CustomBundle && !integrity.Verified {
+			reason := firstNonEmptyString(integrity.ReadOnlyReason, ReasonCustomBundleIntegrityUnverified)
+			bundleIntegrityLocked = true
+			a.mu.Lock()
+			a.lastBundleIntegrityFailed = true
+			a.lastBundleIntegrityReason = reason
+			a.mu.Unlock()
+			snap.WriteMode = WriteModeObserve
+			snap.Writable = false
+			snap.AllowedActions = []string{}
+			addReason(reason)
+		} else {
+			a.mu.Lock()
+			a.lastBundleIntegrityFailed = false
+			a.lastBundleIntegrityReason = ""
+			a.mu.Unlock()
+		}
+	}
+
 	identityOK := true
 	if !caps.IdentityPersisted || caps.ServerID == "" {
 		identityOK = false
@@ -1115,7 +1208,7 @@ func (a *Authority) Snapshot(ctx context.Context) (AuthoritySnapshot, error) {
 	} else if a.hasBoundIdentity && a.boundConnEpoch == snap.ConnectionEpoch && a.boundServerID != "" && a.boundServerID != caps.ServerID {
 		identityOK = false
 		addReason(ReasonServerIDMismatch)
-	} else if identityOK {
+	} else if identityOK && !bundleIntegrityLocked {
 		if !a.hasBoundIdentity || a.boundConnEpoch != snap.ConnectionEpoch {
 			a.hasBoundIdentity = true
 			a.boundServerID = caps.ServerID
@@ -1130,6 +1223,14 @@ func (a *Authority) Snapshot(ctx context.Context) (AuthoritySnapshot, error) {
 		snap.LastConfirmedAtMS = nowMS
 	}
 	a.mu.Unlock()
+
+	if bundleIntegrityLocked {
+		addReason(ReasonWriteModeObserve)
+		snap.WriteMode = WriteModeObserve
+		snap.Writable = false
+		snap.AllowedActions = []string{}
+		return snap, nil
+	}
 
 	if policy.Mode != WriteModeGuarded {
 		addReason(ReasonWriteModeObserve)

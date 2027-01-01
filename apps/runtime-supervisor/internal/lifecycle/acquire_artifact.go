@@ -1,12 +1,10 @@
 package lifecycle
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -40,22 +38,24 @@ const (
 	ArtifactPhaseSucceeded   = "succeeded"
 	ArtifactPhaseFailed      = "failed"
 
-	ArtifactCodeInvalidRequest        = "invalid_request"
-	ArtifactCodeUnauthorized          = "unauthorized"
-	ArtifactCodeUnsupportedPlatform   = "unsupported_platform"
-	ArtifactCodeAcquisitionInProgress = "acquisition_in_progress"
-	ArtifactCodeArtifactConflict      = "artifact_conflict"
-	ArtifactCodeArtifactAlreadyActive = "artifact_already_active"
-	ArtifactCodeArchiveTooLarge       = "archive_too_large"
-	ArtifactCodeArchiveInvalid        = "archive_invalid"
-	ArtifactCodeArtifactMismatch      = "artifact_mismatch"
-	ArtifactCodeSourceUnreachable     = "source_unreachable"
-	ArtifactCodeDownloadFailed        = "download_failed"
-	ArtifactCodeInstallFailed         = "install_failed"
-	ArtifactCodeRecoveryRequired      = "recovery_required"
+	ArtifactCodeInvalidRequest                = "invalid_request"
+	ArtifactCodeUnauthorized                  = "unauthorized"
+	ArtifactCodeUnsupportedPlatform           = "unsupported_platform"
+	ArtifactCodeAcquisitionInProgress         = "acquisition_in_progress"
+	ArtifactCodeArtifactConflict              = "artifact_conflict"
+	ArtifactCodeArtifactAlreadyActive         = "artifact_already_active"
+	ArtifactCodeArchiveTooLarge               = "archive_too_large"
+	ArtifactCodeArchiveInvalid                = "archive_invalid"
+	ArtifactCodeArtifactMismatch              = "artifact_mismatch"
+	ArtifactCodeSourceUnreachable             = "source_unreachable"
+	ArtifactCodeDownloadFailed                = "download_failed"
+	ArtifactCodeInstallFailed                 = "install_failed"
+	ArtifactCodeRecoveryRequired              = "recovery_required"
+	ArtifactCodeCustomBundlePairedUpgradeOnly = "custom_bundle_paired_upgrade_only"
+
+	CustomBundlePairedUpgradeOnlyReason = "standalone official CPA updates are disabled in custom bundle mode; upgrade the paired bundle image instead"
 
 	AcquireArtifactExecutionTimeout = 10 * time.Minute
-	maxPinnedManifestBytes          = 16 << 10
 )
 
 var (
@@ -98,6 +98,8 @@ func ArtifactErrorCode(err error) string {
 		return artifactErr.Code
 	}
 	switch {
+	case errors.Is(err, ErrCustomBundlePairedUpgradeOnly):
+		return ArtifactCodeCustomBundlePairedUpgradeOnly
 	case errors.Is(err, ErrInvalidRequest), errors.Is(err, runtimeupdate.ErrInvalidCDNPrefix), errors.Is(err, runtimeupdate.ErrInvalidTargetVersion):
 		return ArtifactCodeInvalidRequest
 	case errors.Is(err, runtimeupdate.ErrUnsupportedPlatform), errors.Is(err, ErrUnsupportedStaging), errors.Is(err, ErrUnsupportedActivation):
@@ -126,8 +128,10 @@ func ArtifactErrorCode(err error) string {
 }
 
 type ArtifactPinnedStatus struct {
-	Version    string      `json:"version"`
-	ArtifactID artifact.ID `json:"artifactId"`
+	Version      string      `json:"version"`
+	ArtifactID   artifact.ID `json:"artifactId"`
+	SourceType   string      `json:"sourceType,omitempty"`
+	SourceCommit string      `json:"sourceCommit,omitempty"`
 }
 
 type ArtifactActiveStatus struct {
@@ -153,6 +157,8 @@ type ArtifactStatusResponse struct {
 	BundledAvailable         bool                     `json:"bundledAvailable,omitempty"`
 	AdoptBaselineAvailable   bool                     `json:"adoptBaselineAvailable,omitempty"`
 	BaselineUpgradeAvailable bool                     `json:"baselineUpgradeAvailable,omitempty"`
+	BundleFlavor             string                   `json:"bundleFlavor,omitempty"`
+	PairedUpgradeOnly        bool                     `json:"pairedUpgradeOnly,omitempty"`
 }
 
 type ArtifactProbeResponse struct {
@@ -487,6 +493,17 @@ func (e *Executor) resolveAcquisitionStores() (activeSelectionStore, *runtimeupd
 	return selections, provider.StageStore(), observer, nil
 }
 
+func customBundlePairedUpgradeOnlyArtifactError() error {
+	return &ArtifactError{
+		Code: ArtifactCodeCustomBundlePairedUpgradeOnly,
+		Err:  ErrCustomBundlePairedUpgradeOnly,
+	}
+}
+
+func (e *Executor) isCustomBundleLockedByPinned(pinned ArtifactPinnedStatus) bool {
+	return e.IsCustomBundlePairedUpgradeOnly() || pinned.SourceType == artifact.SourceTypeCustomPinned
+}
+
 // ArtifactStatus returns the current pinned manifest, active artifact observation
 // with origin, whether acquisition is required, and the latest operation state.
 func (e *Executor) ArtifactStatus() (ArtifactStatusResponse, error) {
@@ -495,12 +512,54 @@ func (e *Executor) ArtifactStatus() (ArtifactStatusResponse, error) {
 		return ArtifactStatusResponse{}, err
 	}
 	state.mu.Lock()
-	if !runtimeupdate.SupportedPlatform(state.goos, state.goarch) {
-		goos, goarch := state.goos, state.goarch
-		pinned, pinErr := state.resolvePinnedLocked()
-		bundled := state.bundled
-		manifestPath := state.manifestPath
-		state.mu.Unlock()
+	pinned, pinErr := state.resolvePinnedLocked()
+	var opCopy *ArtifactOperationStatus
+	if state.currentOp != nil {
+		copied := *state.currentOp
+		opCopy = &copied
+	}
+	goos, goarch := state.goos, state.goarch
+	bundled := state.bundled
+	manifestPath := state.manifestPath
+	state.mu.Unlock()
+
+	customBundle := e.IsCustomBundlePairedUpgradeOnly() || (pinErr == nil && pinned.SourceType == artifact.SourceTypeCustomPinned)
+	if customBundle {
+		if pinErr != nil {
+			return ArtifactStatusResponse{}, pinErr
+		}
+		var active *ArtifactActiveStatus
+		e.mu.Lock()
+		observer := e.artifact
+		descriptor := e.currentDescriptorLocked()
+		bundleFlavor := e.bundleFlavorLocked()
+		bundledAvailable := verifyBaselineExecutable(bundled, pinned) == nil
+		if observer != nil {
+			if observed := observer.Observation(); observed != nil && observed.ArtifactID.IsValid() {
+				origin := ArtifactOriginBundled
+				if descriptor.IsFinalizedStage() {
+					origin = ArtifactOriginAcquired
+				}
+				active = &ArtifactActiveStatus{
+					ArtifactID: observed.ArtifactID,
+					Origin:     origin,
+				}
+			}
+		}
+		e.mu.Unlock()
+		return ArtifactStatusResponse{
+			SchemaVersion:     ArtifactSchemaVersion,
+			Pinned:            pinned,
+			Active:            active,
+			Required:          active == nil,
+			Operation:         opCopy,
+			BundledAvailable:  bundledAvailable,
+			BundleFlavor:      bundleFlavor,
+			PairedUpgradeOnly: true,
+		}, nil
+	}
+
+	if !runtimeupdate.SupportedPlatform(goos, goarch) {
 		if pinErr != nil {
 			return ArtifactStatusResponse{}, unsupportedAcquisitionPlatformError(goos, goarch)
 		}
@@ -538,15 +597,8 @@ func (e *Executor) ArtifactStatus() (ArtifactStatusResponse, error) {
 			BundledAvailable: true,
 		}, nil
 	}
-	pinned, err := state.resolvePinnedLocked()
-	var opCopy *ArtifactOperationStatus
-	if state.currentOp != nil {
-		copied := *state.currentOp
-		opCopy = &copied
-	}
-	state.mu.Unlock()
-	if err != nil {
-		return ArtifactStatusResponse{}, err
+	if pinErr != nil {
+		return ArtifactStatusResponse{}, pinErr
 	}
 	selections, stageStore, _, storeErr := e.resolveAcquisitionStores()
 	if storeErr != nil {
@@ -558,7 +610,7 @@ func (e *Executor) ArtifactStatus() (ArtifactStatusResponse, error) {
 	observer := e.artifact
 	descriptor := e.currentDescriptorLocked()
 	ambiguous := e.activeSelectionAmbiguous
-	bundledAvailable := verifyBaselineExecutable(state.bundled, pinned) == nil
+	bundledAvailable := verifyBaselineExecutable(bundled, pinned) == nil
 	procState := e.process.Observe().State
 	processRunning := procState != cpaprocess.StateNotStarted && procState != cpaprocess.StateExited
 	replaceableBaseline := descriptor.IsFinalizedStage() &&
@@ -600,20 +652,27 @@ func (e *Executor) ArtifactStatus() (ArtifactStatusResponse, error) {
 // ProbeArtifactSource probes reachability of the official GitHub release asset
 // within a 5s timeout bound.
 func (e *Executor) ProbeArtifactSource(ctx context.Context) (ArtifactProbeResponse, error) {
+	if e.IsCustomBundlePairedUpgradeOnly() {
+		return ArtifactProbeResponse{}, customBundlePairedUpgradeOnlyArtifactError()
+	}
 	state, err := e.acquisitionState()
 	if err != nil {
 		return ArtifactProbeResponse{}, err
 	}
 	state.mu.Lock()
+	pinned, pinErr := state.resolvePinnedLocked()
+	if pinErr == nil && e.isCustomBundleLockedByPinned(pinned) {
+		state.mu.Unlock()
+		return ArtifactProbeResponse{}, customBundlePairedUpgradeOnlyArtifactError()
+	}
 	if !runtimeupdate.SupportedPlatform(state.goos, state.goarch) {
 		goos, goarch := state.goos, state.goarch
 		state.mu.Unlock()
 		return ArtifactProbeResponse{}, unsupportedAcquisitionPlatformError(goos, goarch)
 	}
-	pinned, err := state.resolvePinnedLocked()
-	if err != nil {
+	if pinErr != nil {
 		state.mu.Unlock()
-		return ArtifactProbeResponse{}, err
+		return ArtifactProbeResponse{}, pinErr
 	}
 	perCallOfficial := state.officialSource == nil
 	source, err := state.resolveOfficialSourceLocked()
@@ -669,6 +728,9 @@ func (e *Executor) AcquireArtifact(ctx context.Context, req ArtifactAcquireReque
 	if e == nil || e.closed.Load() {
 		return ArtifactOperationStatus{}, false, &ArtifactError{Code: ArtifactCodeInstallFailed, Err: ErrPersistenceUnavailable}
 	}
+	if e.IsCustomBundlePairedUpgradeOnly() {
+		return ArtifactOperationStatus{}, false, customBundlePairedUpgradeOnlyArtifactError()
+	}
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return ArtifactOperationStatus{}, false, err
@@ -680,6 +742,10 @@ func (e *Executor) AcquireArtifact(ctx context.Context, req ArtifactAcquireReque
 	}
 
 	state.mu.Lock()
+	if pinned, pinErr := state.resolvePinnedLocked(); pinErr == nil && e.isCustomBundleLockedByPinned(pinned) {
+		state.mu.Unlock()
+		return ArtifactOperationStatus{}, false, customBundlePairedUpgradeOnlyArtifactError()
+	}
 	if err := req.ValidateWithPolicy(state.cdnAddrPolicy); err != nil {
 		state.mu.Unlock()
 		return ArtifactOperationStatus{}, false, err
@@ -693,6 +759,10 @@ func (e *Executor) AcquireArtifact(ctx context.Context, req ArtifactAcquireReque
 	if err != nil {
 		state.mu.Unlock()
 		return ArtifactOperationStatus{}, false, err
+	}
+	if e.isCustomBundleLockedByPinned(pinned) {
+		state.mu.Unlock()
+		return ArtifactOperationStatus{}, false, customBundlePairedUpgradeOnlyArtifactError()
 	}
 	if state.inFlight {
 		state.mu.Unlock()
@@ -817,12 +887,19 @@ func (e *Executor) UploadArtifact(ctx context.Context, body io.Reader, contentLe
 	if e == nil || e.closed.Load() {
 		return ArtifactOperationStatus{}, &ArtifactError{Code: ArtifactCodeInstallFailed, Err: ErrPersistenceUnavailable}
 	}
+	if e.IsCustomBundlePairedUpgradeOnly() {
+		return ArtifactOperationStatus{}, customBundlePairedUpgradeOnlyArtifactError()
+	}
 	state, err := e.acquisitionState()
 	if err != nil {
 		return ArtifactOperationStatus{}, err
 	}
 
 	state.mu.Lock()
+	if pinned, pinErr := state.resolvePinnedLocked(); pinErr == nil && e.isCustomBundleLockedByPinned(pinned) {
+		state.mu.Unlock()
+		return ArtifactOperationStatus{}, customBundlePairedUpgradeOnlyArtifactError()
+	}
 	if !runtimeupdate.SupportedPlatform(state.goos, state.goarch) {
 		goos, goarch := state.goos, state.goarch
 		state.mu.Unlock()
@@ -832,6 +909,10 @@ func (e *Executor) UploadArtifact(ctx context.Context, body io.Reader, contentLe
 	if err != nil {
 		state.mu.Unlock()
 		return ArtifactOperationStatus{}, err
+	}
+	if e.isCustomBundleLockedByPinned(pinned) {
+		state.mu.Unlock()
+		return ArtifactOperationStatus{}, customBundlePairedUpgradeOnlyArtifactError()
 	}
 	if state.inFlight {
 		state.mu.Unlock()
@@ -1362,48 +1443,19 @@ func (e *Executor) finishBaselineSelectionLocked(state *artifactAcquisitionState
 	return nil
 }
 
-type pinnedArtifactManifest struct {
-	SchemaVersion       int         `json:"schemaVersion"`
-	Engine              string      `json:"engine"`
-	Version             string      `json:"version"`
-	ArtifactID          artifact.ID `json:"artifactId"`
-	SourceArchiveDigest string      `json:"sourceArchiveDigest,omitempty"`
-}
-
 func loadPinnedArtifactManifest(manifestPath string) (ArtifactPinnedStatus, error) {
-	if strings.TrimSpace(manifestPath) == "" {
-		return ArtifactPinnedStatus{}, artifact.ErrManifestUnavailable
-	}
-	file, err := os.Open(manifestPath)
+	parsed, err := artifact.LoadManifest(manifestPath)
 	if err != nil {
-		return ArtifactPinnedStatus{}, fmt.Errorf("%w: %v", artifact.ErrManifestUnavailable, err)
+		return ArtifactPinnedStatus{}, err
 	}
-	encoded, readErr := io.ReadAll(io.LimitReader(file, maxPinnedManifestBytes+1))
-	if err := errors.Join(readErr, file.Close()); err != nil {
-		return ArtifactPinnedStatus{}, fmt.Errorf("%w: %v", artifact.ErrManifestUnavailable, err)
-	}
-	if len(encoded) > maxPinnedManifestBytes {
-		return ArtifactPinnedStatus{}, fmt.Errorf("%w: exceeds %d bytes", artifact.ErrManifestInvalid, maxPinnedManifestBytes)
-	}
-	decoder := json.NewDecoder(bytes.NewReader(encoded))
-	decoder.DisallowUnknownFields()
-	var parsed pinnedArtifactManifest
-	if err := decoder.Decode(&parsed); err != nil {
-		return ArtifactPinnedStatus{}, fmt.Errorf("%w: %v", artifact.ErrManifestInvalid, err)
-	}
-	var trailing any
-	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return ArtifactPinnedStatus{}, fmt.Errorf("%w: multiple JSON values", artifact.ErrManifestInvalid)
-	}
-	if parsed.SchemaVersion != artifact.ManifestSchemaVersion ||
-		parsed.Engine != artifact.EngineCPA ||
-		runtimeupdate.ValidateVersion(parsed.Version) != nil ||
-		!parsed.ArtifactID.IsValid() {
+	if runtimeupdate.ValidateVersion(parsed.Version) != nil {
 		return ArtifactPinnedStatus{}, fmt.Errorf("%w: noncanonical manifest fields", artifact.ErrManifestInvalid)
 	}
 	return ArtifactPinnedStatus{
-		Version:    parsed.Version,
-		ArtifactID: parsed.ArtifactID,
+		Version:      parsed.Version,
+		ArtifactID:   parsed.ArtifactID,
+		SourceType:   parsed.SourceType,
+		SourceCommit: parsed.SourceCommit,
 	}, nil
 }
 

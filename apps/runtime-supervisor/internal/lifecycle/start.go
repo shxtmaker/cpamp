@@ -6,21 +6,22 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/artifact"
+	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/cpaprocess"
+	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/journal"
+	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/selection"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
-	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/artifact"
-	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/cpaprocess"
-	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/journal"
-	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/selection"
 )
 
 var (
-	ErrInvalidRequest         = errors.New("invalid lifecycle request")
-	ErrPersistenceUnavailable = errors.New("operation persistence unavailable")
-	ErrExecutionFailed        = errors.New("lifecycle execution failed")
+	ErrInvalidRequest                = errors.New("invalid lifecycle request")
+	ErrPersistenceUnavailable        = errors.New("operation persistence unavailable")
+	ErrExecutionFailed               = errors.New("lifecycle execution failed")
+	ErrCustomBundlePairedUpgradeOnly = errors.New("standalone official CPA updates are disabled in custom bundle mode; upgrade the paired bundle image instead")
 )
 
 // StartRequest optionally fences the selected executable identity. Execution
@@ -80,21 +81,23 @@ type process interface {
 // evidence, while updater staging has its own narrow gate and cpaprocess
 // remains the final ownership fence.
 type Executor struct {
-	mu                       sync.Mutex
-	authority                journal.Authority
-	journal                  operationJournal
-	process                  process
-	executable               string
-	artifact                 activeArtifactRefresher
-	updates                  updatePreparer
-	active                   selection.Descriptor
-	selections               activeSelectionStore
-	readiness                activationReadiness
-	activeSelectionAmbiguous bool
-	closed                   atomic.Bool
-	closeOnce                sync.Once
-	closeErr                 error
-	destination              *destination
+	mu                            sync.Mutex
+	authority                     journal.Authority
+	journal                       operationJournal
+	process                       process
+	executable                    string
+	artifact                      activeArtifactRefresher
+	updates                       updatePreparer
+	active                        selection.Descriptor
+	selections                    activeSelectionStore
+	readiness                     activationReadiness
+	activeSelectionAmbiguous      bool
+	customBundlePairedUpgradeOnly atomic.Bool
+	bundleFlavor                  string
+	closed                        atomic.Bool
+	closeOnce                     sync.Once
+	closeErr                      error
+	destination                   *destination
 
 	// Prepare staging is serialized independently from lifecycle/recovery
 	// execution. The admission mutex makes worker registration and shutdown a
@@ -149,6 +152,32 @@ func NewExecutor(authority journal.Authority, store operationJournal, child proc
 	executor.recoveryWorkers.Add(1)
 	go executor.observeConfirmedExits(child.ExitEvents())
 	return executor, nil
+}
+
+// SetCustomBundlePairedUpgradeOnly configures the anti-cross-source guard
+// that blocks standalone official-index CPA hot updates and artifact acquisition
+// in paired custom-bundle deployments.
+func (e *Executor) SetCustomBundlePairedUpgradeOnly(enabled bool, bundleFlavor string) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.bundleFlavor = strings.TrimSpace(bundleFlavor)
+	e.mu.Unlock()
+	e.customBundlePairedUpgradeOnly.Store(enabled)
+}
+
+// IsCustomBundlePairedUpgradeOnly reports whether standalone CPA updates are
+// disabled because this runtime belongs to a paired custom bundle.
+func (e *Executor) IsCustomBundlePairedUpgradeOnly() bool {
+	return e != nil && e.customBundlePairedUpgradeOnly.Load()
+}
+
+func (e *Executor) bundleFlavorLocked() string {
+	if e == nil {
+		return ""
+	}
+	return e.bundleFlavor
 }
 
 func (e *Executor) Start(ctx context.Context, request StartRequest) (journal.Operation, error) {

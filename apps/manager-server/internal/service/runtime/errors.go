@@ -28,6 +28,7 @@ const (
 	ProtocolErrorReleaseMetadataInvalid          ProtocolErrorCode = "release_metadata_invalid"
 	ProtocolErrorTargetStageUnavailable          ProtocolErrorCode = "target_stage_unavailable"
 	ProtocolErrorTargetStageCorrupt              ProtocolErrorCode = "target_stage_corrupt"
+	ProtocolErrorCustomBundlePairedUpgradeOnly   ProtocolErrorCode = "custom_bundle_paired_upgrade_only"
 	ProtocolErrorInternal                        ProtocolErrorCode = "internal_error"
 )
 

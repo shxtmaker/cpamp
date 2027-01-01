@@ -41,12 +41,13 @@ import (
 // reset, and fence state restoration after Trial Hold / startup write freeze exits.
 // On checksum or schema mismatch it stays read-only and never starts polling.
 type extSchemaLifecycle struct {
-	mu             sync.Mutex
-	db             *sql.DB
-	quotaRepo      *extquotarepo.Repository
-	onFenceRestore func(ctx context.Context) error
-	ready          bool
-	lastErr        error
+	mu                     sync.Mutex
+	db                     *sql.DB
+	quotaRepo              *extquotarepo.Repository
+	onFenceRestore         func(ctx context.Context) error
+	onStartupIntegrityHook func(ctx context.Context)
+	ready                  bool
+	lastErr                error
 }
 
 func (l *extSchemaLifecycle) EnsureReady(ctx context.Context) (bool, error) {
@@ -125,6 +126,11 @@ func (l *extSchemaLifecycle) EnsureReady(ctx context.Context) (bool, error) {
 			log.Printf("ext_cpa: fence state restore failed, keeping extensions read-only: %v", err)
 			return false, err
 		}
+	}
+
+	// Run startup custom-bundle integrity self-check before starting background workers.
+	if l.onStartupIntegrityHook != nil {
+		l.onStartupIntegrityHook(ctx)
 	}
 
 	l.lastErr = nil
@@ -349,6 +355,19 @@ func buildExtensionRouter(
 		onFenceRestore: func(ctx context.Context) error {
 			return restoreLocalFencesFromDB(ctx, authority, quotaRepo, quotaSvc.Outbox())
 		},
+		onStartupIntegrityHook: func(ctx context.Context) {
+			checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			snap, err := authority.Snapshot(checkCtx)
+			if err != nil {
+				return
+			}
+			if !snap.Writable && (snap.ReadOnlyReason == cpaext.ReasonCustomBundleBinaryMismatch ||
+				snap.ReadOnlyReason == cpaext.ReasonCustomBundleCapabilityMissing ||
+				snap.ReadOnlyReason == cpaext.ReasonCustomBundleIntegrityUnverified) {
+				log.Printf("ext_cpa: startup custom-bundle integrity self-check failed (%s); locking effective write mode to observe read-only", snap.ReadOnlyReason)
+			}
+		},
 	}
 
 	return &extmount.Router{
@@ -379,6 +398,23 @@ func resolveExtensionWritePolicy(cfg config.Config) cpaext.WritePolicy {
 	return cpaext.ParseWritePolicy(modeRaw, actionsRaw)
 }
 
+// buildCustomBundleIntegrityChecker constructs the live startup/runtime
+// integrity checker shared by Fresh and Upgrade managed entrypoints.
+func buildCustomBundleIntegrityChecker(
+	runtimeStatus func(ctx context.Context) (model.RuntimeObservedStatus, error),
+) cpaext.BundleIntegrityChecker {
+	return func(ctx context.Context, posture cpaext.PostureState, caps cpaext.CapabilitiesDTO, supported bool) cpaext.BundleIntegrityCheckResult {
+		return cpaext.EvaluateBundleIntegrity(ctx, cpaext.BundleIntegrityInput{
+			Mode:            posture.Mode,
+			EnvBundleFlavor: os.Getenv(cpaext.EnvBundleFlavor),
+			ManifestPath:    os.Getenv(cpaext.EnvCPAArtifactManifest),
+			RuntimeStatus:   runtimeStatus,
+			Supported:       supported,
+			Caps:            caps,
+		})
+	}
+}
+
 func (a *freshApplication) initExtensions(db *sql.DB, cfg config.Config) {
 	if a == nil || db == nil {
 		return
@@ -390,6 +426,12 @@ func (a *freshApplication) initExtensions(db *sql.DB, cfg config.Config) {
 		SchemaReadyCheck: func(ctx context.Context) (bool, error) {
 			return checkAllExtCPASchemasReady(ctx, db)
 		},
+		BundleIntegrityCheck: buildCustomBundleIntegrityChecker(func(checkCtx context.Context) (model.RuntimeObservedStatus, error) {
+			if a == nil || a.runtime == nil {
+				return model.RuntimeObservedStatus{}, errors.New("fresh embedded runtime client is unavailable")
+			}
+			return a.runtime.Status(checkCtx)
+		}),
 		ResolvePosture: func(ctx context.Context) (cpaext.PostureState, error) {
 			rec, err := a.store.Load(ctx)
 			if err != nil {
@@ -501,6 +543,12 @@ func (u *upgradeCanonicalServer) initExtensions(ctx context.Context, cfg config.
 		SchemaReadyCheck: func(ctx context.Context) (bool, error) {
 			return checkAllExtCPASchemasReady(ctx, sqlDB)
 		},
+		BundleIntegrityCheck: buildCustomBundleIntegrityChecker(func(checkCtx context.Context) (model.RuntimeObservedStatus, error) {
+			if u == nil || u.runtime == nil {
+				return model.RuntimeObservedStatus{}, errors.New("upgrade embedded runtime client is unavailable")
+			}
+			return u.runtime.Status(checkCtx)
+		}),
 		ResolvePosture: func(ctx context.Context) (cpaext.PostureState, error) {
 			op, err := u.loadCurrentOp(ctx)
 			if err != nil {

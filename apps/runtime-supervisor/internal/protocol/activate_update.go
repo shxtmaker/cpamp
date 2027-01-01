@@ -36,6 +36,10 @@ type activateUpdateRequest struct {
 }
 
 func (h *handler) submitActivateUpdate(w http.ResponseWriter, r *http.Request) {
+	if h.customBundlePairedUpgradeOnly {
+		writeError(w, http.StatusConflict, ErrorCodeCustomBundlePairedUpgradeOnly, CustomBundlePairedUpgradeOnlyMessage)
+		return
+	}
 	request, err := decodeActivateUpdateRequest(w, r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid activate-update request")

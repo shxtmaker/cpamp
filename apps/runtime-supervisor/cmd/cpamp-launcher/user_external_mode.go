@@ -467,6 +467,19 @@ func buildUserManagerEnv(cfg userExternalInstanceConfig, tokenFile string, inher
 	if inheritedListenFD >= 3 {
 		env = append(env, fmt.Sprintf("CPAMP_MANAGER_LISTEN_FD=%d", inheritedListenFD))
 	}
+	for _, key := range []string{
+		"CPAMP_BUNDLE_FLAVOR",
+		"CPAMP_CPA_ARTIFACT_MANIFEST",
+		"CPAMP_EXT_WRITE_MODE",
+		"CPAMP_EXT_ENABLED_ACTIONS",
+	} {
+		if v, ok := envMap[key]; ok {
+			trimmed := strings.TrimSpace(v)
+			if trimmed != "" || key == "CPAMP_EXT_ENABLED_ACTIONS" {
+				env = append(env, key+"="+trimmed)
+			}
+		}
+	}
 	return env
 }
 

@@ -603,6 +603,7 @@ func prepareNativeFilesystem(
 		RuntimeIdentity:         runtimeIdentity,
 		CPAExecutablePath:       plan.CPAExecutable,
 		CPAArtifactManifestPath: manifestPath,
+		BundleFlavor:            strings.TrimSpace(envMap["CPAMP_BUNDLE_FLAVOR"]),
 		RuntimeCPAAddr:          paths.RuntimeCPAAddr,
 		LauncherControlAddr:     paths.LauncherControlAddr,
 		BaseInstallRoot:         plan.Base.InstallRoot,

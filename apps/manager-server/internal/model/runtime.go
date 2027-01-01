@@ -113,13 +113,42 @@ func (id RuntimeArtifactID) IsValid() bool {
 	return true
 }
 
+const (
+	CPASourceTypeOfficial     = "official"
+	CPASourceTypeCustomPinned = "custom-pinned"
+	BundleFlavorFullCustom    = "full-custom"
+)
+
+func validCPASourceType(value string) bool {
+	switch value {
+	case "", CPASourceTypeOfficial, CPASourceTypeCustomPinned:
+		return true
+	default:
+		return false
+	}
+}
+
+func validCPASourceCommit(commit string) bool {
+	if len(commit) != 40 {
+		return false
+	}
+	for _, character := range commit {
+		if (character < '0' || character > '9') && (character < 'a' || character > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // ActiveGatewayArtifact is the exact executable identity observed by the
 // Embedded Supervisor. Version is trusted display metadata only; ArtifactID is
 // the future update-fencing authority.
 type ActiveGatewayArtifact struct {
-	Engine     string
-	ArtifactID RuntimeArtifactID
-	Version    string
+	Engine       string
+	ArtifactID   RuntimeArtifactID
+	Version      string
+	SourceType   string
+	SourceCommit string
 }
 
 func (a ActiveGatewayArtifact) Validate() error {
@@ -131,6 +160,12 @@ func (a ActiveGatewayArtifact) Validate() error {
 	}
 	if a.Version != strings.TrimSpace(a.Version) {
 		return errors.New("active Gateway artifact version must not contain surrounding whitespace")
+	}
+	if !validCPASourceType(a.SourceType) {
+		return fmt.Errorf("unsupported active Gateway artifact source type %q", a.SourceType)
+	}
+	if a.SourceCommit != "" && !validCPASourceCommit(a.SourceCommit) {
+		return fmt.Errorf("invalid active Gateway artifact source commit %q", a.SourceCommit)
 	}
 	return nil
 }
@@ -193,14 +228,27 @@ func (c RuntimeCapabilities) Supports(capability RuntimeCapability) bool {
 // owned desired configuration, including RuntimeMode, intentionally lives
 // outside this model.
 type RuntimeObservedStatus struct {
-	Identity              RuntimeIdentity
-	Generation            RuntimeGeneration
-	ProtocolVersion       RuntimeProtocolVersion
-	State                 RuntimeState
-	CPAObservedVersion    CPAObservedVersion
-	ActiveGatewayArtifact *ActiveGatewayArtifact
-	Capabilities          RuntimeCapabilities
-	Recovery              *RuntimeRecoveryObservation
+	Identity                RuntimeIdentity
+	Generation              RuntimeGeneration
+	ProtocolVersion         RuntimeProtocolVersion
+	State                   RuntimeState
+	CPAObservedVersion      CPAObservedVersion
+	ActiveGatewayArtifact   *ActiveGatewayArtifact
+	PinnedGatewayArtifactID RuntimeArtifactID
+	PinnedGatewayVersion    string
+	SourceType              string
+	SourceCommit            string
+	BundleFlavor            string
+	Capabilities            RuntimeCapabilities
+	Recovery                *RuntimeRecoveryObservation
+}
+
+// IsCustomBundle reports whether the Runtime Supervisor declared a paired
+// custom bundle via bundle flavor or custom-pinned source type.
+func (s RuntimeObservedStatus) IsCustomBundle() bool {
+	return strings.TrimSpace(s.BundleFlavor) == BundleFlavorFullCustom ||
+		s.SourceType == CPASourceTypeCustomPinned ||
+		(s.ActiveGatewayArtifact != nil && s.ActiveGatewayArtifact.SourceType == CPASourceTypeCustomPinned)
 }
 
 type RuntimeOperationType string
@@ -543,6 +591,18 @@ func (s RuntimeObservedStatus) Validate() error {
 		}
 	} else if hasProtocol && s.CPAObservedVersion != "" {
 		return errors.New("Embedded CPA observed version requires trusted active Gateway artifact observation")
+	}
+	if s.PinnedGatewayArtifactID != "" && !s.PinnedGatewayArtifactID.IsValid() {
+		return fmt.Errorf("invalid pinned Gateway artifact ID %q", s.PinnedGatewayArtifactID)
+	}
+	if s.PinnedGatewayVersion != strings.TrimSpace(s.PinnedGatewayVersion) {
+		return errors.New("pinned Gateway artifact version must not contain surrounding whitespace")
+	}
+	if !validCPASourceType(s.SourceType) {
+		return fmt.Errorf("unsupported runtime source type %q", s.SourceType)
+	}
+	if s.SourceCommit != "" && !validCPASourceCommit(s.SourceCommit) {
+		return fmt.Errorf("invalid runtime source commit %q", s.SourceCommit)
 	}
 	for _, capability := range s.Capabilities {
 		if strings.TrimSpace(string(capability)) == "" {

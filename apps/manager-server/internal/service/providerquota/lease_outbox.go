@@ -793,11 +793,18 @@ func (w *LeaseOutboxWorker) CleanupStalePendingPuts(ctx context.Context, serverI
 		return 0, nil
 	}
 	nowMS := w.nowFunc().UTC().UnixMilli()
+	var cancelledCount int64
+	if w3Ready, w3Err := w.repo.Wave3SchemaReady(ctx); w3Err == nil && w3Ready {
+		qCount, qErr := w.repo.QuarantineLegacyUnguardedOutboxPuts(ctx, serverID, nowMS)
+		if qErr != nil {
+			return 0, qErr
+		}
+		cancelledCount += qCount
+	}
 	puts, err := w.repo.ListPendingOutboxPuts(ctx, serverID)
 	if err != nil {
-		return 0, err
+		return cancelledCount, err
 	}
-	var cancelledCount int64
 	for _, item := range puts {
 		if ctx.Err() != nil {
 			return cancelledCount, ctx.Err()
@@ -1302,6 +1309,10 @@ func (w *LeaseOutboxWorker) DispatchNow(ctx context.Context, serverID, currentBo
 	}
 
 	listNowMS := w.nowFunc().UTC().UnixMilli()
+	// V29: Quarantine legacy pre-Wave-3 pending PUTs without delivery guards
+	// before claiming so they are never auto-replayed; legacy DELETEs remain
+	// pending for explicit standalone reconciliation.
+	_, _ = w.repo.QuarantineLegacyUnguardedOutboxPuts(ctx, serverID, listNowMS)
 	claimTTL := w.claimTTL
 	if claimTTL <= 0 {
 		claimTTL = defaultDeliveryClaimTTL

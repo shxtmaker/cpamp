@@ -28,19 +28,20 @@ const (
 )
 
 const (
-	ArtifactCodeInvalidRequest        = "invalid_request"
-	ArtifactCodeUnauthorized          = "unauthorized"
-	ArtifactCodeUnsupportedPlatform   = "unsupported_platform"
-	ArtifactCodeAcquisitionInProgress = "acquisition_in_progress"
-	ArtifactCodeArtifactConflict      = "artifact_conflict"
-	ArtifactCodeArtifactAlreadyActive = "artifact_already_active"
-	ArtifactCodeArchiveTooLarge       = "archive_too_large"
-	ArtifactCodeArchiveInvalid        = "archive_invalid"
-	ArtifactCodeArtifactMismatch      = "artifact_mismatch"
-	ArtifactCodeSourceUnreachable     = "source_unreachable"
-	ArtifactCodeDownloadFailed        = "download_failed"
-	ArtifactCodeInstallFailed         = "install_failed"
-	ArtifactCodeRecoveryRequired      = "recovery_required"
+	ArtifactCodeInvalidRequest                = "invalid_request"
+	ArtifactCodeUnauthorized                  = "unauthorized"
+	ArtifactCodeUnsupportedPlatform           = "unsupported_platform"
+	ArtifactCodeAcquisitionInProgress         = "acquisition_in_progress"
+	ArtifactCodeArtifactConflict              = "artifact_conflict"
+	ArtifactCodeArtifactAlreadyActive         = "artifact_already_active"
+	ArtifactCodeArchiveTooLarge               = "archive_too_large"
+	ArtifactCodeArchiveInvalid                = "archive_invalid"
+	ArtifactCodeArtifactMismatch              = "artifact_mismatch"
+	ArtifactCodeSourceUnreachable             = "source_unreachable"
+	ArtifactCodeDownloadFailed                = "download_failed"
+	ArtifactCodeInstallFailed                 = "install_failed"
+	ArtifactCodeRecoveryRequired              = "recovery_required"
+	ArtifactCodeCustomBundlePairedUpgradeOnly = "custom_bundle_paired_upgrade_only"
 )
 
 // KnownArtifactErrorStatus returns the canonical HTTP status for a Supervisor
@@ -54,7 +55,8 @@ func KnownArtifactErrorStatus(code string) (int, bool) {
 	case ArtifactCodeUnsupportedPlatform,
 		ArtifactCodeAcquisitionInProgress,
 		ArtifactCodeArtifactConflict,
-		ArtifactCodeArtifactAlreadyActive:
+		ArtifactCodeArtifactAlreadyActive,
+		ArtifactCodeCustomBundlePairedUpgradeOnly:
 		return http.StatusConflict, true
 	case ArtifactCodeArchiveTooLarge:
 		return http.StatusRequestEntityTooLarge, true
@@ -89,8 +91,10 @@ func ArtifactErrorCode(err error) (string, int, bool) {
 }
 
 type ArtifactPinned struct {
-	Version    string `json:"version"`
-	ArtifactID string `json:"artifactId"`
+	Version      string `json:"version"`
+	ArtifactID   string `json:"artifactId"`
+	SourceType   string `json:"sourceType,omitempty"`
+	SourceCommit string `json:"sourceCommit,omitempty"`
 }
 
 func (p ArtifactPinned) Validate() error {
@@ -158,6 +162,8 @@ type ArtifactStatus struct {
 	BundledAvailable         bool               `json:"bundledAvailable,omitempty"`
 	AdoptBaselineAvailable   bool               `json:"adoptBaselineAvailable,omitempty"`
 	BaselineUpgradeAvailable bool               `json:"baselineUpgradeAvailable,omitempty"`
+	BundleFlavor             string             `json:"bundleFlavor,omitempty"`
+	PairedUpgradeOnly        bool               `json:"pairedUpgradeOnly,omitempty"`
 }
 
 func (s ArtifactStatus) Validate() error {
@@ -231,7 +237,8 @@ type ArtifactAcquisitionOptions struct {
 }
 
 type artifactErrorEnvelope struct {
-	Code string `json:"code"`
+	Code   string `json:"code"`
+	Reason string `json:"reason,omitempty"`
 }
 
 // ArtifactClient communicates with the Runtime Supervisor's artifact

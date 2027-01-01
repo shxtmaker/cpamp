@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/artifact"
 	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/cpaprocess"
 	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/protocol"
 	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/readiness"
@@ -44,6 +45,7 @@ type config struct {
 	journalPath          string
 	cpaExecutable        string
 	cpaArtifactManifest  string
+	bundleFlavor         string
 	cpaAddr              string
 	cpaListenLoopback    bool
 	cpaIdentity          *cpaprocess.ChildIdentity
@@ -117,6 +119,10 @@ func loadConfig(getenv func(string) string, nextGeneration generationSource) (co
 	journalPath := strings.TrimSpace(getenv("CPAMP_RUNTIME_JOURNAL_PATH"))
 	executable := strings.TrimSpace(getenv("CPAMP_CPA_EXECUTABLE"))
 	artifactManifest := strings.TrimSpace(getenv("CPAMP_CPA_ARTIFACT_MANIFEST"))
+	bundleFlavor := strings.TrimSpace(getenv(artifact.BundleFlavorEnv))
+	if strings.ContainsRune(bundleFlavor, '\x00') {
+		return config{}, errors.New("CPAMP_BUNDLE_FLAVOR must not contain NUL")
+	}
 	if err := validateLifecycleConfig(journalPath, executable, artifactManifest); err != nil {
 		return config{}, err
 	}
@@ -156,6 +162,7 @@ func loadConfig(getenv func(string) string, nextGeneration generationSource) (co
 		journalPath:          journalPath,
 		cpaExecutable:        executable,
 		cpaArtifactManifest:  artifactManifest,
+		bundleFlavor:         bundleFlavor,
 		cpaAddr:              cpaAddr,
 		cpaListenLoopback:    cpaListenLoopback,
 		cpaIdentity:          cpaIdentity,

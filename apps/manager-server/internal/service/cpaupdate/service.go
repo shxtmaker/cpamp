@@ -14,18 +14,20 @@ import (
 	"unicode/utf8"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaext"
 	runtimeservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/runtime"
 )
 
 const (
-	discoverySchemaVersion       = 1
-	releaseMetadataSchemaVersion = 1
-	discoveryCooldown            = 5 * time.Second
-	discoveryFreshness           = 7 * time.Hour
-	discoverySaveTimeout         = 5 * time.Second
-	maxPersistedErrorBytes       = 512
-	maxAppliedActivationReceipts = 64
-	legacyUnsupportedCPAMajorMsg = "CPA hot updates require a v8 release"
+	discoverySchemaVersion            = 1
+	releaseMetadataSchemaVersion      = 1
+	discoveryCooldown                 = 5 * time.Second
+	discoveryFreshness                = 7 * time.Hour
+	discoverySaveTimeout              = 5 * time.Second
+	maxPersistedErrorBytes            = 512
+	maxAppliedActivationReceipts      = 64
+	legacyUnsupportedCPAMajorMsg      = "CPA hot updates require a v8 release"
+	CodeCustomBundlePairedUpgradeOnly = "custom_bundle_paired_upgrade_only"
 )
 
 type Store interface {
@@ -65,6 +67,7 @@ const (
 	releaseMetadataSave
 	releaseMetadataClear
 )
+
 type StatusState string
 
 const (
@@ -80,6 +83,7 @@ const (
 type Status struct {
 	Mode              model.RuntimeMode `json:"mode"`
 	State             StatusState       `json:"state"`
+	Reason            string            `json:"reason,omitempty"`
 	CurrentVersion    string            `json:"current_version,omitempty"`
 	ActiveArtifactID  string            `json:"active_artifact_id,omitempty"`
 	TargetVersion     string            `json:"target_version,omitempty"`
@@ -116,6 +120,8 @@ type Service struct {
 	mode                   model.RuntimeMode
 	modeResolver           func() model.RuntimeMode
 	isProductComplete      func(context.Context) (bool, error)
+	customBundleDetector   func() bool
+	observedCustomBundle   bool
 	source                 stableReleaseSource
 	now                    func() time.Time
 	loaded                 bool
@@ -148,6 +154,32 @@ func (s *Service) WithModeResolver(resolve func() model.RuntimeMode) *Service {
 func (s *Service) WithProductCompleteProbe(probe func(context.Context) (bool, error)) *Service {
 	s.isProductComplete = probe
 	return s
+}
+
+// WithCustomBundleDetector configures an explicit predicate identifying paired
+// custom bundle deployments where standalone official CPA updates are disabled.
+func (s *Service) WithCustomBundleDetector(detector func() bool) *Service {
+	s.customBundleDetector = detector
+	return s
+}
+
+func (s *Service) isCustomBundleStatic() bool {
+	if s != nil && s.customBundleDetector != nil && s.customBundleDetector() {
+		return true
+	}
+	return cpaext.IsCustomBundleFromEnv()
+}
+
+func (s *Service) isObservedCustomBundle() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.observedCustomBundle
+}
+
+func (s *Service) setObservedCustomBundle(v bool) {
+	s.mu.Lock()
+	s.observedCustomBundle = v
+	s.mu.Unlock()
 }
 
 // WithArtifactClient adds Supervisor baseline support to Embedded installations.
@@ -199,7 +231,8 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 func (s *Service) Check(ctx context.Context) (Status, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.currentMode().IsValid() {
+	mode := s.currentMode()
+	if !mode.IsValid() {
 		return Status{}, errors.New("CPA update Runtime mode is invalid")
 	}
 	if err := s.load(ctx); err != nil {
@@ -207,6 +240,24 @@ func (s *Service) Check(ctx context.Context) (Status, error) {
 	}
 	if err := ctx.Err(); err != nil {
 		return Status{}, err
+	}
+	var (
+		hasObserved bool
+		observed    model.RuntimeObservedStatus
+		obsErr      error
+	)
+	if mode == model.RuntimeModeEmbedded {
+		if s.isCustomBundleStatic() || s.observedCustomBundle {
+			return s.project(ctx)
+		}
+		if s.runtime != nil {
+			observed, obsErr = s.runtime.Status(ctx)
+			hasObserved = true
+			if obsErr == nil && observed.IsCustomBundle() {
+				s.observedCustomBundle = true
+				return s.projectWithObserved(ctx, mode, observed)
+			}
+		}
 	}
 	if err := s.checkDiscovery(ctx); err != nil {
 		log.Printf("CPA update discovery persistence failed: %v", err)
@@ -216,6 +267,12 @@ func (s *Service) Check(ctx context.Context) (Status, error) {
 	// Runtime for an HTTP request that has already gone away.
 	if err := ctx.Err(); err != nil {
 		return Status{}, err
+	}
+	if hasObserved {
+		if obsErr != nil {
+			return Status{}, fmt.Errorf("observe CPA Runtime for update status: %w", obsErr)
+		}
+		return s.projectWithObserved(ctx, mode, observed)
 	}
 	return s.project(ctx)
 }
@@ -514,6 +571,38 @@ func (s *Service) project(ctx context.Context) (Status, error) {
 	observed, err := s.runtime.Status(ctx)
 	if err != nil {
 		return Status{}, fmt.Errorf("observe CPA Runtime for update status: %w", err)
+	}
+	return s.projectWithObserved(ctx, mode, observed)
+}
+
+func (s *Service) projectWithObserved(ctx context.Context, mode model.RuntimeMode, observed model.RuntimeObservedStatus) (Status, error) {
+	s.observedCustomBundle = observed.IsCustomBundle()
+	if mode != model.RuntimeModeExternal && (s.isCustomBundleStatic() || observed.IsCustomBundle()) {
+		if err := observed.Validate(); err != nil {
+			return Status{}, fmt.Errorf("validate CPA Runtime update observation: %w", err)
+		}
+		status := Status{
+			Mode:              mode,
+			State:             StateUnsupported,
+			Reason:            CodeCustomBundlePairedUpgradeOnly,
+			LastError:         CodeCustomBundlePairedUpgradeOnly,
+			PrepareSupported:  false,
+			ActivateSupported: false,
+			Actionable:        false,
+		}
+		if observed.ActiveGatewayArtifact != nil {
+			status.CurrentVersion = observed.ActiveGatewayArtifact.Version
+			status.ActiveArtifactID = string(observed.ActiveGatewayArtifact.ArtifactID)
+		}
+		if s.artifact != nil {
+			if current, err := s.artifact.Status(ctx); err == nil {
+				baseline := projectBaseline(current)
+				baseline.AdoptBaselineAvailable = false
+				baseline.BaselineUpgradeAvailable = false
+				status.Baseline = &baseline
+			}
+		}
+		return status, nil
 	}
 	// The runtime observation is independent of discovery persistence. Hide
 	// the entire undurable recommendation while leaving status and retry usable.

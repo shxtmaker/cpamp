@@ -52,6 +52,10 @@ type prepareUpdateRequest struct {
 }
 
 func (h *handler) submitPrepareUpdate(w http.ResponseWriter, r *http.Request) {
+	if h.customBundlePairedUpgradeOnly {
+		writeError(w, http.StatusConflict, ErrorCodeCustomBundlePairedUpgradeOnly, CustomBundlePairedUpgradeOnlyMessage)
+		return
+	}
 	request, err := decodePrepareUpdateRequest(w, r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid prepare-update request")
@@ -83,6 +87,10 @@ func (h *handler) submitPrepareUpdate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) submitPrepareUpdateUpload(w http.ResponseWriter, r *http.Request) {
+	if h.customBundlePairedUpgradeOnly {
+		writeError(w, http.StatusConflict, ErrorCodeCustomBundlePairedUpgradeOnly, CustomBundlePairedUpgradeOnlyMessage)
+		return
+	}
 	if !validPrepareUploadContentType(r.Header.Values("Content-Type")) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid prepare-update upload request")
 		return

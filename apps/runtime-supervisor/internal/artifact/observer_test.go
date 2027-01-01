@@ -3,6 +3,7 @@ package artifact
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -171,4 +172,193 @@ func writeFile(t *testing.T, path string, bytes []byte) {
 	if err := os.WriteFile(path, bytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestManifestAndObserverCustomPinnedAndOfficialBackwardCompat(t *testing.T) {
+	const validCommit = "eee60bb774b69958a2d3c0aa85ee7980350849fa"
+	const customRepo = "https://github.com/shxtmaker/CLIProxyAPI"
+
+	t.Run("official 4-field manifest omits optional custom fields", func(t *testing.T) {
+		dir := t.TempDir()
+		exePath := filepath.Join(dir, "cli-proxy-api")
+		manifestPath := filepath.Join(dir, "cpa-artifact.json")
+		raw := []byte("official-cpa-binary-bytes")
+		writeExecutable(t, exePath, raw)
+		id := artifactID(raw)
+		writeManifest(t, manifestPath, "8.1.29", id)
+
+		parsed, err := LoadManifest(manifestPath)
+		if err != nil {
+			t.Fatalf("LoadManifest(official 4-field) error = %v", err)
+		}
+		if parsed.IsCustomPinned() || parsed.SourceType != "" || parsed.SourceCommit != "" || parsed.Version != "8.1.29" || parsed.ArtifactID != id {
+			t.Fatalf("parsed official manifest = %+v", parsed)
+		}
+
+		observer := NewObserver(exePath, manifestPath)
+		if err := observer.Refresh(); err != nil {
+			t.Fatalf("Refresh() error = %v", err)
+		}
+		obs := observer.Observation()
+		if obs == nil || obs.Version != "8.1.29" || obs.SourceType != "" || obs.SourceCommit != "" {
+			t.Fatalf("official observation = %+v", obs)
+		}
+		encoded, err := json.Marshal(obs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantJSON := fmt.Sprintf(`{"engine":"cpa","artifactId":%q,"version":"8.1.29"}`, id)
+		if string(encoded) != wantJSON {
+			t.Fatalf("official observation JSON = %s, want %s", encoded, wantJSON)
+		}
+	})
+
+	t.Run("explicit official sourceType manifest", func(t *testing.T) {
+		dir := t.TempDir()
+		exePath := filepath.Join(dir, "cli-proxy-api")
+		manifestPath := filepath.Join(dir, "cpa-artifact.json")
+		raw := []byte("official-explicit-cpa")
+		writeExecutable(t, exePath, raw)
+		id := artifactID(raw)
+		writeFile(t, manifestPath, []byte(fmt.Sprintf(
+			`{"schemaVersion":1,"engine":"cpa","version":"8.1.29","artifactId":%q,"sourceType":"official"}`, id,
+		)))
+
+		observer := NewObserver(exePath, manifestPath)
+		if err := observer.Refresh(); err != nil {
+			t.Fatalf("Refresh() error = %v", err)
+		}
+		obs := observer.Observation()
+		if obs == nil || obs.SourceType != SourceTypeOfficial || obs.SourceCommit != "" || obs.Version != "8.1.29" {
+			t.Fatalf("explicit official observation = %+v", obs)
+		}
+	})
+
+	t.Run("full Dockerfile custom-pinned manifest populates SourceType and SourceCommit", func(t *testing.T) {
+		dir := t.TempDir()
+		exePath := filepath.Join(dir, "cli-proxy-api")
+		manifestPath := filepath.Join(dir, "cpa-artifact.json")
+		raw := []byte("custom-pinned-cpa-binary")
+		writeExecutable(t, exePath, raw)
+		id := artifactID(raw)
+		writeFile(t, manifestPath, []byte(fmt.Sprintf(
+			`{"schemaVersion":1,"engine":"cpa","version":"8.1.29-custom.eee60bb774b6","artifactId":%q,"sourceType":"custom-pinned","sourceRepo":%q,"sourceCommit":%q,"requiredCapabilities":["lease_guard_v1","diagnostic_binding_v1","group_binding_guard_v1"]}`,
+			id, customRepo, validCommit,
+		)))
+
+		parsed, err := LoadManifest(manifestPath)
+		if err != nil {
+			t.Fatalf("LoadManifest(custom-pinned) error = %v", err)
+		}
+		if !parsed.IsCustomPinned() || parsed.SourceType != SourceTypeCustomPinned ||
+			parsed.SourceRepo != customRepo || parsed.SourceCommit != validCommit ||
+			len(parsed.RequiredCapabilities) != 3 {
+			t.Fatalf("parsed custom manifest = %+v", parsed)
+		}
+
+		observer := NewObserver(exePath, manifestPath)
+		if err := observer.Refresh(); err != nil {
+			t.Fatalf("Refresh() error = %v", err)
+		}
+		obs := observer.Observation()
+		if obs == nil || obs.ArtifactID != id || obs.Version != "8.1.29-custom.eee60bb774b6" ||
+			obs.SourceType != SourceTypeCustomPinned || obs.SourceCommit != validCommit {
+			t.Fatalf("custom observation = %+v", obs)
+		}
+		if err := obs.Validate(); err != nil {
+			t.Fatalf("custom observation Validate() error = %v", err)
+		}
+	})
+
+	t.Run("custom-pinned digest mismatch withholds metadata and preserves exact digest", func(t *testing.T) {
+		dir := t.TempDir()
+		exePath := filepath.Join(dir, "cli-proxy-api")
+		manifestPath := filepath.Join(dir, "cpa-artifact.json")
+		raw := []byte("stale-binary-on-disk")
+		writeExecutable(t, exePath, raw)
+		actualID := artifactID(raw)
+		pinnedID := ID("sha256:" + strings.Repeat("b", 64))
+		writeFile(t, manifestPath, []byte(fmt.Sprintf(
+			`{"schemaVersion":1,"engine":"cpa","version":"8.1.29-custom.eee60bb774b6","artifactId":%q,"sourceType":"custom-pinned","sourceCommit":%q}`,
+			pinnedID, validCommit,
+		)))
+
+		observer := NewObserver(exePath, manifestPath)
+		err := observer.Refresh()
+		if !errors.Is(err, ErrManifestMismatch) {
+			t.Fatalf("Refresh() error = %v, want ErrManifestMismatch", err)
+		}
+		obs := observer.Observation()
+		if obs == nil || obs.ArtifactID != actualID || obs.Version != "" || obs.SourceType != "" || obs.SourceCommit != "" {
+			t.Fatalf("mismatched observation = %+v, want actual digest %q with empty metadata", obs, actualID)
+		}
+	})
+
+	t.Run("invalid custom metadata fails closed", func(t *testing.T) {
+		dir := t.TempDir()
+		exePath := filepath.Join(dir, "cli-proxy-api")
+		raw := []byte("binary-for-negative-cases")
+		writeExecutable(t, exePath, raw)
+		id := artifactID(raw)
+
+		cases := []struct {
+			name    string
+			payload string
+		}{
+			{
+				name:    "unsupported sourceType",
+				payload: fmt.Sprintf(`{"schemaVersion":1,"engine":"cpa","version":"8.1.29","artifactId":%q,"sourceType":"local-unpinned-cpa"}`, id),
+			},
+			{
+				name:    "uppercase sourceType",
+				payload: fmt.Sprintf(`{"schemaVersion":1,"engine":"cpa","version":"8.1.29","artifactId":%q,"sourceType":"CUSTOM-PINNED"}`, id),
+			},
+			{
+				name:    "short sourceCommit",
+				payload: fmt.Sprintf(`{"schemaVersion":1,"engine":"cpa","version":"8.1.29","artifactId":%q,"sourceType":"custom-pinned","sourceCommit":"eee60bb"}`, id),
+			},
+			{
+				name:    "uppercase sourceCommit",
+				payload: fmt.Sprintf(`{"schemaVersion":1,"engine":"cpa","version":"8.1.29","artifactId":%q,"sourceType":"custom-pinned","sourceCommit":%q}`, id, strings.ToUpper(validCommit)),
+			},
+			{
+				name:    "non-hex sourceCommit",
+				payload: fmt.Sprintf(`{"schemaVersion":1,"engine":"cpa","version":"8.1.29","artifactId":%q,"sourceType":"custom-pinned","sourceCommit":%q}`, id, strings.Repeat("z", 40)),
+			},
+			{
+				name:    "custom-pinned impersonating official repo",
+				payload: fmt.Sprintf(`{"schemaVersion":1,"engine":"cpa","version":"8.1.29","artifactId":%q,"sourceType":"custom-pinned","sourceRepo":"https://github.com/router-for-me/CLIProxyAPI","sourceCommit":%q}`, id, validCommit),
+			},
+			{
+				name:    "non-https sourceRepo",
+				payload: fmt.Sprintf(`{"schemaVersion":1,"engine":"cpa","version":"8.1.29","artifactId":%q,"sourceType":"custom-pinned","sourceRepo":"http://github.com/shxtmaker/CLIProxyAPI","sourceCommit":%q}`, id, validCommit),
+			},
+			{
+				name:    "empty requiredCapabilities element",
+				payload: fmt.Sprintf(`{"schemaVersion":1,"engine":"cpa","version":"8.1.29","artifactId":%q,"sourceType":"custom-pinned","requiredCapabilities":["lease_guard_v1",""]}`, id),
+			},
+			{
+				name:    "unknown extra field still rejected",
+				payload: fmt.Sprintf(`{"schemaVersion":1,"engine":"cpa","version":"8.1.29","artifactId":%q,"sourceType":"custom-pinned","extraField":"nope"}`, id),
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				manifestPath := filepath.Join(t.TempDir(), "cpa-artifact.json")
+				writeFile(t, manifestPath, []byte(tc.payload))
+				if _, err := LoadManifest(manifestPath); !errors.Is(err, ErrManifestInvalid) {
+					t.Fatalf("LoadManifest(%s) error = %v, want ErrManifestInvalid", tc.name, err)
+				}
+				observer := NewObserver(exePath, manifestPath)
+				if err := observer.Refresh(); !errors.Is(err, ErrManifestInvalid) {
+					t.Fatalf("Refresh(%s) error = %v, want ErrManifestInvalid", tc.name, err)
+				}
+				obs := observer.Observation()
+				if obs == nil || obs.ArtifactID != id || obs.Version != "" || obs.SourceType != "" || obs.SourceCommit != "" {
+					t.Fatalf("failed manifest observation = %+v", obs)
+				}
+			})
+		}
+	})
 }

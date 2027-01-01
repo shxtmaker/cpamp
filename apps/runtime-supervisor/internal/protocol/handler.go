@@ -20,30 +20,35 @@ import (
 )
 
 const (
-	Version                    = "v1"
-	ArtifactObservationHeader  = "X-CPAMP-Runtime-Features"
-	ArtifactObservationFeature = "active-gateway-artifact-v1"
-	handshakePath              = "/v1/runtime/handshake"
-	statusPath                 = "/v1/runtime/status"
+	Version                                = "v1"
+	ArtifactObservationHeader              = "X-CPAMP-Runtime-Features"
+	ArtifactObservationFeature             = "active-gateway-artifact-v1"
+	ErrorCodeCustomBundlePairedUpgradeOnly = lifecycle.ArtifactCodeCustomBundlePairedUpgradeOnly
+	CustomBundlePairedUpgradeOnlyMessage   = lifecycle.CustomBundlePairedUpgradeOnlyReason
+	handshakePath                          = "/v1/runtime/handshake"
+	statusPath                             = "/v1/runtime/status"
 )
 
 type Config struct {
-	RuntimeIdentity        string
-	RuntimeGeneration      uint64
-	Token                  string
-	Start                  StartExecutor
-	Stop                   StopExecutor
-	Restart                RestartExecutor
-	PrepareUpdate          PrepareUpdateExecutor
-	PrepareUpdateUpload    PrepareUpdateUploadExecutor
-	ActivateUpdate         ActivateUpdateExecutor
-	ObserveUpdate          UpdateOperationObserver
-	ObservePrepareProgress PrepareProgressObserver
-	Status                 StatusObserver
-	Recovery               RecoveryStatusObserver
-	Artifact               ArtifactStatusObserver
-	ActivationStatus       ActivationStatusObserver
-	Destination            DestinationExecutor
+	RuntimeIdentity               string
+	RuntimeGeneration             uint64
+	Token                         string
+	Start                         StartExecutor
+	Stop                          StopExecutor
+	Restart                       RestartExecutor
+	PrepareUpdate                 PrepareUpdateExecutor
+	PrepareUpdateUpload           PrepareUpdateUploadExecutor
+	ActivateUpdate                ActivateUpdateExecutor
+	ObserveUpdate                 UpdateOperationObserver
+	ObservePrepareProgress        PrepareProgressObserver
+	Status                        StatusObserver
+	Recovery                      RecoveryStatusObserver
+	Artifact                      ArtifactStatusObserver
+	ActivationStatus              ActivationStatusObserver
+	Destination                   DestinationExecutor
+	CustomBundlePairedUpgradeOnly bool
+	BundleFlavor                  string
+	PinnedArtifact                *artifact.Manifest
 }
 
 // StatusObserver supplies read-only availability facts after authentication.
@@ -69,22 +74,25 @@ type ActivationStatusObserver interface {
 }
 
 type handler struct {
-	runtimeIdentity         string
-	runtimeGeneration       uint64
-	tokenDigest             [sha256.Size]byte
-	start                   StartExecutor
-	stop                    StopExecutor
-	restart                 RestartExecutor
-	prepareUpdate           PrepareUpdateExecutor
-	prepareUpdateUpload     PrepareUpdateUploadExecutor
-	activateUpdate          ActivateUpdateExecutor
-	updateOperationObserver UpdateOperationObserver
-	prepareProgressObserver PrepareProgressObserver
-	status                  StatusObserver
-	recovery                RecoveryStatusObserver
-	artifact                ArtifactStatusObserver
-	activationStatus        ActivationStatusObserver
-	destination             DestinationExecutor
+	runtimeIdentity               string
+	runtimeGeneration             uint64
+	tokenDigest                   [sha256.Size]byte
+	start                         StartExecutor
+	stop                          StopExecutor
+	restart                       RestartExecutor
+	prepareUpdate                 PrepareUpdateExecutor
+	prepareUpdateUpload           PrepareUpdateUploadExecutor
+	activateUpdate                ActivateUpdateExecutor
+	updateOperationObserver       UpdateOperationObserver
+	prepareProgressObserver       PrepareProgressObserver
+	status                        StatusObserver
+	recovery                      RecoveryStatusObserver
+	artifact                      ArtifactStatusObserver
+	activationStatus              ActivationStatusObserver
+	destination                   DestinationExecutor
+	customBundlePairedUpgradeOnly bool
+	bundleFlavor                  string
+	pinnedArtifact                *artifact.Manifest
 }
 
 type handshakeResponse struct {
@@ -95,14 +103,19 @@ type handshakeResponse struct {
 }
 
 type statusResponse struct {
-	ProtocolVersion       string                `json:"protocolVersion"`
-	RuntimeIdentity       string                `json:"runtimeIdentity"`
-	RuntimeGeneration     uint64                `json:"runtimeGeneration"`
-	State                 string                `json:"state"`
-	CPAObservedVersion    string                `json:"cpaObservedVersion"`
-	ActiveGatewayArtifact *artifact.Observation `json:"activeGatewayArtifact,omitempty"`
-	Capabilities          []string              `json:"capabilities"`
-	Recovery              *recoveryResponse     `json:"recovery,omitempty"`
+	ProtocolVersion         string                `json:"protocolVersion"`
+	RuntimeIdentity         string                `json:"runtimeIdentity"`
+	RuntimeGeneration       uint64                `json:"runtimeGeneration"`
+	State                   string                `json:"state"`
+	CPAObservedVersion      string                `json:"cpaObservedVersion"`
+	ActiveGatewayArtifact   *artifact.Observation `json:"activeGatewayArtifact,omitempty"`
+	PinnedGatewayArtifactID artifact.ID           `json:"pinnedGatewayArtifactId,omitempty"`
+	PinnedGatewayVersion    string                `json:"pinnedGatewayVersion,omitempty"`
+	SourceType              string                `json:"sourceType,omitempty"`
+	SourceCommit            string                `json:"sourceCommit,omitempty"`
+	BundleFlavor            string                `json:"bundleFlavor,omitempty"`
+	Capabilities            []string              `json:"capabilities"`
+	Recovery                *recoveryResponse     `json:"recovery,omitempty"`
 }
 
 type recoveryResponse struct {
@@ -133,23 +146,34 @@ func NewHandler(config Config) (http.Handler, error) {
 	if strings.IndexFunc(config.Token, unicode.IsSpace) >= 0 {
 		return nil, errors.New("runtime token must not contain whitespace")
 	}
+	var pinnedCopy *artifact.Manifest
+	if config.PinnedArtifact != nil {
+		copied := *config.PinnedArtifact
+		if len(config.PinnedArtifact.RequiredCapabilities) > 0 {
+			copied.RequiredCapabilities = append([]string(nil), config.PinnedArtifact.RequiredCapabilities...)
+		}
+		pinnedCopy = &copied
+	}
 	return &handler{
-		runtimeIdentity:         identity,
-		runtimeGeneration:       config.RuntimeGeneration,
-		tokenDigest:             sha256.Sum256([]byte(config.Token)),
-		start:                   config.Start,
-		stop:                    config.Stop,
-		restart:                 config.Restart,
-		prepareUpdate:           config.PrepareUpdate,
-		prepareUpdateUpload:     config.PrepareUpdateUpload,
-		activateUpdate:          config.ActivateUpdate,
-		updateOperationObserver: config.ObserveUpdate,
-		prepareProgressObserver: config.ObservePrepareProgress,
-		status:                  config.Status,
-		recovery:                config.Recovery,
-		artifact:                config.Artifact,
-		activationStatus:        config.ActivationStatus,
-		destination:             config.Destination,
+		runtimeIdentity:               identity,
+		runtimeGeneration:             config.RuntimeGeneration,
+		tokenDigest:                   sha256.Sum256([]byte(config.Token)),
+		start:                         config.Start,
+		stop:                          config.Stop,
+		restart:                       config.Restart,
+		prepareUpdate:                 config.PrepareUpdate,
+		prepareUpdateUpload:           config.PrepareUpdateUpload,
+		activateUpdate:                config.ActivateUpdate,
+		updateOperationObserver:       config.ObserveUpdate,
+		prepareProgressObserver:       config.ObservePrepareProgress,
+		status:                        config.Status,
+		recovery:                      config.Recovery,
+		artifact:                      config.Artifact,
+		activationStatus:              config.ActivationStatus,
+		destination:                   config.Destination,
+		customBundlePairedUpgradeOnly: config.CustomBundlePairedUpgradeOnly,
+		bundleFlavor:                  strings.TrimSpace(config.BundleFlavor),
+		pinnedArtifact:                pinnedCopy,
 	}, nil
 }
 
@@ -255,15 +279,35 @@ func (h *handler) serveStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var pinnedArtifactID artifact.ID
+	var pinnedVersion string
+	var sourceType string
+	var sourceCommit string
+	var bundleFlavor string
+	if wantArtifact && (h.customBundlePairedUpgradeOnly || h.bundleFlavor != "" || (h.pinnedArtifact != nil && h.pinnedArtifact.SourceType != "")) {
+		bundleFlavor = h.bundleFlavor
+		if h.pinnedArtifact != nil {
+			pinnedArtifactID = h.pinnedArtifact.ArtifactID
+			pinnedVersion = h.pinnedArtifact.Version
+			sourceType = h.pinnedArtifact.SourceType
+			sourceCommit = h.pinnedArtifact.SourceCommit
+		}
+	}
+
 	writeJSON(w, http.StatusOK, statusResponse{
-		ProtocolVersion:       Version,
-		RuntimeIdentity:       h.runtimeIdentity,
-		RuntimeGeneration:     h.runtimeGeneration,
-		State:                 string(state),
-		CPAObservedVersion:    observedVersion,
-		ActiveGatewayArtifact: activeArtifact,
-		Capabilities:          h.capabilities(),
-		Recovery:              recovery,
+		ProtocolVersion:         Version,
+		RuntimeIdentity:         h.runtimeIdentity,
+		RuntimeGeneration:       h.runtimeGeneration,
+		State:                   string(state),
+		CPAObservedVersion:      observedVersion,
+		ActiveGatewayArtifact:   activeArtifact,
+		PinnedGatewayArtifactID: pinnedArtifactID,
+		PinnedGatewayVersion:    pinnedVersion,
+		SourceType:              sourceType,
+		SourceCommit:            sourceCommit,
+		BundleFlavor:            bundleFlavor,
+		Capabilities:            h.capabilities(),
+		Recovery:                recovery,
 	})
 }
 
@@ -408,10 +452,10 @@ func (h *handler) capabilities() []string {
 	if h.restart != nil {
 		capabilities = append(capabilities, CapabilityRestart)
 	}
-	if h.prepareUpdate != nil {
+	if h.prepareUpdate != nil && !h.customBundlePairedUpgradeOnly {
 		capabilities = append(capabilities, CapabilityPrepareUpdate)
 	}
-	if h.activateUpdate != nil {
+	if h.activateUpdate != nil && !h.customBundlePairedUpgradeOnly {
 		capabilities = append(capabilities, CapabilityActivateUpdate)
 	}
 	if h.updateOperationObserver != nil {

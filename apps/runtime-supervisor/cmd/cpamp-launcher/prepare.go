@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/artifact"
+	runtimeupdate "github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/update"
 	"golang.org/x/sys/unix"
 	"gopkg.in/yaml.v3"
 )
@@ -128,6 +129,7 @@ type PrepareConfig struct {
 	RuntimeIdentity         string
 	CPAExecutablePath       string
 	CPAArtifactManifestPath string
+	BundleFlavor            string
 	RuntimeCPAAddr          string
 	manifestFromEnv         bool
 	LauncherControlAddr     string
@@ -171,6 +173,7 @@ type PreparedRuntime struct {
 	RuntimeIdentity         string
 	CPAExecutablePath       string
 	CPAArtifactManifestPath string
+	BundleFlavor            string
 	RuntimeCPAAddr          string
 	LauncherControlAddr     string
 	BaseVersion             string
@@ -182,6 +185,7 @@ type PreparedRuntime struct {
 	SupervisorGOMEMLIMIT    string
 	CPAGOMEMLIMIT           string
 }
+
 // SupervisorEnv returns the environment variables required by cpamp-runtime-supervisor.
 func (p *PreparedRuntime) SupervisorEnv() []string {
 	env := []string{
@@ -193,6 +197,9 @@ func (p *PreparedRuntime) SupervisorEnv() []string {
 		"CPAMP_CPA_ARTIFACT_MANIFEST=" + p.CPAArtifactManifestPath,
 		"CPAMP_RUNTIME_CPA_ADDR=" + p.RuntimeCPAAddr,
 		"CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK=1",
+	}
+	if flavor := strings.TrimSpace(p.BundleFlavor); flavor != "" {
+		env = append(env, artifact.BundleFlavorEnv+"="+flavor)
 	}
 	if p.CPAUID > 0 && p.CPAGID > 0 {
 		env = append(env,
@@ -245,6 +252,7 @@ func PrepareConfigFromEnv() PrepareConfig {
 		RuntimeIdentity:         envOrDefault("CPAMP_RUNTIME_IDENTITY", DefaultRuntimeIdentity),
 		CPAExecutablePath:       envOrDefault("CPAMP_CPA_EXECUTABLE", DefaultCPAExecutablePath),
 		CPAArtifactManifestPath: envOrDefault("CPAMP_CPA_ARTIFACT_MANIFEST", DefaultCPAArtifactManifestPath),
+		BundleFlavor:            strings.TrimSpace(os.Getenv(artifact.BundleFlavorEnv)),
 		RuntimeCPAAddr:          envOrDefault("CPAMP_RUNTIME_CPA_ADDR", DefaultRuntimeCPAAddr),
 		manifestFromEnv:         os.Getenv("CPAMP_CPA_ARTIFACT_MANIFEST") != "",
 		ExpectedStorageID:       os.Getenv("CPAMP_STORAGE_ID"),
@@ -439,6 +447,7 @@ func prepareContext(ctx context.Context, cfg PrepareConfig, sys System) (*Prepar
 		RuntimeIdentity:         cfg.RuntimeIdentity,
 		CPAExecutablePath:       cfg.CPAExecutablePath,
 		CPAArtifactManifestPath: cfg.CPAArtifactManifestPath,
+		BundleFlavor:            strings.TrimSpace(cfg.BundleFlavor),
 		RuntimeCPAAddr:          cfg.RuntimeCPAAddr,
 		LauncherControlAddr:     cfg.LauncherControlAddr,
 		BaseVersion:             cfg.BaseVersion,
@@ -621,14 +630,6 @@ func computeBootstrapIdentity(seedBytes []byte) string {
 	return BootstrapIdentityPrefix + hex.EncodeToString(digest[:])
 }
 
-type artifactManifest struct {
-	SchemaVersion       int         `json:"schemaVersion"`
-	Engine              string      `json:"engine"`
-	Version             string      `json:"version"`
-	ArtifactID          artifact.ID `json:"artifactId"`
-	SourceArchiveDigest string      `json:"sourceArchiveDigest,omitempty"`
-}
-
 func shouldEnforceV8Bootstrap(manifestPath string, sys System) (bool, error) {
 	if strings.TrimSpace(manifestPath) == "" {
 		return false, fmt.Errorf("%w: manifest path is empty", artifact.ErrManifestUnavailable)
@@ -637,23 +638,9 @@ func shouldEnforceV8Bootstrap(manifestPath string, sys System) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("failed to read CPA artifact manifest %s: %w", manifestPath, err)
 	}
-	var m artifactManifest
-	dec := json.NewDecoder(bytes.NewReader(manifestBytes))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&m); err != nil {
+	m, err := artifact.ParseManifest(manifestBytes)
+	if err != nil {
 		return false, fmt.Errorf("failed to parse CPA artifact manifest %s: %w", manifestPath, err)
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return false, fmt.Errorf("failed to parse CPA artifact manifest %s: %w: manifest must contain one JSON value", manifestPath, artifact.ErrManifestInvalid)
-	}
-	obs := artifact.Observation{
-		Engine:     m.Engine,
-		ArtifactID: m.ArtifactID,
-		Version:    m.Version,
-	}
-	if m.SchemaVersion != artifact.ManifestSchemaVersion || m.Version == "" || obs.Validate() != nil {
-		return false, fmt.Errorf("invalid CPA artifact manifest %s: %w", manifestPath, artifact.ErrManifestInvalid)
 	}
 	major, ok := parseCanonicalSemverMajor(m.Version)
 	if !ok {
@@ -663,14 +650,14 @@ func shouldEnforceV8Bootstrap(manifestPath string, sys System) (bool, error) {
 }
 
 func parseCanonicalSemverMajor(version string) (int, bool) {
-	parts := strings.Split(version, ".")
-	if len(parts) != 3 {
+	if runtimeupdate.ValidateVersion(version) != nil {
 		return 0, false
 	}
-	for _, part := range parts {
-		if !isDecimalDigits(part) {
-			return 0, false
-		}
+	core, _, _ := strings.Cut(version, "+")
+	core, _, _ = strings.Cut(core, "-")
+	parts := strings.Split(core, ".")
+	if len(parts) != 3 {
+		return 0, false
 	}
 	major, err := strconv.Atoi(parts[0])
 	if err != nil || major <= 0 {
@@ -1202,7 +1189,6 @@ func ensureRealDirectory(dir string, sys System) error {
 	}
 	return nil
 }
-
 
 func prepareRuntimeToken(tokenFile, explicitToken string, sys System) (string, error) {
 	runtimeToken, err := checkRuntimeToken(tokenFile, explicitToken, sys)

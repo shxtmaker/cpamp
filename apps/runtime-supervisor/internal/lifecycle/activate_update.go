@@ -280,6 +280,9 @@ func (e *Executor) refreshExpectedActiveArtifactLocked(expected artifact.ID) err
 // ActivateUpdate performs one bounded A -> candidate B transaction while the
 // shared lifecycle gate excludes Start/Stop/Restart/automatic recovery.
 func (e *Executor) ActivateUpdate(ctx context.Context, request ActivateUpdateRequest) (journal.Operation, error) {
+	if e.IsCustomBundlePairedUpgradeOnly() {
+		return journal.Operation{}, ErrCustomBundlePairedUpgradeOnly
+	}
 	if err := request.Validate(); err != nil {
 		return journal.Operation{}, err
 	}

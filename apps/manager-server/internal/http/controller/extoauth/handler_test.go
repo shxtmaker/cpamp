@@ -125,3 +125,185 @@ func TestHandler_ProxyBindsClientSessionAndConnectionEpochWithoutV0Fallback(t *t
 		t.Fatalf("unsupported CPA status = %d, want 501", w.Code)
 	}
 }
+
+func TestStage6_V28_SanitizesUpstreamErrorSecretsAndPreservesDeviceChallenge(t *testing.T) {
+	const (
+		markerAuthCode = "SYNTH_AUTH_CODE_7711"
+		markerCookie   = "SYNTH_COOKIE_SESSION_8822"
+		markerProxy    = "SYNTH_PROXY_PASS_9933"
+		markerPAT      = "pat_SYNTH_TOKEN_4455"
+		markerNested   = "SYNTH_NESTED_SECRET_6677"
+	)
+
+	allMarkers := []string{
+		markerAuthCode,
+		markerCookie,
+		markerProxy,
+		markerPAT,
+		markerNested,
+		"SYNTH_",
+	}
+
+	t.Run("non-2xx CPA error bodies and ManagementStatusError redact all synthetic markers", func(t *testing.T) {
+		errorCases := []struct {
+			name         string
+			subpath      string
+			method       string
+			reqBody      string
+			cpaStatus    int
+			cpaBody      string
+			cpaReqID     string
+			viaStatusErr bool
+			wantCode     string
+		}{
+			{
+				name:      "callback_auth_code_and_cookie_in_400",
+				subpath:   "oauth/sessions/sess-1/callback",
+				method:    http.MethodPost,
+				reqBody:   `{"callback_url":"http://localhost/cb?code=x"}`,
+				cpaStatus: http.StatusBadRequest,
+				cpaBody:   `{"error":"invalid_grant","message":"code=` + markerAuthCode + ` Cookie: sid=` + markerCookie + `"}`,
+				cpaReqID:  "req-v28-oauth-1",
+				wantCode:  "invalid_grant",
+			},
+			{
+				name:      "import_proxy_creds_and_pat_in_502",
+				subpath:   "oauth/import",
+				method:    http.MethodPost,
+				reqBody:   `{"provider":"qoder-cn","mode":"pat","token":"x"}`,
+				cpaStatus: http.StatusBadGateway,
+				cpaBody:   `{"error":"` + markerPAT + `","message":"dial http://u:` + markerProxy + `@proxy.internal:3128 failed"}`,
+				cpaReqID:  "req-v28-oauth-2",
+				wantCode:  "cpa_oauth_error",
+			},
+			{
+				name:      "nested_json_upstream_error_in_500",
+				subpath:   "oauth/sessions",
+				method:    http.MethodPost,
+				reqBody:   `{"provider":"qoder-cn","flow":"device"}`,
+				cpaStatus: http.StatusInternalServerError,
+				cpaBody:   `{"error":{"code":"upstream_failed","message":"nested=` + markerNested + ` Cookie: a=` + markerCookie + `"}}`,
+				cpaReqID:  "req-v28-oauth-3",
+				wantCode:  "upstream_failed",
+			},
+			{
+				name:         "outer_401_management_status_error",
+				subpath:      "oauth/sessions",
+				method:       http.MethodPost,
+				reqBody:      `{"provider":"qoder-cn","flow":"device"}`,
+				cpaStatus:    http.StatusUnauthorized,
+				cpaBody:      `{"error":"unauthorized","message":"Bearer ` + markerPAT + ` proxy=http://u:` + markerProxy + `@h"}`,
+				cpaReqID:     "req-v28-oauth-4",
+				viaStatusErr: true,
+				wantCode:     "unauthorized",
+			},
+		}
+
+		for _, tc := range errorCases {
+			t.Run(tc.name, func(t *testing.T) {
+				hdr := http.Header{}
+				hdr.Set("X-Request-ID", tc.cpaReqID)
+				auth := &stubAuthority{
+					writable: true,
+					snap: cpaext.AuthoritySnapshot{
+						Mode:              cpaext.ModeManaged,
+						ConnectionEpoch:   3,
+						ServerID:          "srv-v28-oauth",
+						IdentityPersisted: true,
+						BootID:            "boot-v28-oauth",
+						Supported:         true,
+						Writable:          true,
+						Capabilities: cpaext.CapabilitiesDTO{
+							Capabilities: []string{cpaext.CapOAuthExtensionsV1},
+						},
+					},
+				}
+				if tc.viaStatusErr {
+					auth.doErr = cpaext.NewManagementStatusError("/v8/management/extensions/oauth/sessions", tc.cpaStatus, http.StatusText(tc.cpaStatus), hdr, []byte(tc.cpaBody))
+				} else {
+					auth.resp = cpaext.ManagementResponse{
+						StatusCode: tc.cpaStatus,
+						Headers:    hdr,
+						Body:       []byte(tc.cpaBody),
+					}
+				}
+
+				router := &extmount.Router{OAuthHandler: NewHandler(auth)}
+				req := httptest.NewRequest(tc.method, "/api/v2/extensions/"+tc.subpath, strings.NewReader(tc.reqBody))
+				req.Header.Set(cpaext.HeaderClientSession, "tab-v28")
+				rec := httptest.NewRecorder()
+				router.ServeSubpath(rec, req, tc.subpath, true)
+
+				if rec.Code != tc.cpaStatus {
+					t.Fatalf("status = %d, want %d; body=%s", rec.Code, tc.cpaStatus, rec.Body.String())
+				}
+				rawOut := rec.Body.String()
+				for _, m := range allMarkers {
+					if strings.Contains(rawOut, m) {
+						t.Fatalf("HTTP error response leaked synthetic marker %q: %s", m, rawOut)
+					}
+				}
+				var parsed map[string]any
+				if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+					t.Fatalf("decode sanitized error JSON: %v", err)
+				}
+				if parsed["code"] != tc.wantCode || parsed["request_id"] != tc.cpaReqID {
+					t.Fatalf("sanitized projection = %#v, want code=%q request_id=%q", parsed, tc.wantCode, tc.cpaReqID)
+				}
+			})
+		}
+	})
+
+	t.Run("2xx device authorization challenge preserves required challenge fields", func(t *testing.T) {
+		challengeBody := `{
+			"session_id": "sess-dev-1",
+			"provider": "qwencode",
+			"flow": "device",
+			"status": "pending",
+			"user_code": "ABCD-EFGH",
+			"verification_uri": "https://example.invalid/device",
+			"verification_uri_complete": "https://example.invalid/device?user_code=ABCD-EFGH",
+			"poll_interval_sec": 5,
+			"expires_at_ms": 1798768900000
+		}`
+		auth := &stubAuthority{
+			writable: true,
+			snap: cpaext.AuthoritySnapshot{
+				Mode:              cpaext.ModeManaged,
+				ConnectionEpoch:   3,
+				ServerID:          "srv-v28-oauth",
+				IdentityPersisted: true,
+				BootID:            "boot-v28-oauth",
+				Supported:         true,
+				Writable:          true,
+				Capabilities: cpaext.CapabilitiesDTO{
+					Capabilities: []string{cpaext.CapOAuthExtensionsV1},
+				},
+			},
+			resp: cpaext.ManagementResponse{
+				StatusCode: http.StatusCreated,
+				Body:       []byte(challengeBody),
+			},
+		}
+
+		router := &extmount.Router{OAuthHandler: NewHandler(auth)}
+		req := httptest.NewRequest(http.MethodPost, "/api/v2/extensions/oauth/sessions", strings.NewReader(`{"provider":"qwencode","flow":"device"}`))
+		req.Header.Set(cpaext.HeaderClientSession, "tab-dev")
+		rec := httptest.NewRecorder()
+		router.ServeSubpath(rec, req, "oauth/sessions", true)
+
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("device challenge status = %d, want 201; body=%s", rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode device challenge: %v", err)
+		}
+		if out["session_id"] != "sess-dev-1" ||
+			out["user_code"] != "ABCD-EFGH" ||
+			out["verification_uri"] != "https://example.invalid/device" ||
+			out["verification_uri_complete"] != "https://example.invalid/device?user_code=ABCD-EFGH" {
+			t.Fatalf("device challenge fields lost: %#v", out)
+		}
+	})
+}

@@ -4,8 +4,8 @@ package main
 
 import "context"
 
-
 var prepareRuntimeContext = prepareContext
+
 // supervisorPreparation reuses the complete preparation path before every
 // Supervisor start. Pin the established layout and token across attempts;
 // journal, selection and finalized artifact trust remain Supervisor checks.
@@ -24,6 +24,7 @@ func supervisorPreparationWithReaper(prepared *PreparedRuntime, env map[string]s
 		RuntimeCPAAddr:          prepared.RuntimeCPAAddr,
 		CPAExecutablePath:       prepared.CPAExecutablePath,
 		CPAArtifactManifestPath: prepared.CPAArtifactManifestPath,
+		BundleFlavor:            prepared.BundleFlavor,
 		ExpectedStorageID:       prepared.ExpectedStorageID,
 		ReapChildren:            reapChildren,
 	}

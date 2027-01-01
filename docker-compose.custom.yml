@@ -1,0 +1,39 @@
+# Paired custom full-custom bundle Compose configuration (digest-pinned).
+# Default docker-compose.yml remains untouched and bound to official CPAMP images.
+#
+# Supply an exact digest-pinned custom image reference produced by the trusted
+# full-custom release pipeline (never :latest or official seakee/cpamp):
+#   CPAMP_CUSTOM_IMAGE=ghcr.io/shxtmaker/cpamp-custom:v2.0.2-custom@sha256:<64-hex> \
+#     docker compose -f docker-compose.custom.yml up -d
+services:
+  cpamp:
+    image: '${CPAMP_CUSTOM_IMAGE:?Set CPAMP_CUSTOM_IMAGE to a digest-pinned full-custom image (<repo>:<tag>@sha256:<64-hex>)}'
+    restart: unless-stopped
+    stop_grace_period: 150s
+    ports:
+      - '${CPAMP_PUBLIC_PORT:-18317}:18317'
+    environment:
+      CPAMP_BUNDLE_FLAVOR: 'full-custom'
+      # Fail-closed extension write gate: start in observe mode and enable
+      # guarded actions explicitly only after startup identity/capability verification.
+      CPAMP_EXT_WRITE_MODE: '${CPAMP_EXT_WRITE_MODE:-observe}'
+      CPAMP_EXT_ENABLED_ACTIONS: '${CPAMP_EXT_ENABLED_ACTIONS:-}'
+      CPAMP_PUBLIC_ORIGIN: '${CPAMP_PUBLIC_ORIGIN:-}'
+      CPAMP_DRAIN_TIMEOUT: '${CPAMP_DRAIN_TIMEOUT:-90s}'
+      USAGE_COLLECTOR_MODE: 'auto'
+      USAGE_RESP_QUEUE: 'usage'
+      USAGE_RESP_POP_SIDE: 'right'
+      USAGE_BATCH_SIZE: '100'
+      USAGE_POLL_INTERVAL_MS: '500'
+      USAGE_QUERY_LIMIT: '50000'
+      USAGE_CORS_ORIGINS: '*'
+    volumes:
+      - cpamp-custom-data:/data
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://127.0.0.1:18317/health']
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  cpamp-custom-data:

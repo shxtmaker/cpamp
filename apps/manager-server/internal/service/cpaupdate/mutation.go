@@ -100,6 +100,9 @@ type MutationError struct {
 }
 
 func (e *MutationError) Error() string {
+	if e != nil && e.Code == CodeCustomBundlePairedUpgradeOnly {
+		return "standalone official CPA updates are disabled in custom bundle mode; upgrade the paired bundle image instead"
+	}
 	switch e.Kind {
 	case MutationErrorInvalid:
 		return "invalid CPA update mutation request"
@@ -182,9 +185,18 @@ func (s *Service) mutate(ctx context.Context, phase MutationPhase, request Mutat
 	if err := s.requireEmbeddedProductComplete(ctx); err != nil {
 		return MutationResult{}, err
 	}
+	if s.isCustomBundleStatic() || s.isObservedCustomBundle() {
+		return MutationResult{}, newMutationError(MutationErrorConflict, CodeCustomBundlePairedUpgradeOnly)
+	}
 	state, now, err := s.discoverySnapshot(ctx)
 	if err != nil {
 		return MutationResult{}, err
+	}
+	if state.TargetVersion == "" && state.LastAttemptAt.IsZero() && s.runtime != nil {
+		if peeked, peekErr := s.runtime.Status(ctx); peekErr == nil && peeked.IsCustomBundle() {
+			s.setObservedCustomBundle(true)
+			return MutationResult{}, newMutationError(MutationErrorConflict, CodeCustomBundlePairedUpgradeOnly)
+		}
 	}
 	if state.TargetVersion == "" || state.LastSuccessAt.IsZero() || state.LastError != "" || discoveryIsStale(state, now) {
 		return MutationResult{}, newMutationError(MutationErrorConflict, "recommendation_not_fresh")
@@ -199,6 +211,10 @@ func (s *Service) mutate(ctx context.Context, phase MutationPhase, request Mutat
 	observed, err := s.runtime.Status(ctx)
 	if err != nil {
 		return MutationResult{}, newMutationError(MutationErrorUnavailable, "runtime_observation_unavailable")
+	}
+	s.setObservedCustomBundle(observed.IsCustomBundle())
+	if observed.IsCustomBundle() {
+		return MutationResult{}, newMutationError(MutationErrorConflict, CodeCustomBundlePairedUpgradeOnly)
 	}
 	if err := observed.Validate(); err != nil {
 		return MutationResult{}, newMutationError(MutationErrorUnavailable, "runtime_observation_invalid")
@@ -546,7 +562,8 @@ func mutationRuntimeError(err error) (MutationResult, error) {
 		runtimeservice.ProtocolErrorTargetStageUnavailable,
 		runtimeservice.ProtocolErrorUnsupportedOperation,
 		runtimeservice.ProtocolErrorUnsupportedStagingPlatform,
-		runtimeservice.ProtocolErrorTargetStageCorrupt:
+		runtimeservice.ProtocolErrorTargetStageCorrupt,
+		runtimeservice.ProtocolErrorCustomBundlePairedUpgradeOnly:
 		return MutationResult{}, newMutationError(MutationErrorConflict, string(code))
 	case runtimeservice.ProtocolErrorReleaseMetadataInvalid:
 		return MutationResult{}, newMutationError(MutationErrorExecution, string(code))

@@ -1847,3 +1847,149 @@ func (r *Repository) AckDelivery(ctx context.Context, req AckDeliveryRequest) (A
 	})
 	return out, err
 }
+
+// QuarantineLegacyUnguardedOutboxPuts marks pre-Wave-3 pending PUT outbox rows
+// that have no corresponding ext_cpa_delivery_guards row as cancelled and
+// expires their active local slot rows inside one IMMEDIATE transaction so
+// unguarded legacy PUTs are NEVER auto-replayed after Wave 3 migration (V29).
+// Pending legacy DELETE rows without delivery guards are left untouched for
+// standalone reconciliation (ListLegacyUnguardedPendingDeletes).
+func (r *Repository) QuarantineLegacyUnguardedOutboxPuts(ctx context.Context, serverID string, nowMS int64) (int64, error) {
+	if err := r.guardWave3Write(ctx); err != nil {
+		return 0, err
+	}
+	if nowMS == 0 {
+		nowMS = nowMillis()
+	}
+	trimmed := strings.TrimSpace(serverID)
+
+	var quarantined int64
+	err := r.withImmediateTx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
+		var (
+			q    strings.Builder
+			args []any
+		)
+		q.WriteString(`SELECT o.server_id, o.boot_id, o.slot_id, o.writer_epoch, o.revision
+			FROM ext_cpa_lease_outbox o
+			WHERE o.status = ? AND o.op = ?
+			  AND NOT EXISTS (
+			    SELECT 1 FROM ext_cpa_delivery_guards g
+			    WHERE g.server_id = o.server_id
+			      AND g.boot_id = o.boot_id
+			      AND g.slot_id = o.slot_id
+			      AND g.writer_epoch = o.writer_epoch
+			      AND g.revision = o.revision
+			  )`)
+		args = append(args, OutboxStatusPending, OutboxOpPut)
+		if trimmed != "" {
+			q.WriteString(` AND o.server_id = ?`)
+			args = append(args, trimmed)
+		}
+
+		rows, qErr := conn.QueryContext(txCtx, q.String(), args...)
+		if qErr != nil {
+			return qErr
+		}
+		type legacyKey struct {
+			serverID, bootID, slotID string
+			writerEpoch, revision    int64
+		}
+		var keys []legacyKey
+		for rows.Next() {
+			var k legacyKey
+			if sErr := rows.Scan(&k.serverID, &k.bootID, &k.slotID, &k.writerEpoch, &k.revision); sErr != nil {
+				_ = rows.Close()
+				return sErr
+			}
+			keys = append(keys, k)
+		}
+		if rErr := rows.Err(); rErr != nil {
+			_ = rows.Close()
+			return rErr
+		}
+		_ = rows.Close()
+
+		for _, k := range keys {
+			res, uErr := conn.ExecContext(txCtx,
+				`UPDATE ext_cpa_lease_outbox
+				 SET status = ?, last_error = 'legacy_unguarded_put_quarantined', next_retry_at_ms = 0, updated_at_ms = ?
+				 WHERE server_id = ? AND boot_id = ? AND slot_id = ? AND writer_epoch = ? AND revision = ?
+				   AND status = ? AND op = ?`,
+				OutboxStatusCancelled, nowMS,
+				k.serverID, k.bootID, k.slotID, k.writerEpoch, k.revision,
+				OutboxStatusPending, OutboxOpPut,
+			)
+			if uErr != nil {
+				return uErr
+			}
+			if affected, aErr := res.RowsAffected(); aErr == nil && affected > 0 {
+				quarantined += affected
+				if _, sErr := conn.ExecContext(txCtx,
+					`UPDATE ext_cpa_lease_slots
+					 SET desired_state = ?, lease_expires_at_ms = 0, suppressed = 0, suppressed_reason = '', updated_at_ms = ?
+					 WHERE server_id = ? AND slot_id = ? AND boot_id = ? AND writer_epoch = ? AND max_revision = ? AND desired_state = ?`,
+					LeaseStateExpired, nowMS,
+					k.serverID, k.slotID, k.bootID, k.writerEpoch, k.revision, LeaseStateActive,
+				); sErr != nil {
+					return sErr
+				}
+			}
+		}
+		return nil
+	})
+	return quarantined, err
+}
+
+// ListLegacyUnguardedPendingDeletes returns pending pre-Wave-3 DELETE outbox
+// rows that have no ext_cpa_delivery_guards row so callers can reconcile them
+// explicitly without auto-replaying stale unprotected PUTs (V29).
+func (r *Repository) ListLegacyUnguardedPendingDeletes(ctx context.Context, serverID string) ([]LeaseOutboxRecord, error) {
+	if err := r.guardWave3Read(ctx); err != nil {
+		return nil, err
+	}
+	var (
+		q    strings.Builder
+		args []any
+	)
+	q.WriteString(`SELECT o.server_id, o.boot_id, o.slot_id, o.writer_epoch, o.revision,
+		o.op, o.payload_json, o.status, o.attempts, o.last_error,
+		o.next_retry_at_ms, o.acked_at_ms, o.updated_at_ms
+		FROM ext_cpa_lease_outbox o
+		WHERE o.status = ? AND o.op = ?
+		  AND NOT EXISTS (
+		    SELECT 1 FROM ext_cpa_delivery_guards g
+		    WHERE g.server_id = o.server_id
+		      AND g.boot_id = o.boot_id
+		      AND g.slot_id = o.slot_id
+		      AND g.writer_epoch = o.writer_epoch
+		      AND g.revision = o.revision
+		  )`)
+	args = append(args, OutboxStatusPending, OutboxOpDelete)
+	if trimmed := strings.TrimSpace(serverID); trimmed != "" {
+		q.WriteString(` AND o.server_id = ?`)
+		args = append(args, trimmed)
+	}
+	q.WriteString(` ORDER BY o.server_id ASC, o.writer_epoch ASC, o.revision ASC`)
+
+	rows, err := r.db.QueryContext(ctx, q.String(), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []LeaseOutboxRecord
+	for rows.Next() {
+		var rec LeaseOutboxRecord
+		var ep, rev int64
+		if sErr := rows.Scan(
+			&rec.ServerID, &rec.BootID, &rec.SlotID, &ep, &rev,
+			&rec.Op, &rec.PayloadJSON, &rec.Status, &rec.Attempts, &rec.LastError,
+			&rec.NextRetryAtMS, &rec.AckedAtMS, &rec.UpdatedAtMS,
+		); sErr != nil {
+			return nil, sErr
+		}
+		rec.WriterEpoch = uint64(max(0, ep))
+		rec.Revision = uint64(max(0, rev))
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
