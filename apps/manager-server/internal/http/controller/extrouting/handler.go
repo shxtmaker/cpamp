@@ -100,7 +100,8 @@ func (h *Handler) handlePutGroupPolicy(w http.ResponseWriter, r *http.Request, c
 		writeDecodeError(w, err)
 		return
 	}
-	res, err := h.service.SaveGroupPolicy(r.Context(), clientSession, r.Header.Get("If-Match"), req)
+	ifMatchHeader := strings.Join(r.Header.Values("If-Match"), ", ")
+	res, err := h.service.SaveGroupPolicy(r.Context(), clientSession, ifMatchHeader, req)
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -117,7 +118,8 @@ func (h *Handler) handlePreview(w http.ResponseWriter, r *http.Request, clientSe
 		writeDecodeError(w, err)
 		return
 	}
-	res, err := h.service.Preview(r.Context(), clientSession, req)
+	ifMatchHeader := strings.Join(r.Header.Values("If-Match"), ", ")
+	res, err := h.service.PreviewWithIfMatch(r.Context(), clientSession, ifMatchHeader, req)
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -176,6 +178,14 @@ func writeDecodeError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusRequestEntityTooLarge, "request_body_too_large", err.Error(), nil)
 		return
 	}
+	if errors.Is(err, svc.ErrUnsafeIntegerPrecondition) {
+		writeError(w, http.StatusBadRequest, "unsafe_integer_precondition", err.Error(), nil)
+		return
+	}
+	if errors.Is(err, svc.ErrInvalidPrecondition) {
+		writeError(w, http.StatusBadRequest, "invalid_precondition", err.Error(), nil)
+		return
+	}
 	writeError(w, http.StatusBadRequest, "invalid_json", err.Error(), nil)
 }
 
@@ -186,7 +196,33 @@ func writeServiceError(w http.ResponseWriter, err error) {
 		if status <= 0 {
 			status = http.StatusInternalServerError
 		}
-		writeErrorWithOptions(w, status, se.Code, se.Error(), se.Errors, se.PreviewRequired)
+		payload := map[string]any{
+			"error":   se.Code,
+			"code":    se.Code,
+			"message": se.Error(),
+		}
+		if se.PreviewRequired {
+			payload["preview_required"] = true
+		}
+		if se.RefreshRequired {
+			payload["refresh_required"] = true
+		}
+		if len(se.MissingPreconditions) > 0 {
+			payload["missing_preconditions"] = se.MissingPreconditions
+		}
+		if se.Reason != "" {
+			payload["reason"] = se.Reason
+		}
+		if se.CurrentAppliedRev != nil {
+			payload["current_applied_rev"] = *se.CurrentAppliedRev
+		}
+		if se.CurrentBindingRev != "" {
+			payload["current_binding_rev"] = se.CurrentBindingRev
+		}
+		if len(se.Errors) > 0 {
+			payload["errors"] = se.Errors
+		}
+		writeJSON(w, status, payload)
 		return
 	}
 	writeError(w, http.StatusInternalServerError, "internal_error", err.Error(), nil)

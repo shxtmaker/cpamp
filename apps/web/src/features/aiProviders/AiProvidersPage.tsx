@@ -2230,10 +2230,14 @@ export function AiProvidersPage() {
   const {
     quotasByRowKey,
     refreshQuotas,
+    beginRowRefresh,
+    invalidateRowQuota,
     updateRowQuota,
+    recordRowRefreshFailure,
   } = useProviderQuotas({
     rows: pagedRows,
     enabled: isCurrentLayer && extensionCaps.managerServiceAvailable && !extensionCaps.trialHold,
+    connectionEpoch: extensionCaps.connectionEpochStr ?? extensionCaps.connectionEpoch,
   });
 
   const hasCodexEligibleProviders = useMemo(
@@ -2647,6 +2651,11 @@ export function AiProvidersPage() {
         sessionId={drawerSessionId}
         managerServiceAvailable={extensionCaps.managerServiceAvailable}
         managerServiceBase={extensionCaps.managerServiceBase}
+        extensionCapabilities={extensionCaps.response}
+        extensionConnectionEpoch={extensionCaps.connectionEpoch}
+        extensionConnectionEpochStr={extensionCaps.connectionEpochStr}
+        extensionRuntimeMode={extensionCaps.runtimeMode}
+        canWriteGroupPolicy={extensionCaps.canWriteGroupPolicy}
         quotaSnapshot={resolvedDrawerRow ? (quotasByRowKey.get(resolvedDrawerRow.key) ?? null) : null}
         degradationSummary={
           resolvedDrawerRow ? (degradationsByRowKey.get(resolvedDrawerRow.key) ?? null) : null
@@ -2655,7 +2664,14 @@ export function AiProvidersPage() {
         extensionTrialHold={extensionCaps.trialHold}
         supportsKeyHeaders={extensionCaps.hasKeyHeadersV1}
         supportsGroupRouting={extensionCaps.hasGroupRoutingV1}
+        onQuotaRefreshStart={beginRowRefresh}
+        onQuotaConfigSaved={(rowKey) => {
+          invalidateRowQuota(rowKey);
+        }}
         onQuotaSnapshotUpdated={updateRowQuota}
+        onQuotaRefreshFailed={(rowKey, errMsg, token) => {
+          recordRowRefreshFailure(rowKey, errMsg, { token });
+        }}
         onProbeDegradation={
           canUseCodexDegradationControls && extensionCaps.writable
             ? handleProbeProviderDegradation
@@ -2678,7 +2694,10 @@ export function AiProvidersPage() {
         onClose={() => setGroupsDrawerOpen(false)}
         managerServiceAvailable={extensionCaps.managerServiceAvailable}
         managerServiceBase={extensionCaps.managerServiceBase}
-        writable={extensionCaps.writable}
+        capabilities={extensionCaps.response}
+        connectionEpoch={extensionCaps.connectionEpoch}
+        connectionEpochStr={extensionCaps.connectionEpochStr}
+        writable={extensionCaps.canWriteGroupPolicy}
         trialHold={extensionCaps.trialHold}
       />
 

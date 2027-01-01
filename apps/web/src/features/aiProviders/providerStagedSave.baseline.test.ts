@@ -1,44 +1,42 @@
 import { describe, expect, it } from 'vitest';
-import { resolveSavedProviderIndex } from './providerStagedSave';
-
-const runUnfixedBaseline =
-  (
-    globalThis as { process?: { env?: Record<string, string | undefined> } }
-  ).process?.env?.CPAMP_RUN_UNFIXED_BASELINE === '1';
-
-const itBaseline = runUnfixedBaseline ? it : it.skip;
+import {
+  resolveSavedProviderIndex,
+  verifySavedProviderReadback,
+} from './providerStagedSave';
 
 /**
- * Faithful Vitest conversion of baseline/identity.cjs reproducing V01:
- * When the requested staticId ('A') is absent after read-back, resolveSavedProviderIndex
- * must return null rather than falling back to previousEditIndex or the last list entry.
- *
- * Pending Stage 5 fix; run with CPAMP_RUN_UNFIXED_BASELINE=1 to verify baseline defect reproduction.
+ * Permanent V01 regression (promoted from T0 baseline/identity.cjs):
+ * When the requested staticId ('A') is absent, empty, or duplicated after read-back,
+ * resolveSavedProviderIndex MUST return null and verifySavedProviderReadback MUST reject
+ * rather than falling back to previousEditIndex, signature matching, or the last row.
  */
-describe('providerStagedSave baseline negative regression (V01)', () => {
-  itBaseline(
-    'V01: resolveSavedProviderIndex never mis-selects a neighbor row when staticId is missing',
-    () => {
-      const cases: ReadonlyArray<readonly [readonly string[], number | null]> = [
-        [['B', 'A'], 0],
-        [['B'], 0],
-        [['B'], null],
-        [[], 0],
-      ];
+describe('providerStagedSave V01 strict identity regression', () => {
+  it('V01: resolveSavedProviderIndex never mis-selects a neighbor row when staticId is missing or duplicated', () => {
+    const cases: ReadonlyArray<readonly [readonly string[], string | null]> = [
+      [['B', 'A'], 'A'],
+      [['B'], null],
+      [[], null],
+      [['A', 'A'], null],
+      [['B', 'A', 'A'], null],
+    ];
 
-      for (const [list, index] of cases) {
-        const rows = list.map((id) => ({ id }));
-        const result = resolveSavedProviderIndex(rows, {
-          staticId: 'A',
-          previousEditIndex: index,
-          matchFallback: () => false,
-        });
-        const selected = result !== null ? (rows[result]?.id ?? null) : null;
-        const expected = list.includes('A') ? 'A' : null;
-        expect(selected, JSON.stringify({ requested: 'A', list, index, result, selected })).toBe(
-          expected
-        );
-      }
+    for (const [list, expected] of cases) {
+      const rows = list.map((id) => ({ id }));
+      const result = resolveSavedProviderIndex(rows, { staticId: 'A' });
+      const selected = result !== null ? (rows[result]?.id ?? null) : null;
+      expect(selected, JSON.stringify({ requested: 'A', list, result, selected })).toBe(expected);
     }
-  );
+
+    expect(verifySavedProviderReadback([{ id: 'B' }], 'A')).toEqual({ status: 'missing' });
+    expect(verifySavedProviderReadback([{ id: 'A' }, { id: 'A' }], 'A')).toEqual({
+      status: 'duplicate',
+      matchCount: 2,
+    });
+    expect(verifySavedProviderReadback([], 'A')).toEqual({ status: 'missing' });
+    expect(verifySavedProviderReadback([{ id: 'B' }, { id: 'A' }], 'A')).toEqual({
+      status: 'verified',
+      index: 1,
+      item: { id: 'A' },
+    });
+  });
 });

@@ -694,3 +694,109 @@ func TestControllerCapabilitiesAllowedActionsObserveGuardedFreezeAndPendingRecon
 		t.Fatalf("unpersisted capabilities mismatch: %+v", unpersistedResp)
 	}
 }
+
+func TestControllerCapabilitiesConnectionEpochZeroSafeIntBoundaryAndOldCPAGroupGuard(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+	defer db.Close()
+	if err := sqlite.MigrateExtCPAWave1(db); err != nil {
+		t.Fatalf("MigrateExtCPAWave1: %v", err)
+	}
+	if err := sqlite.MigrateExtCPAWave3(db); err != nil {
+		t.Fatalf("MigrateExtCPAWave3: %v", err)
+	}
+
+	curNow := time.Date(2026, 12, 31, 9, 0, 0, 0, time.UTC)
+	capsList := []string{cpaext.CapGroupRoutingV1} // old custom CPA without group_binding_guard_v1
+
+	cpaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(cpaext.HeaderServerID, "srv-cap-s5")
+		if r.URL.Path == cpaext.CapabilitiesPath {
+			_ = json.NewEncoder(w).Encode(cpaext.CapabilitiesDTO{
+				ServerID:          "srv-cap-s5",
+				IdentityPersisted: true,
+				BootID:            "boot-cap-s5",
+				ContractVersion:   "v1",
+				AppliedRev:        7,
+				Capabilities:      capsList,
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer cpaSrv.Close()
+
+	repo := repoext.New(db)
+	vault, _ := providerquota.NewSecretVault(repo, []byte("0123456789abcdef0123456789abcdef"))
+
+	fetchRaw := func(epoch uint64) map[string]any {
+		t.Helper()
+		auth := cpaext.NewAuthority(cpaext.AuthorityConfig{
+			WritePolicy: cpaext.GuardedWritePolicy(cpaext.ActionGroupWrite),
+			NowFunc:     func() time.Time { return curNow },
+			HTTPClient:  cpaSrv.Client(),
+			ResolvePosture: func(context.Context) (cpaext.PostureState, error) {
+				return cpaext.PostureState{
+					Mode:                 cpaext.ModeManaged,
+					InstallationID:       "inst-cap-s5",
+					ConnectionID:         "conn-cap-s5",
+					ConnectionEpoch:      epoch,
+					ProductComplete:      true,
+					ManagedBaseURL:       cpaSrv.URL,
+					ManagedManagementKey: "secret",
+				}, nil
+			},
+		})
+		svc := providerquota.NewService(auth, repo, vault, providerquota.ServiceOptions{
+			HTTPClient: cpaSrv.Client(),
+			NowFunc:    func() time.Time { return curNow },
+		})
+		rt := &extmount.Router{QuotaHandler: NewHandler(auth, repo, svc)}
+		req := httptest.NewRequest(http.MethodGet, "/api/v2/extensions/capabilities", nil)
+		rec := httptest.NewRecorder()
+		rt.ServeSubpath(rec, req, "capabilities", true)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /capabilities = %d body=%s", rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode capabilities map: %v", err)
+		}
+		return out
+	}
+
+	// 1. connection_epoch == 0 MUST be present in JSON (not omitted by omitempty),
+	//    and old custom CPA lacking group_binding_guard_v1 MUST NOT advertise group_write in allowed_actions.
+	rawZero := fetchRaw(0)
+	epochVal, hasEpoch := rawZero["connection_epoch"]
+	if !hasEpoch || epochVal.(float64) != 0 || rawZero["connection_epoch_str"] != "0" || rawZero["applied_rev_str"] != "7" {
+		t.Fatalf("epoch=0 capabilities response = %#v, want connection_epoch=0 connection_epoch_str=\"0\" applied_rev_str=\"7\"", rawZero)
+	}
+	for _, act := range rawZero["allowed_actions"].([]any) {
+		if act == string(cpaext.ActionGroupWrite) {
+			t.Fatalf("old CPA without group_binding_guard_v1 must not advertise group_write, got %v", rawZero["allowed_actions"])
+		}
+	}
+
+	// 2. connection_epoch > Number.MAX_SAFE_INTEGER omits numeric connection_epoch and emits lossless connection_epoch_str.
+	capsList = []string{cpaext.CapGroupRoutingV1, cpaext.CapGroupBindingGuardV1}
+	rawBig := fetchRaw(cpaext.MaxJSSafeInteger + 1)
+	if _, hasNumeric := rawBig["connection_epoch"]; hasNumeric {
+		t.Fatalf("unsafe epoch > MAX_SAFE_INTEGER must omit numeric connection_epoch, got %v", rawBig["connection_epoch"])
+	}
+	if rawBig["connection_epoch_str"] != "9007199254740992" {
+		t.Fatalf("connection_epoch_str = %v, want 9007199254740992", rawBig["connection_epoch_str"])
+	}
+	hasGroupWrite := false
+	for _, act := range rawBig["allowed_actions"].([]any) {
+		if act == string(cpaext.ActionGroupWrite) {
+			hasGroupWrite = true
+		}
+	}
+	if !hasGroupWrite {
+		t.Fatalf("guarded CPA with group_binding_guard_v1 must advertise group_write, got %v", rawBig["allowed_actions"])
+	}
+}

@@ -1,11 +1,38 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { extensionsApi } from '@/services/api/extensions';
+import {
+  extensionsApi,
+  type ExtensionsApiError,
+} from '@/services/api/extensions';
 import { useAuthStore as useDirectAuthStore } from '@/stores/useAuthStore';
-import type { GroupPolicyResponse, ProviderGroupConfig } from '@/types';
+import type { ExtensionRuntimeMode } from '@/components/providers/hooks/useExtensionCapabilities';
+import type {
+  ExtensionCapabilitiesResponse,
+  GroupMemberKind,
+  GroupPolicyResponse,
+  ProviderBindingUpsert,
+  ProviderGroupConfig,
+  RoutingTargetItem,
+  WireUint64,
+} from '@/types';
+import {
+  isStrongEtag,
+  parseWireUint64,
+  useMonotonicScopeGeneration,
+} from '@/utils/connectionScopeGeneration';
+
+export type ProviderTargetFamily =
+  | 'openai'
+  | 'claude'
+  | 'gemini'
+  | 'codex'
+  | 'vertex'
+  | 'interactions'
+  | 'xai'
+  | 'meta';
 
 /**
- * 为提供商生成或保留持久化静态 ID，供单事务分组绑定
- * (`PUT /api/v2/extensions/routing/group-policy`) 携带。
+ * Generates or retains a persistent static ID for a provider/key so staged save
+ * and group binding always reference a stable, unambiguous identity.
  */
 export function ensureProviderStaticId(
   existingId: string | undefined,
@@ -30,27 +57,333 @@ export function ensureProviderStaticId(
   return `p_${slug || kind}_${suffix}`;
 }
 
+/**
+ * Resolves the canonical CPA `TargetKind` for a provider edit family:
+ * - `openai` (openai-compatibility) persists `id` on the provider group node -> `'provider'`
+ * - Native key families (`claude`, `gemini`, `codex`, `vertex`, etc.) persist `id` on `keys[].id` -> `'key'`
+ */
+export function resolveDefaultTargetKindForProvider(
+  providerKind?: ProviderTargetFamily | string
+): 'provider' | 'key' {
+  const normalized = String(providerKind ?? '').trim().toLowerCase();
+  if (
+    normalized === 'claude' ||
+    normalized === 'gemini' ||
+    normalized === 'codex' ||
+    normalized === 'vertex' ||
+    normalized === 'interactions' ||
+    normalized === 'xai' ||
+    normalized === 'meta'
+  ) {
+    return 'key';
+  }
+  return 'provider';
+}
+
 export type ProviderGroupBindingConflictReason =
   | 'missing_etag'
+  | 'weak_etag'
   | 'trial_hold'
   | 'group_list_changed'
-  | 'target_membership_changed';
+  | 'target_membership_changed'
+  | 'missing_preconditions'
+  | 'unsafe_integer_precondition'
+  | 'missing_binding_rev'
+  | 'binding_rev_mismatch'
+  | 'ambiguous_target'
+  | 'generation_mismatch'
+  | 'precondition_failed'
+  | 'client_precondition_required'
+  | 'preview_required'
+  | 'preview_mismatch'
+  | 'unsupported'
+  | 'read_only';
 
 export class ProviderGroupBindingConflictError extends Error {
-  readonly code = 'group_policy_conflict';
+  readonly code: string;
+  readonly status?: number;
   readonly reason: ProviderGroupBindingConflictReason;
   readonly latestPolicy?: GroupPolicyResponse;
 
   constructor(
     reason: ProviderGroupBindingConflictReason,
     message: string,
-    latestPolicy?: GroupPolicyResponse
+    latestPolicy?: GroupPolicyResponse,
+    options?: { code?: string; status?: number }
   ) {
     super(message);
     this.name = 'ProviderGroupBindingConflictError';
     this.reason = reason;
     this.latestPolicy = latestPolicy;
+    this.code = options?.code ?? 'group_policy_conflict';
+    this.status = options?.status;
   }
+}
+
+export type RoutingTargetMatchResult =
+  | {
+      status: 'unique';
+      target: RoutingTargetItem;
+      targetKind: GroupMemberKind;
+      bindingRev: string;
+    }
+  | {
+      status: 'missing';
+    }
+  | {
+      status: 'duplicate';
+      matchCount: number;
+    }
+  | {
+      status: 'invalid_binding_rev';
+      target: RoutingTargetItem;
+    };
+
+export function isValidBindingRev(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return Boolean(trimmed) && trimmed.toLowerCase() !== 'default';
+}
+
+const NATIVE_ONLY_PROVIDERS = new Set([
+  'claude',
+  'gemini',
+  'codex',
+  'vertex',
+  'interactions',
+  'xai',
+  'meta',
+]);
+
+function targetMatchesProviderFamily(
+  target: RoutingTargetItem,
+  providerKind?: ProviderTargetFamily | string
+): boolean {
+  const normalizedFamily = String(providerKind ?? '').trim().toLowerCase();
+  if (!normalizedFamily) return true;
+  const targetProvider = String(target.provider ?? '').trim().toLowerCase();
+  if (normalizedFamily === 'openai') {
+    if (target.target_kind !== 'provider') return false;
+    return !NATIVE_ONLY_PROVIDERS.has(targetProvider) || targetProvider === 'openai-compatibility';
+  }
+  return targetProvider === normalizedFamily;
+}
+
+/**
+ * Strictly resolves a single target in CPA's `/routing/targets` catalog by exact `static_id`
+ * and provider family. Never falls back to display name or index; rejects missing, duplicate,
+ * or invalid `binding_rev` entries.
+ */
+export function resolveUniqueRoutingTarget(
+  targets: readonly RoutingTargetItem[],
+  options: {
+    staticId: string;
+    providerKind?: ProviderTargetFamily | string;
+    expectedTargetKind?: GroupMemberKind;
+  }
+): RoutingTargetMatchResult {
+  const trimmedStaticId = String(options.staticId ?? '').trim();
+  if (!trimmedStaticId) {
+    return { status: 'missing' };
+  }
+
+  const matches = targets.filter((target) => {
+    const tStaticId = String(target.static_id ?? '').trim();
+    const tTargetId = String(target.target_id ?? '').trim();
+    const idMatched = tStaticId ? tStaticId === trimmedStaticId : tTargetId === trimmedStaticId;
+    if (!idMatched) return false;
+    if (options.expectedTargetKind && target.target_kind !== options.expectedTargetKind) {
+      return false;
+    }
+    return targetMatchesProviderFamily(target, options.providerKind);
+  });
+
+  if (matches.length === 0) {
+    return { status: 'missing' };
+  }
+  if (matches.length > 1) {
+    return { status: 'duplicate', matchCount: matches.length };
+  }
+  const matched = matches[0];
+  if (!isValidBindingRev(matched.binding_rev)) {
+    return { status: 'invalid_binding_rev', target: matched };
+  }
+  return {
+    status: 'unique',
+    target: matched,
+    targetKind: matched.target_kind,
+    bindingRev: matched.binding_rev.trim(),
+  };
+}
+
+/**
+ * Builds a compliant `provider_bindings[]` entry matching CPA `v8_handler.go` & Manager `extrouting`:
+ * - Uses the authoritative `TargetKind` (`'provider'` or `'key'`).
+ * - Includes `expected_binding_rev`.
+ * - Includes `name` ONLY for `kind === 'provider'` (omitted for native `kind === 'key'` because
+ *   CPA rejects `kind="key"` when `name` differs from an empty/auto YAML group name).
+ */
+export function buildProviderBindingUpsert(input: {
+  kind: GroupMemberKind;
+  staticId: string;
+  expectedBindingRev?: string;
+  providerName?: string;
+  authIndex?: string;
+}): ProviderBindingUpsert {
+  const kind = input.kind;
+  const staticId = String(input.staticId ?? '').trim();
+  const expectedBindingRev = String(input.expectedBindingRev ?? '').trim();
+  const providerName = String(input.providerName ?? '').trim();
+  const authIndex = String(input.authIndex ?? '').trim();
+
+  return {
+    kind,
+    static_id: staticId,
+    ...(expectedBindingRev ? { expected_binding_rev: expectedBindingRev } : {}),
+    ...(kind === 'provider' && providerName ? { name: providerName } : {}),
+    ...(authIndex ? { auth_index: authIndex } : {}),
+  };
+}
+
+export interface ValidatedGroupPolicyPreconditions {
+  etag: string;
+  expected_server_id: string;
+  expected_boot_id: string;
+  expected_applied_rev: WireUint64;
+  expected_connection_epoch?: WireUint64;
+}
+
+/**
+ * Validates and builds strong preconditions branched by runtime mode (Correction #4):
+ * - Full Web: requires strong `If-Match` ETag, `expected_server_id`, `expected_boot_id`,
+ *   `expected_connection_epoch` (safe integer or lossless base-10 string), `expected_applied_rev`,
+ *   and valid `expected_binding_rev` on every `provider_bindings[]` entry.
+ * - Panel Lite: requires CPA native 4 strong preconditions (`etag`, `expected_server_id`,
+ *   `expected_boot_id`, `expected_applied_rev`) plus `provider_bindings[].expected_binding_rev`;
+ *   does NOT require Manager-only `expected_connection_epoch` or `allowed_actions`.
+ */
+export function validateAndBuildGroupPolicyPreconditions(input: {
+  runtimeMode: ExtensionRuntimeMode;
+  policy: GroupPolicyResponse;
+  capabilities?: ExtensionCapabilitiesResponse | null;
+  connectionEpoch?: number;
+  connectionEpochStr?: string;
+  bindings?: readonly ProviderBindingUpsert[];
+}): ValidatedGroupPolicyPreconditions {
+  const { runtimeMode, policy, capabilities, bindings } = input;
+  const rawEtag = String(policy.etag ?? '').trim();
+  if (!rawEtag) {
+    throw new ProviderGroupBindingConflictError(
+      'missing_etag',
+      'Group policy is missing a strong ETag (If-Match required).',
+      policy,
+      { code: 'precondition_required', status: 428 }
+    );
+  }
+  if (!isStrongEtag(rawEtag)) {
+    throw new ProviderGroupBindingConflictError(
+      'weak_etag',
+      'Weak or wildcard ETag is rejected; reload a strong ETag before saving.',
+      policy,
+      { code: 'weak_etag_rejected', status: 412 }
+    );
+  }
+
+  const serverId = String(policy.server_id || capabilities?.server_id || '').trim();
+  const bootId = String(policy.boot_id || capabilities?.boot_id || '').trim();
+  if (!serverId || !bootId) {
+    throw new ProviderGroupBindingConflictError(
+      'missing_preconditions',
+      'Group policy is missing required server_id or boot_id precondition.',
+      policy,
+      { code: 'client_precondition_required', status: 428 }
+    );
+  }
+
+  const parsedAppliedRev = parseWireUint64(
+    'expected_applied_rev',
+    policy.applied_rev,
+    policy.applied_rev_str
+  );
+  if (!parsedAppliedRev.ok) {
+    throw new ProviderGroupBindingConflictError(
+      parsedAppliedRev.code === 'unsafe_integer_precondition'
+        ? 'unsafe_integer_precondition'
+        : 'missing_preconditions',
+      parsedAppliedRev.message,
+      policy,
+      {
+        code: parsedAppliedRev.code,
+        status: parsedAppliedRev.code === 'unsafe_integer_precondition' ? 400 : 428,
+      }
+    );
+  }
+
+  if (bindings && bindings.length > 0) {
+    for (const binding of bindings) {
+      if (!binding.static_id?.trim()) {
+        throw new ProviderGroupBindingConflictError(
+          'missing_preconditions',
+          'provider_bindings entry is missing static_id.',
+          policy,
+          { code: 'invalid_provider_binding', status: 422 }
+        );
+      }
+      if (!isValidBindingRev(binding.expected_binding_rev)) {
+        throw new ProviderGroupBindingConflictError(
+          'missing_binding_rev',
+          `provider_bindings entry "${binding.static_id}" is missing a verified expected_binding_rev.`,
+          policy,
+          { code: 'binding_rev_mismatch', status: 409 }
+        );
+      }
+    }
+  }
+
+  if (runtimeMode === 'full_web') {
+    const epochNum =
+      policy.connection_epoch ?? input.connectionEpoch ?? capabilities?.connection_epoch;
+    const epochStr =
+      policy.connection_epoch_str ?? input.connectionEpochStr ?? capabilities?.connection_epoch_str;
+    const parsedEpoch = parseWireUint64('expected_connection_epoch', epochNum, epochStr);
+    if (!parsedEpoch.ok) {
+      throw new ProviderGroupBindingConflictError(
+        parsedEpoch.code === 'unsafe_integer_precondition'
+          ? 'unsafe_integer_precondition'
+          : 'missing_preconditions',
+        parsedEpoch.message,
+        policy,
+        {
+          code: parsedEpoch.code,
+          status: parsedEpoch.code === 'unsafe_integer_precondition' ? 400 : 428,
+        }
+      );
+    }
+
+    return {
+      etag: rawEtag,
+      expected_server_id: serverId,
+      expected_boot_id: bootId,
+      expected_applied_rev: parsedAppliedRev.value,
+      expected_connection_epoch: parsedEpoch.value,
+    };
+  }
+
+  // Panel Lite: CPA native 4 strong preconditions only (no Manager connection_epoch).
+  if (!parsedAppliedRev.isSafeNumber) {
+    throw new ProviderGroupBindingConflictError(
+      'unsafe_integer_precondition',
+      'expected_applied_rev exceeds JavaScript safe integer range for direct CPA write.',
+      policy,
+      { code: 'unsafe_integer_precondition', status: 400 }
+    );
+  }
+  return {
+    etag: rawEtag,
+    expected_server_id: serverId,
+    expected_boot_id: bootId,
+    expected_applied_rev: parsedAppliedRev.value,
+  };
 }
 
 const EMPTY_STRING_LIST: string[] = [];
@@ -85,14 +418,15 @@ const normalizeIdentitySet = (identities: readonly (string | undefined)[]): Set<
 
 export function matchTargetGroupIds(
   groups: readonly ProviderGroupConfig[],
-  identities: readonly (string | undefined)[]
+  identities: readonly (string | undefined)[],
+  targetKind: GroupMemberKind = 'provider'
 ): string[] {
   const candidates = normalizeIdentitySet(identities);
   if (candidates.size === 0) return [];
   return groups
     .filter((group) =>
       (group.members ?? []).some(
-        (member) => member.kind === 'provider' && candidates.has(member.id)
+        (member) => member.kind === targetKind && candidates.has(member.id)
       )
     )
     .map((group) => group.id);
@@ -126,20 +460,22 @@ export interface DetectGroupPolicyConflictInput {
   freshPolicy: GroupPolicyResponse;
   initialGroupIds: readonly string[];
   targetIdentities: readonly (string | undefined)[];
+  targetKind?: GroupMemberKind;
   addedGroupIds: readonly string[];
 }
 
 /**
- * 核对重新拉取的最新分组策略快照是否被第三方并发修改：
- * 1. 必须包含有效非空 ETag（严禁丢弃 If-Match）；
- * 2. 分组列表（分组集合、启用状态、策略、备选链）不得发生第三方并发变动；
- * 3. 目标供应商当前的组成员关系不得与初始快照偏离。
+ * Verifies that a freshly re-fetched group policy snapshot was not concurrently altered:
+ * 1. Must carry a valid strong ETag (never drop `If-Match` or accept weak/wildcard tags).
+ * 2. Group list (IDs, enabled state, strategy, fallback chains) must not drift concurrently.
+ * 3. Target provider/key memberships must still match the initial snapshot.
  */
 export function detectConcurrentGroupPolicyConflict({
   initialPolicy,
   freshPolicy,
   initialGroupIds,
   targetIdentities,
+  targetKind = 'provider',
   addedGroupIds,
 }: DetectGroupPolicyConflictInput): {
   reason: ProviderGroupBindingConflictReason;
@@ -155,6 +491,12 @@ export function detectConcurrentGroupPolicyConflict({
     return {
       reason: 'missing_etag',
       message: 'Latest group policy is missing a strong ETag (If-Match required).',
+    };
+  }
+  if (!isStrongEtag(freshPolicy.etag)) {
+    return {
+      reason: 'weak_etag',
+      message: 'Latest group policy returned a weak or invalid ETag.',
     };
   }
 
@@ -203,7 +545,7 @@ export function detectConcurrentGroupPolicyConflict({
     }
   }
 
-  const freshTargetGroupIds = matchTargetGroupIds(freshGroups, targetIdentities);
+  const freshTargetGroupIds = matchTargetGroupIds(freshGroups, targetIdentities, targetKind);
   if (!areIdSetsEqual(freshTargetGroupIds, initialGroupIds)) {
     return {
       reason: 'target_membership_changed',
@@ -217,18 +559,20 @@ export function detectConcurrentGroupPolicyConflict({
 export interface ApplyGroupMembershipDeltaInput {
   freshGroups: readonly ProviderGroupConfig[];
   staticId: string;
+  targetKind?: GroupMemberKind;
   targetIdentities?: readonly (string | undefined)[];
   addedGroupIds: readonly string[];
   removedGroupIds: readonly string[];
 }
 
 /**
- * 仅将本次编辑产生的 `addedGroupIds / removedGroupIds` 差集合并到最新分组列表，
- * 保留其他成员与未涉及分组的现状，避免盲目覆盖无关并发修改。
+ * Merges only the edited `addedGroupIds / removedGroupIds` delta onto the latest group list,
+ * preserving concurrent edits to other members and groups.
  */
 export function applyGroupMembershipDelta({
   freshGroups,
   staticId,
+  targetKind = 'provider',
   targetIdentities = [],
   addedGroupIds,
   removedGroupIds,
@@ -241,19 +585,19 @@ export function applyGroupMembershipDelta({
     const existingMembers = group.members ?? [];
     if (addedSet.has(group.id)) {
       const hasMember = existingMembers.some(
-        (member) => member.kind === 'provider' && identitySet.has(member.id)
+        (member) => member.kind === targetKind && identitySet.has(member.id)
       );
       if (hasMember) {
         return group;
       }
       return {
         ...group,
-        members: [...existingMembers, { kind: 'provider', id: staticId, weight: 1, enabled: true }],
+        members: [...existingMembers, { kind: targetKind, id: staticId, weight: 1, enabled: true }],
       };
     }
     if (removedSet.has(group.id)) {
       const nextMembers = existingMembers.filter(
-        (member) => !(member.kind === 'provider' && identitySet.has(member.id))
+        (member) => !(member.kind === targetKind && identitySet.has(member.id))
       );
       if (nextMembers.length === existingMembers.length) {
         return group;
@@ -267,44 +611,326 @@ export function applyGroupMembershipDelta({
   });
 }
 
+function isAbortLikeError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const rec = err as { name?: unknown; code?: unknown };
+  return (
+    rec.name === 'AbortError' ||
+    rec.name === 'CanceledError' ||
+    rec.code === 'ERR_CANCELED' ||
+    rec.code === 'ABORT_ERR'
+  );
+}
+
+/**
+ * Determines whether a Step 2 error is a 409/412 conflict or an ambiguous/unknown network outcome
+ * that warrants a policy readback check to see if the desired group memberships were already applied.
+ */
+export function isAmbiguousOrConflictGroupWriteError(err: unknown): boolean {
+  if (isAbortLikeError(err)) return false;
+  if (err instanceof ProviderGroupBindingConflictError) {
+    return (
+      err.status === 409 ||
+      err.status === 412 ||
+      err.reason === 'precondition_failed' ||
+      err.reason === 'generation_mismatch' ||
+      err.reason === 'binding_rev_mismatch'
+    );
+  }
+  const apiErr = err as ExtensionsApiError | undefined;
+  const status = apiErr?.status;
+  if (status === 409 || status === 412 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+  if (status === undefined) {
+    const code = String(apiErr?.code ?? '').toUpperCase();
+    const message = String(apiErr?.message ?? '').toLowerCase();
+    if (
+      code === 'ECONNABORTED' ||
+      code === 'ERR_NETWORK' ||
+      code === 'ETIMEDOUT' ||
+      message.includes('timeout') ||
+      message.includes('network') ||
+      message.includes('disconnected') ||
+      message.includes('412') ||
+      message.includes('409') ||
+      message.includes('502') ||
+      message.includes('503') ||
+      message.includes('504')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function classifyGroupSaveApiError(
+  err: unknown,
+  latestPolicy?: GroupPolicyResponse
+): ProviderGroupBindingConflictError | null {
+  if (err instanceof ProviderGroupBindingConflictError) {
+    return latestPolicy && !err.latestPolicy
+      ? new ProviderGroupBindingConflictError(err.reason, err.message, latestPolicy, {
+          code: err.code,
+          status: err.status,
+        })
+      : err;
+  }
+  const apiErr = err as ExtensionsApiError | undefined;
+  const status = apiErr?.status;
+  const code = String(apiErr?.code ?? '').trim();
+  const message =
+    (err instanceof Error ? err.message : typeof err === 'string' ? err : '') ||
+    'Group policy save conflict.';
+
+  if (code === 'unsafe_integer_precondition') {
+    return new ProviderGroupBindingConflictError('unsafe_integer_precondition', message, latestPolicy, {
+      code,
+      status,
+    });
+  }
+  if (code === 'weak_etag_rejected') {
+    return new ProviderGroupBindingConflictError('weak_etag', message, latestPolicy, {
+      code,
+      status,
+    });
+  }
+  if (code === 'client_precondition_required') {
+    return new ProviderGroupBindingConflictError(
+      'client_precondition_required',
+      message,
+      latestPolicy,
+      { code, status }
+    );
+  }
+  if (code === 'preview_confirmation_required') {
+    return new ProviderGroupBindingConflictError('preview_required', message, latestPolicy, {
+      code,
+      status,
+    });
+  }
+  if (
+    code === 'preview_digest_mismatch' ||
+    code === 'preview_expired' ||
+    code === 'preview_invalid' ||
+    code === 'preview_session_mismatch'
+  ) {
+    return new ProviderGroupBindingConflictError('preview_mismatch', message, latestPolicy, {
+      code,
+      status,
+    });
+  }
+  if (code === 'binding_rev_mismatch') {
+    return new ProviderGroupBindingConflictError('binding_rev_mismatch', message, latestPolicy, {
+      code,
+      status,
+    });
+  }
+  if (code === 'ambiguous_target') {
+    return new ProviderGroupBindingConflictError('ambiguous_target', message, latestPolicy, {
+      code,
+      status,
+    });
+  }
+  if (code === 'generation_mismatch' || code === 'identity_not_persisted') {
+    return new ProviderGroupBindingConflictError('generation_mismatch', message, latestPolicy, {
+      code,
+      status,
+    });
+  }
+  if (status === 412 || code === 'precondition_failed') {
+    return new ProviderGroupBindingConflictError('precondition_failed', message, latestPolicy, {
+      code: code || 'precondition_failed',
+      status: status ?? 412,
+    });
+  }
+  if (status === 409) {
+    return new ProviderGroupBindingConflictError('generation_mismatch', message, latestPolicy, {
+      code: code || 'conflict',
+      status: 409,
+    });
+  }
+  if (status === 428) {
+    return new ProviderGroupBindingConflictError('missing_preconditions', message, latestPolicy, {
+      code: code || 'precondition_required',
+      status: 428,
+    });
+  }
+  if (status === 501 || code === 'extension_unsupported') {
+    return new ProviderGroupBindingConflictError('unsupported', message, latestPolicy, {
+      code: code || 'extension_unsupported',
+      status: status ?? 501,
+    });
+  }
+  if (
+    status === 403 ||
+    code === 'write_mode_observe' ||
+    code === 'action_not_enabled' ||
+    code === 'read_only'
+  ) {
+    return new ProviderGroupBindingConflictError('read_only', message, latestPolicy, {
+      code: code || 'read_only',
+      status: status ?? 403,
+    });
+  }
+  return null;
+}
+
+async function fetchGroupPolicyForRuntime(
+  runtimeMode: ExtensionRuntimeMode,
+  managerServiceBase: string,
+  managementKey: string,
+  signal?: AbortSignal
+): Promise<GroupPolicyResponse> {
+  if (runtimeMode === 'panel_lite') {
+    return extensionsApi.getDirectCpaGroupPolicy(signal);
+  }
+  return extensionsApi.getGroupPolicy(managerServiceBase, managementKey, signal);
+}
+
+async function fetchRoutingTargetsForRuntime(
+  runtimeMode: ExtensionRuntimeMode,
+  managerServiceBase: string,
+  managementKey: string,
+  signal?: AbortSignal
+) {
+  if (runtimeMode === 'panel_lite') {
+    return extensionsApi.getDirectCpaRoutingTargets(signal);
+  }
+  return extensionsApi.getRoutingTargets(managerServiceBase, managementKey, signal);
+}
+
+async function putGroupPolicyForRuntime(
+  runtimeMode: ExtensionRuntimeMode,
+  managerServiceBase: string,
+  managementKey: string,
+  preconditions: ValidatedGroupPolicyPreconditions,
+  nextGroups: ProviderGroupConfig[],
+  groupRouting: GroupPolicyResponse['group-routing'],
+  bindings: ProviderBindingUpsert[],
+  signal?: AbortSignal
+): Promise<GroupPolicyResponse> {
+  if (runtimeMode === 'panel_lite') {
+    return extensionsApi.saveDirectCpaGroupPolicy(
+      {
+        etag: preconditions.etag,
+        expected_server_id: preconditions.expected_server_id,
+        expected_boot_id: preconditions.expected_boot_id,
+        expected_applied_rev: preconditions.expected_applied_rev,
+        'provider-groups': nextGroups,
+        'group-routing': groupRouting,
+        provider_bindings: bindings,
+      },
+      signal
+    );
+  }
+  return extensionsApi.saveGroupPolicy(
+    managerServiceBase,
+    managementKey,
+    {
+      etag: preconditions.etag,
+      expected_server_id: preconditions.expected_server_id,
+      expected_boot_id: preconditions.expected_boot_id,
+      expected_connection_epoch: preconditions.expected_connection_epoch,
+      expected_applied_rev: preconditions.expected_applied_rev,
+      'provider-groups': nextGroups,
+      'group-routing': groupRouting,
+      provider_bindings: bindings,
+    },
+    signal
+  );
+}
+
 export interface CommitProviderGroupBindingInput {
+  runtimeMode?: ExtensionRuntimeMode;
   managerServiceBase: string;
   managementKey: string;
   policy: GroupPolicyResponse;
+  capabilities?: ExtensionCapabilitiesResponse | null;
+  connectionEpoch?: number;
+  connectionEpochStr?: string;
+  providerKind?: ProviderTargetFamily;
+  targetKind?: GroupMemberKind;
   staticId: string;
+  expectedBindingRev?: string;
   providerName?: string;
   authIndex?: string;
   selectedGroupIds: readonly string[];
   initialGroupIds?: readonly string[];
   targetIdentities?: readonly (string | undefined)[];
+  isCurrent?: () => boolean;
+  signal?: AbortSignal;
 }
 
 /**
- * 通过单次 `PUT /api/v2/extensions/routing/group-policy` 事务原子更新
- * 提供商在各分组中的成员关系并附带 `provider_bindings`。
+ * Single-step conditional group binding write (Case A) supporting both Full Web and Panel Lite.
+ * Checks generation + AbortSignal before and after every await, and on 409/412 or unknown
+ * transport error reads back current policy first to check if desired state is already applied.
  */
 export async function commitProviderGroupBindings({
+  runtimeMode = 'full_web',
   managerServiceBase,
   managementKey,
   policy,
+  capabilities,
+  connectionEpoch,
+  connectionEpochStr,
+  providerKind,
+  targetKind,
   staticId,
+  expectedBindingRev,
   providerName,
   authIndex,
   selectedGroupIds,
   initialGroupIds,
   targetIdentities = [],
-}: CommitProviderGroupBindingInput): Promise<GroupPolicyResponse> {
-  if (!policy.etag?.trim()) {
-    throw new ProviderGroupBindingConflictError(
-      'missing_etag',
-      'Group policy is missing a strong ETag (If-Match required).',
-      policy
+  isCurrent,
+  signal,
+}: CommitProviderGroupBindingInput): Promise<GroupPolicyResponse | null> {
+  const stillActive = () => !signal?.aborted && (!isCurrent || isCurrent());
+  if (!stillActive()) return null;
+
+  let resolvedKind: GroupMemberKind =
+    targetKind ?? resolveDefaultTargetKindForProvider(providerKind);
+  let resolvedBindingRev = expectedBindingRev?.trim() ?? '';
+
+  if (!isValidBindingRev(resolvedBindingRev)) {
+    const targetsResp = await fetchRoutingTargetsForRuntime(
+      runtimeMode,
+      managerServiceBase,
+      managementKey,
+      signal
     );
+    if (!stillActive()) return null;
+    const match = resolveUniqueRoutingTarget(targetsResp.targets ?? [], {
+      staticId,
+      providerKind,
+      expectedTargetKind: targetKind,
+    });
+    if (match.status === 'duplicate') {
+      throw new ProviderGroupBindingConflictError(
+        'ambiguous_target',
+        `Target static_id "${staticId}" matched ${match.matchCount} routing targets; aborting group write.`,
+        policy,
+        { code: 'ambiguous_target', status: 409 }
+      );
+    }
+    if (match.status !== 'unique') {
+      throw new ProviderGroupBindingConflictError(
+        'missing_binding_rev',
+        `Target static_id "${staticId}" is not uniquely published with a valid binding_rev in CPA catalog.`,
+        policy,
+        { code: 'binding_rev_mismatch', status: 409 }
+      );
+    }
+    resolvedKind = match.targetKind;
+    resolvedBindingRev = match.bindingRev;
   }
 
   const allIdentities = [staticId, ...targetIdentities];
   const resolvedInitialGroupIds =
-    initialGroupIds ?? matchTargetGroupIds(policy['provider-groups'] ?? [], allIdentities);
+    initialGroupIds ??
+    matchTargetGroupIds(policy['provider-groups'] ?? [], allIdentities, resolvedKind);
   const { addedGroupIds, removedGroupIds } = computeGroupMembershipDelta(
     resolvedInitialGroupIds,
     selectedGroupIds
@@ -313,60 +939,188 @@ export async function commitProviderGroupBindings({
   const nextGroups = applyGroupMembershipDelta({
     freshGroups: policy['provider-groups'] ?? [],
     staticId,
+    targetKind: resolvedKind,
     targetIdentities: allIdentities,
     addedGroupIds,
     removedGroupIds,
   });
 
-  return extensionsApi.saveGroupPolicy(managerServiceBase, managementKey, {
-    etag: policy.etag,
-    expected_applied_rev: policy.applied_rev,
-    'provider-groups': nextGroups,
-    'group-routing': policy['group-routing'],
-    provider_bindings: [
-      {
-        kind: 'provider',
-        static_id: staticId,
-        ...(providerName?.trim() ? { name: providerName.trim() } : {}),
-        ...(authIndex?.trim() ? { auth_index: authIndex.trim() } : {}),
-      },
-    ],
+  const bindings = [
+    buildProviderBindingUpsert({
+      kind: resolvedKind,
+      staticId,
+      expectedBindingRev: resolvedBindingRev,
+      providerName,
+      authIndex,
+    }),
+  ];
+
+  const preconditions = validateAndBuildGroupPolicyPreconditions({
+    runtimeMode,
+    policy,
+    capabilities,
+    connectionEpoch,
+    connectionEpochStr,
+    bindings,
   });
+
+  if (!stillActive()) return null;
+
+  try {
+    const saved = await putGroupPolicyForRuntime(
+      runtimeMode,
+      managerServiceBase,
+      managementKey,
+      preconditions,
+      nextGroups,
+      policy['group-routing'],
+      bindings,
+      signal
+    );
+    if (!stillActive()) return null;
+    return saved;
+  } catch (err) {
+    if (!stillActive() || isAbortLikeError(err)) {
+      return null;
+    }
+    if (isAmbiguousOrConflictGroupWriteError(err)) {
+      try {
+        const readBackPolicy = await fetchGroupPolicyForRuntime(
+          runtimeMode,
+          managerServiceBase,
+          managementKey,
+          signal
+        );
+        if (!stillActive()) return null;
+        const appliedGroupIds = matchTargetGroupIds(
+          readBackPolicy['provider-groups'] ?? [],
+          [staticId],
+          resolvedKind
+        );
+        if (areIdSetsEqual(appliedGroupIds, selectedGroupIds)) {
+          return readBackPolicy;
+        }
+        const classified = classifyGroupSaveApiError(err, readBackPolicy);
+        if (classified) throw classified;
+      } catch (readBackErr) {
+        if (readBackErr instanceof ProviderGroupBindingConflictError) {
+          throw readBackErr;
+        }
+        if (!stillActive() || isAbortLikeError(readBackErr)) {
+          return null;
+        }
+      }
+    }
+    const classified = classifyGroupSaveApiError(err);
+    if (classified) throw classified;
+    throw err;
+  }
 }
 
 export interface CommitProviderGroupBindingRebaseInput {
+  runtimeMode?: ExtensionRuntimeMode;
   managerServiceBase: string;
   managementKey: string;
   initialPolicy: GroupPolicyResponse;
+  capabilities?: ExtensionCapabilitiesResponse | null;
+  connectionEpoch?: number;
+  connectionEpochStr?: string;
+  providerKind?: ProviderTargetFamily;
+  targetKind?: GroupMemberKind;
   initialGroupIds: readonly string[];
   selectedGroupIds: readonly string[];
   staticId: string;
+  expectedBindingRev?: string;
   providerName?: string;
   authIndex?: string;
   targetIdentities?: readonly (string | undefined)[];
   isCurrent?: () => boolean;
+  signal?: AbortSignal;
 }
 
 /**
- * 两步保存的第二步：先重新 `GET /routing/group-policy` 获取最新 ETag 与 applied_rev，
- * 校验分组列表与目标成员关系未被第三方并发改写后，仅合并差集并以最新 If-Match 提交 PUT。
+ * Step 2 of staged save: re-fetches `/routing/group-policy` (and verifies unique target
+ * + `binding_rev` in `/routing/targets`), checks for concurrent third-party modifications,
+ * merges only the original membership delta, and submits PUT with full runtime preconditions.
+ *
+ * Checks `isCurrent()` and `signal.aborted` after every `await` and right before PUT.
+ * On 409/412 or unknown transport error, reads back current policy first: if the desired
+ * group membership is already applied, completes cleanly; otherwise prompts re-confirmation.
  */
 export async function commitProviderGroupBindingsWithRebase({
+  runtimeMode = 'full_web',
   managerServiceBase,
   managementKey,
   initialPolicy,
+  capabilities,
+  connectionEpoch,
+  connectionEpochStr,
+  providerKind,
+  targetKind,
   initialGroupIds,
   selectedGroupIds,
   staticId,
+  expectedBindingRev,
   providerName,
   authIndex,
   targetIdentities = [],
   isCurrent,
+  signal,
 }: CommitProviderGroupBindingRebaseInput): Promise<GroupPolicyResponse | null> {
-  const freshPolicy = await extensionsApi.getGroupPolicy(managerServiceBase, managementKey);
-  if (isCurrent && !isCurrent()) {
-    return null;
+  const stillActive = () => !signal?.aborted && (!isCurrent || isCurrent());
+  if (!stillActive()) return null;
+
+  let resolvedKind: GroupMemberKind =
+    targetKind ?? resolveDefaultTargetKindForProvider(providerKind);
+  let resolvedBindingRev = expectedBindingRev?.trim() ?? '';
+
+  if (!isValidBindingRev(resolvedBindingRev)) {
+    const targetsResp = await fetchRoutingTargetsForRuntime(
+      runtimeMode,
+      managerServiceBase,
+      managementKey,
+      signal
+    );
+    if (!stillActive()) return null;
+    const match = resolveUniqueRoutingTarget(targetsResp.targets ?? [], {
+      staticId,
+      providerKind,
+      expectedTargetKind: targetKind,
+    });
+    if (match.status === 'duplicate') {
+      throw new ProviderGroupBindingConflictError(
+        'ambiguous_target',
+        `Target static_id "${staticId}" matched ${match.matchCount} routing targets; aborting group write.`,
+        initialPolicy,
+        { code: 'ambiguous_target', status: 409 }
+      );
+    }
+    if (match.status !== 'unique') {
+      throw new ProviderGroupBindingConflictError(
+        'missing_binding_rev',
+        `Target static_id "${staticId}" is not uniquely published with a valid binding_rev in CPA catalog.`,
+        initialPolicy,
+        { code: 'binding_rev_mismatch', status: 409 }
+      );
+    }
+    resolvedKind = match.targetKind;
+    resolvedBindingRev = match.bindingRev;
   }
+
+  let freshPolicy: GroupPolicyResponse;
+  try {
+    freshPolicy = await fetchGroupPolicyForRuntime(
+      runtimeMode,
+      managerServiceBase,
+      managementKey,
+      signal
+    );
+  } catch (err) {
+    if (!stillActive() || isAbortLikeError(err)) return null;
+    throw err;
+  }
+  if (!stillActive()) return null;
+
   const allIdentities = [staticId, ...targetIdentities];
   const { addedGroupIds, removedGroupIds } = computeGroupMembershipDelta(
     initialGroupIds,
@@ -378,6 +1132,7 @@ export async function commitProviderGroupBindingsWithRebase({
     freshPolicy,
     initialGroupIds,
     targetIdentities: allIdentities,
+    targetKind: resolvedKind,
     addedGroupIds,
   });
   if (conflict) {
@@ -387,59 +1142,142 @@ export async function commitProviderGroupBindingsWithRebase({
   const nextGroups = applyGroupMembershipDelta({
     freshGroups: freshPolicy['provider-groups'] ?? [],
     staticId,
+    targetKind: resolvedKind,
     targetIdentities: allIdentities,
     addedGroupIds,
     removedGroupIds,
   });
 
-  if (isCurrent && !isCurrent()) {
-    return null;
-  }
+  const bindings = [
+    buildProviderBindingUpsert({
+      kind: resolvedKind,
+      staticId,
+      expectedBindingRev: resolvedBindingRev,
+      providerName,
+      authIndex,
+    }),
+  ];
 
-  return extensionsApi.saveGroupPolicy(managerServiceBase, managementKey, {
-    etag: freshPolicy.etag,
-    expected_applied_rev: freshPolicy.applied_rev,
-    'provider-groups': nextGroups,
-    'group-routing': freshPolicy['group-routing'],
-    provider_bindings: [
-      {
-        kind: 'provider',
-        static_id: staticId,
-        ...(providerName?.trim() ? { name: providerName.trim() } : {}),
-        ...(authIndex?.trim() ? { auth_index: authIndex.trim() } : {}),
-      },
-    ],
+  const preconditions = validateAndBuildGroupPolicyPreconditions({
+    runtimeMode,
+    policy: freshPolicy,
+    capabilities,
+    connectionEpoch,
+    connectionEpochStr,
+    bindings,
   });
+
+  if (!stillActive()) return null;
+
+  try {
+    const saved = await putGroupPolicyForRuntime(
+      runtimeMode,
+      managerServiceBase,
+      managementKey,
+      preconditions,
+      nextGroups,
+      freshPolicy['group-routing'],
+      bindings,
+      signal
+    );
+    if (!stillActive()) return null;
+    return saved;
+  } catch (err) {
+    if (!stillActive() || isAbortLikeError(err)) {
+      return null;
+    }
+    if (isAmbiguousOrConflictGroupWriteError(err)) {
+      try {
+        const readBackPolicy = await fetchGroupPolicyForRuntime(
+          runtimeMode,
+          managerServiceBase,
+          managementKey,
+          signal
+        );
+        if (!stillActive()) return null;
+        const appliedGroupIds = matchTargetGroupIds(
+          readBackPolicy['provider-groups'] ?? [],
+          [staticId],
+          resolvedKind
+        );
+        if (areIdSetsEqual(appliedGroupIds, selectedGroupIds)) {
+          return readBackPolicy;
+        }
+        const classified = classifyGroupSaveApiError(err, readBackPolicy);
+        if (classified) throw classified;
+      } catch (readBackErr) {
+        if (readBackErr instanceof ProviderGroupBindingConflictError) {
+          throw readBackErr;
+        }
+        if (!stillActive() || isAbortLikeError(readBackErr)) {
+          return null;
+        }
+      }
+    }
+    const classified = classifyGroupSaveApiError(err);
+    if (classified) throw classified;
+    throw err;
+  }
 }
 
 export interface UseProviderGroupBindingOptions {
   enabled: boolean;
+  runtimeMode?: ExtensionRuntimeMode;
   managerServiceBase: string;
+  capabilities?: ExtensionCapabilitiesResponse | null;
+  connectionEpoch?: number;
+  connectionEpochStr?: string;
+  /** Write authorization flag (change bumps monotonic generation so stale writes abort). */
+  canWrite?: boolean;
+  providerKind?: ProviderTargetFamily;
+  targetKind?: GroupMemberKind;
   staticId?: string;
   fallbackName?: string;
   /**
-   * 固定编辑会话标识（如 `openai:0` 或 `openai:new`）；提供后第一步保存更新本地列表
-   * 或补写静态 ID 时不会误重置草稿与初始策略快照。
+   * Stable editing session key (e.g. `openai:0` or `openai:new`); prevents Step 1 local list
+   * updates from resetting group draft and initial policy snapshot.
    */
   sessionKey?: string;
-  /** 第一步保存完成或待重试分组期间锁定当前草稿，避免本地列表更新触发重载。 */
+  /** Preserves draft while Step 1 is locked or Step 2 retry/verification is pending. */
   preserveDraft?: boolean;
+}
+
+export interface VerifyTargetCatalogResult {
+  status: 'verified' | 'missing' | 'duplicate' | 'invalid_binding_rev' | 'error' | 'aborted';
+  target?: RoutingTargetItem;
+  targetKind?: GroupMemberKind;
+  bindingRev?: string;
+  matchCount?: number;
+  appliedRev?: number;
+  message?: string;
 }
 
 export interface ProviderGroupBindingState {
   loading: boolean;
   reloading: boolean;
+  runtimeMode: ExtensionRuntimeMode;
+  targetKind: GroupMemberKind;
   policy: GroupPolicyResponse | null;
   availableGroups: ProviderGroupConfig[];
   initialGroupIds: string[];
   selectedGroupIds: string[];
   setSelectedGroupIds: (next: string[]) => void;
   isDirty: boolean;
+  verifyTargetCatalog: (params: {
+    staticId: string;
+    providerKind?: ProviderTargetFamily;
+    signal?: AbortSignal;
+    isCurrent?: () => boolean;
+  }) => Promise<VerifyTargetCatalogResult>;
   commitBindings: (params: {
     staticId: string;
+    targetKind?: GroupMemberKind;
+    expectedBindingRev?: string;
     providerName?: string;
     authIndex?: string;
     mode?: 'direct' | 'rebase';
+    signal?: AbortSignal;
+    isCurrent?: () => boolean;
   }) => Promise<GroupPolicyResponse | null>;
   reloadLatestPolicy: (options?: {
     preserveDraft?: boolean;
@@ -449,22 +1287,52 @@ export interface ProviderGroupBindingState {
 
 export function useProviderGroupBinding({
   enabled,
+  runtimeMode = 'full_web',
   managerServiceBase,
+  capabilities,
+  connectionEpoch,
+  connectionEpochStr,
+  canWrite = true,
+  providerKind,
+  targetKind: explicitTargetKind,
   staticId,
   fallbackName,
   sessionKey,
   preserveDraft = false,
 }: UseProviderGroupBindingOptions): ProviderGroupBindingState {
-  const managementKey = useDirectAuthStore((state) => state.managementKey);
-  const canQuery = Boolean(enabled && managerServiceBase && managementKey);
-  const scopeKey = canQuery
-    ? sessionKey
-      ? `${managerServiceBase}\u001f${managementKey}\u001f${sessionKey}`
-      : `${managerServiceBase}\u001f${managementKey}\u001f${staticId ?? ''}\u001f${fallbackName ?? ''}`
-    : '';
+  const apiBase = useDirectAuthStore((state) => state?.apiBase ?? '');
+  const managementKey = useDirectAuthStore((state) => state?.managementKey ?? '');
+  const connectionStatus = useDirectAuthStore((state) => state?.connectionStatus ?? 'disconnected');
+
+  const resolvedTargetKind: GroupMemberKind =
+    explicitTargetKind ?? resolveDefaultTargetKindForProvider(providerKind);
+
+  const canQuery =
+    runtimeMode === 'panel_lite'
+      ? Boolean(enabled && apiBase && managementKey)
+      : Boolean(enabled && managerServiceBase && managementKey);
+
+  // Monotonic non-sensitive scope generation (zero plaintext managementKey in React state/keys).
+  // Changes on connection switch (including A->B->A), credential change, permission toggle, or unmount.
+  const epochIdentity =
+    connectionEpochStr ?? (connectionEpoch !== undefined ? String(connectionEpoch) : '');
+  const { scopeGeneration, scopeToken, generationRef, isCurrent } = useMonotonicScopeGeneration(
+    [
+      canQuery,
+      runtimeMode,
+      managerServiceBase,
+      apiBase,
+      connectionStatus,
+      canWrite,
+      epochIdentity,
+      resolvedTargetKind,
+      sessionKey ?? `${staticId ?? ''}\u001f${fallbackName ?? ''}`,
+    ],
+    managementKey
+  );
 
   const [state, setState] = useState<{
-    scopeKey: string;
+    scopeToken: string;
     loaded: boolean;
     reloading: boolean;
     policy: GroupPolicyResponse | null;
@@ -473,7 +1341,7 @@ export function useProviderGroupBinding({
     initialIdentities: string[];
     identityLocked: boolean;
   }>({
-    scopeKey: '',
+    scopeToken: '',
     loaded: false,
     reloading: false,
     policy: null,
@@ -485,34 +1353,33 @@ export function useProviderGroupBinding({
 
   const abortRef = useRef<AbortController | null>(null);
   const reloadRequestIdRef = useRef(0);
-  const latestScopeKeyRef = useRef(scopeKey);
   const latestStaticIdRef = useRef(staticId);
   const latestFallbackNameRef = useRef(fallbackName);
 
   useEffect(() => {
-    latestScopeKeyRef.current = scopeKey;
     latestStaticIdRef.current = staticId;
     latestFallbackNameRef.current = fallbackName;
-  }, [fallbackName, scopeKey, staticId]);
+  }, [fallbackName, staticId]);
 
   useEffect(() => {
-    if (!canQuery || !scopeKey) {
+    if (!canQuery) {
       abortRef.current?.abort();
       return;
     }
 
+    const capturedGen = scopeGeneration;
+    const capturedScopeToken = scopeToken;
     const controller = new AbortController();
     abortRef.current?.abort();
     abortRef.current = controller;
     reloadRequestIdRef.current += 1;
 
-    extensionsApi
-      .getGroupPolicy(managerServiceBase, managementKey, controller.signal)
+    fetchGroupPolicyForRuntime(runtimeMode, managerServiceBase, managementKey, controller.signal)
       .then((res) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || !isCurrent(capturedGen)) return;
         if (res.status === 'trial_hold_uninitialized') {
           setState({
-            scopeKey,
+            scopeToken: capturedScopeToken,
             loaded: true,
             reloading: false,
             policy: null,
@@ -526,9 +1393,13 @@ export function useProviderGroupBinding({
         const identities = Array.from(
           normalizeIdentitySet([latestStaticIdRef.current, latestFallbackNameRef.current])
         );
-        const matched = matchTargetGroupIds(res['provider-groups'] ?? [], identities);
+        const matched = matchTargetGroupIds(
+          res['provider-groups'] ?? [],
+          identities,
+          resolvedTargetKind
+        );
         setState({
-          scopeKey,
+          scopeToken: capturedScopeToken,
           loaded: true,
           reloading: false,
           policy: res,
@@ -539,9 +1410,9 @@ export function useProviderGroupBinding({
         });
       })
       .catch(() => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || !isCurrent(capturedGen)) return;
         setState({
-          scopeKey,
+          scopeToken: capturedScopeToken,
           loaded: true,
           reloading: false,
           policy: null,
@@ -553,14 +1424,20 @@ export function useProviderGroupBinding({
       });
 
     return () => controller.abort();
-  }, [canQuery, managementKey, managerServiceBase, scopeKey]);
+  }, [
+    canQuery,
+    isCurrent,
+    managementKey,
+    managerServiceBase,
+    resolvedTargetKind,
+    runtimeMode,
+    scopeGeneration,
+    scopeToken,
+  ]);
 
-  const inScope = Boolean(scopeKey) && state.scopeKey === scopeKey;
+  const inScope = canQuery && state.scopeToken === scopeToken;
   const policy = inScope ? state.policy : null;
 
-  // When sessionKey is used, the provider's initial staticId/name may arrive right after
-  // mount config fetch completes. Derive initial memberships dynamically while unlocked
-  // so no cascading setState-in-effect is needed and locked Step 1 state is never overwritten.
   const derivedIdentitySet = useMemo(() => {
     if (!inScope || !policy) return EMPTY_STRING_LIST;
     if (!sessionKey || preserveDraft || state.identityLocked) {
@@ -589,12 +1466,17 @@ export function useProviderGroupBinding({
     ) {
       return state.initialGroupIds;
     }
-    return matchTargetGroupIds(policy['provider-groups'] ?? [], derivedIdentitySet);
+    return matchTargetGroupIds(
+      policy['provider-groups'] ?? [],
+      derivedIdentitySet,
+      resolvedTargetKind
+    );
   }, [
     derivedIdentitySet,
     inScope,
     policy,
     preserveDraft,
+    resolvedTargetKind,
     sessionKey,
     state.identityLocked,
     state.initialGroupIds,
@@ -611,9 +1493,10 @@ export function useProviderGroupBinding({
 
   const setSelectedGroupIds = useCallback(
     (next: string[]) => {
-      if (!scopeKey) return;
+      if (!canQuery) return;
+      const activeToken = scopeToken;
       setState((prev) =>
-        prev.scopeKey === scopeKey
+        prev.scopeToken === activeToken
           ? {
               ...prev,
               initialGroupIds,
@@ -622,7 +1505,7 @@ export function useProviderGroupBinding({
               identityLocked: true,
             }
           : {
-              scopeKey,
+              scopeToken: activeToken,
               loaded: true,
               reloading: false,
               policy: null,
@@ -633,7 +1516,7 @@ export function useProviderGroupBinding({
             }
       );
     },
-    [initialGroupIds, initialIdentities, scopeKey]
+    [canQuery, initialGroupIds, initialIdentities, scopeToken]
   );
 
   const reloadLatestPolicy = useCallback(
@@ -641,17 +1524,23 @@ export function useProviderGroupBinding({
       preserveDraft?: boolean;
       extraIdentities?: readonly (string | undefined)[];
     }): Promise<GroupPolicyResponse | null> => {
-      if (!canQuery || !managerServiceBase || !managementKey || !scopeKey) {
+      if (!canQuery) {
         return null;
       }
+      const capturedGen = generationRef.current;
+      const capturedToken = scopeToken;
       const reqId = (reloadRequestIdRef.current += 1);
-      setState((prev) => (prev.scopeKey === scopeKey ? { ...prev, reloading: true } : prev));
+      setState((prev) => (prev.scopeToken === capturedToken ? { ...prev, reloading: true } : prev));
       try {
-        const fresh = await extensionsApi.getGroupPolicy(managerServiceBase, managementKey);
-        if (reloadRequestIdRef.current !== reqId) return null;
+        const fresh = await fetchGroupPolicyForRuntime(
+          runtimeMode,
+          managerServiceBase,
+          managementKey
+        );
+        if (reloadRequestIdRef.current !== reqId || !isCurrent(capturedGen)) return null;
         if (fresh.status === 'trial_hold_uninitialized') {
           setState((prev) =>
-            prev.scopeKey === scopeKey
+            prev.scopeToken === capturedToken
               ? {
                   ...prev,
                   loaded: true,
@@ -674,9 +1563,9 @@ export function useProviderGroupBinding({
         );
         const freshGroups = fresh['provider-groups'] ?? [];
         const validGroupIdSet = new Set(freshGroups.map((g) => g.id));
-        const matched = matchTargetGroupIds(freshGroups, identities);
+        const matched = matchTargetGroupIds(freshGroups, identities, resolvedTargetKind);
         setState((prev) => {
-          if (prev.scopeKey !== scopeKey) return prev;
+          if (prev.scopeToken !== capturedToken) return prev;
           const prevSelected = prev.selectedGroupIds ?? matched;
           const nextSelected = options?.preserveDraft
             ? prevSelected.filter((id) => validGroupIdSet.has(id))
@@ -694,68 +1583,187 @@ export function useProviderGroupBinding({
         });
         return fresh;
       } catch (err) {
-        if (reloadRequestIdRef.current === reqId) {
-          setState((prev) => (prev.scopeKey === scopeKey ? { ...prev, reloading: false } : prev));
+        if (reloadRequestIdRef.current === reqId && isCurrent(capturedGen)) {
+          setState((prev) =>
+            prev.scopeToken === capturedToken ? { ...prev, reloading: false } : prev
+          );
         }
         throw err;
       }
     },
-    [canQuery, initialIdentities, managementKey, managerServiceBase, scopeKey]
+    [
+      canQuery,
+      generationRef,
+      initialIdentities,
+      isCurrent,
+      managementKey,
+      managerServiceBase,
+      resolvedTargetKind,
+      runtimeMode,
+      scopeToken,
+    ]
   );
 
-  const commitBindings = useCallback(
+  const verifyTargetCatalog: ProviderGroupBindingState['verifyTargetCatalog'] = useCallback(
+    async ({
+      staticId: targetStaticId,
+      providerKind: overrideProviderKind,
+      signal,
+      isCurrent: callerIsCurrent,
+    }) => {
+      const capturedGen = generationRef.current;
+      const stillActive = () =>
+        !signal?.aborted &&
+        isCurrent(capturedGen) &&
+        (!callerIsCurrent || callerIsCurrent());
+
+      if (!canQuery || !stillActive()) {
+        return { status: 'aborted' };
+      }
+
+      try {
+        const res = await fetchRoutingTargetsForRuntime(
+          runtimeMode,
+          managerServiceBase,
+          managementKey,
+          signal
+        );
+        if (!stillActive()) {
+          return { status: 'aborted' };
+        }
+        const match = resolveUniqueRoutingTarget(res.targets ?? [], {
+          staticId: targetStaticId,
+          providerKind: overrideProviderKind ?? providerKind,
+          expectedTargetKind: explicitTargetKind,
+        });
+        if (match.status === 'unique') {
+          return {
+            status: 'verified',
+            target: match.target,
+            targetKind: match.targetKind,
+            bindingRev: match.bindingRev,
+            appliedRev: res.applied_rev,
+          };
+        }
+        if (match.status === 'duplicate') {
+          return {
+            status: 'duplicate',
+            matchCount: match.matchCount,
+            message: `CPA target catalog contains ${match.matchCount} duplicate entries for static_id "${targetStaticId}".`,
+          };
+        }
+        if (match.status === 'invalid_binding_rev') {
+          return {
+            status: 'invalid_binding_rev',
+            target: match.target,
+            message: `CPA target catalog entry "${targetStaticId}" is missing a valid binding_rev.`,
+          };
+        }
+        return {
+          status: 'missing',
+          message: `CPA target catalog has not yet published static_id "${targetStaticId}".`,
+        };
+      } catch (err) {
+        if (!stillActive() || isAbortLikeError(err)) {
+          return { status: 'aborted' };
+        }
+        return {
+          status: 'error',
+          message: err instanceof Error ? err.message : String(err ?? ''),
+        };
+      }
+    },
+    [
+      canQuery,
+      explicitTargetKind,
+      generationRef,
+      isCurrent,
+      managementKey,
+      managerServiceBase,
+      providerKind,
+      runtimeMode,
+    ]
+  );
+
+  const commitBindings: ProviderGroupBindingState['commitBindings'] = useCallback(
     async ({
       staticId: resolvedStaticId,
+      targetKind: overrideTargetKind,
+      expectedBindingRev,
       providerName,
       authIndex,
       mode = 'direct',
-    }: {
-      staticId: string;
-      providerName?: string;
-      authIndex?: string;
-      mode?: 'direct' | 'rebase';
+      signal,
+      isCurrent: callerIsCurrent,
     }) => {
-      if (!canQuery || !policy || !managerServiceBase || !managementKey || !isDirty) {
+      if (!canQuery || !canWrite || !policy || !isDirty) {
         return null;
       }
-      const activeScopeKey = scopeKey;
-      const isCurrentScope = () => latestScopeKeyRef.current === activeScopeKey;
+      const capturedGen = generationRef.current;
+      const capturedToken = scopeToken;
+      const isStillCurrent = () =>
+        !signal?.aborted &&
+        isCurrent(capturedGen) &&
+        (!callerIsCurrent || callerIsCurrent());
+      if (!isStillCurrent()) {
+        return null;
+      }
+
+      const effectiveTargetKind = overrideTargetKind ?? resolvedTargetKind;
       const targetIdentities = [
         resolvedStaticId,
         ...initialIdentities,
         latestStaticIdRef.current,
         latestFallbackNameRef.current,
       ];
+
       const saved =
         mode === 'rebase'
           ? await commitProviderGroupBindingsWithRebase({
+              runtimeMode,
               managerServiceBase,
               managementKey,
               initialPolicy: policy,
+              capabilities,
+              connectionEpoch,
+              connectionEpochStr,
+              providerKind,
+              targetKind: effectiveTargetKind,
               initialGroupIds,
               selectedGroupIds,
               staticId: resolvedStaticId,
+              expectedBindingRev,
               providerName,
               authIndex,
               targetIdentities,
-              isCurrent: isCurrentScope,
+              isCurrent: isStillCurrent,
+              signal,
             })
           : await commitProviderGroupBindings({
+              runtimeMode,
               managerServiceBase,
               managementKey,
               policy,
+              capabilities,
+              connectionEpoch,
+              connectionEpochStr,
+              providerKind,
+              targetKind: effectiveTargetKind,
               staticId: resolvedStaticId,
+              expectedBindingRev,
               providerName,
               authIndex,
               selectedGroupIds,
               initialGroupIds,
               targetIdentities,
+              isCurrent: isStillCurrent,
+              signal,
             });
-      if (!saved || !isCurrentScope()) {
+      if (!saved || !isStillCurrent()) {
         return null;
       }
       setState((prev) =>
-        prev.scopeKey === activeScopeKey
+        prev.scopeToken === capturedToken
           ? {
               ...prev,
               policy: saved,
@@ -772,13 +1780,22 @@ export function useProviderGroupBinding({
     },
     [
       canQuery,
+      canWrite,
+      capabilities,
+      connectionEpoch,
+      connectionEpochStr,
+      generationRef,
       initialGroupIds,
       initialIdentities,
+      isCurrent,
       isDirty,
       managementKey,
       managerServiceBase,
       policy,
-      scopeKey,
+      providerKind,
+      resolvedTargetKind,
+      runtimeMode,
+      scopeToken,
       selectedGroupIds,
     ]
   );
@@ -786,12 +1803,15 @@ export function useProviderGroupBinding({
   return {
     loading,
     reloading,
+    runtimeMode,
+    targetKind: resolvedTargetKind,
     policy,
     availableGroups: policy?.['provider-groups'] ?? EMPTY_GROUPS,
     initialGroupIds,
     selectedGroupIds,
     setSelectedGroupIds,
     isDirty,
+    verifyTargetCatalog,
     commitBindings,
     reloadLatestPolicy,
   };

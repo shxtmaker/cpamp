@@ -5,11 +5,16 @@
 
 export type ExtensionCapabilityKey =
   | 'group_routing_v1'
+  | 'group_binding_guard_v1'
   | 'runtime_lease_v1'
+  | 'lease_guard_v1'
   | 'quota_read_v1'
   | 'diagnostic_run_v1'
+  | 'diagnostic_binding_v1'
   | 'key_headers_v1'
   | 'oauth_extensions_v1';
+
+export type WireUint64 = number | string;
 
 export type ExtensionReadStatus = 'ok' | 'trial_hold_uninitialized' | 'unsupported';
 
@@ -98,8 +103,10 @@ export interface ExtensionCapabilitiesResponse {
   identity_persisted?: boolean;
   boot_id?: string;
   connection_epoch?: number;
+  connection_epoch_str?: string;
   contract_version?: string;
   applied_rev?: number;
+  applied_rev_str?: string;
   capabilities: ExtensionCapabilityKey[];
   allowed_actions?: Array<ExtensionAllowedAction | string>;
   last_confirmed_at_ms?: number;
@@ -164,6 +171,7 @@ export interface ProviderQuotaSnapshot {
   target_id: string;
   binding_rev?: string;
   source: ProviderQuotaSource | string;
+  scope_key?: string;
   status:
     | 'ok'
     | 'stale'
@@ -188,6 +196,9 @@ export interface ProviderQuotaSnapshot {
     expires_at_ms?: number;
     suppressed?: boolean;
     suppressed_reason?: string;
+    status?: 'active' | 'suppressed' | 'binding_mismatch' | 'revoked' | 'expired' | 'unverified' | string;
+    binding_matched?: boolean | null;
+    current_binding_rev?: string | null;
   } | null;
   metrics: QuotaMetricItem[];
   key_breakdowns?: ProviderQuotaKeyBreakdown[];
@@ -226,6 +237,8 @@ export interface ProviderQuotaQueryRequest {
 export interface ProviderQuotaQueryResponse {
   status: ExtensionReadStatus;
   server_id?: string;
+  connection_epoch?: number;
+  connection_epoch_str?: string;
   items: ProviderQuotaSnapshot[];
 }
 
@@ -276,6 +289,7 @@ export interface GroupRoutingConfig {
 export interface ProviderBindingUpsert {
   kind: GroupMemberKind;
   static_id: string;
+  expected_binding_rev?: string;
   name?: string;
   auth_index?: string;
 }
@@ -284,7 +298,10 @@ export interface GroupPolicyResponse {
   status?: ExtensionReadStatus;
   server_id: string;
   boot_id?: string;
+  connection_epoch?: number;
+  connection_epoch_str?: string;
   applied_rev: number;
+  applied_rev_str?: string;
   etag: string;
   'provider-groups': ProviderGroupConfig[];
   'group-routing': GroupRoutingConfig;
@@ -292,7 +309,10 @@ export interface GroupPolicyResponse {
 
 export interface GroupPolicySaveRequest {
   etag: string;
-  expected_applied_rev?: number;
+  expected_applied_rev?: WireUint64;
+  expected_server_id?: string;
+  expected_boot_id?: string;
+  expected_connection_epoch?: WireUint64;
   preview_id?: string;
   'provider-groups': ProviderGroupConfig[];
   'group-routing': GroupRoutingConfig;
@@ -325,28 +345,78 @@ export interface RoutingTargetsResponse {
   status?: ExtensionReadStatus;
   server_id: string;
   boot_id?: string;
+  connection_epoch?: number;
+  connection_epoch_str?: string;
   applied_rev: number;
+  applied_rev_str?: string;
   targets: RoutingTargetItem[];
+}
+
+export interface RoutingPreviewMemberDiffItem {
+  kind: GroupMemberKind | string;
+  id: string;
+  binding_rev?: string;
+}
+
+export interface RoutingPreviewMemberDiff {
+  group_id: string;
+  added?: RoutingPreviewMemberDiffItem[];
+  removed?: RoutingPreviewMemberDiffItem[];
+}
+
+export interface RoutingPreviewResolvedBinding {
+  kind: GroupMemberKind | string;
+  static_id: string;
+  target_id: string;
+  binding_rev: string;
+  auth_index?: string;
+  name?: string;
 }
 
 export interface RoutingPreviewRequest {
   'provider-groups': ProviderGroupConfig[];
   'group-routing': GroupRoutingConfig;
+  provider_bindings?: ProviderBindingUpsert[];
+  etag?: string;
+  expected_applied_rev?: WireUint64;
+  expected_server_id?: string;
+  expected_boot_id?: string;
+  expected_connection_epoch?: WireUint64;
   sample_model?: string;
   sample_client_id?: string;
 }
 
 export interface RoutingPreviewResponse {
+  status?: ExtensionReadStatus;
   preview_id: string;
   valid: boolean;
+  preview_required?: boolean;
   warnings: string[];
   errors: string[];
   affected_clients?: string[];
   resolved_chain?: string[];
+  server_id?: string;
+  boot_id?: string;
+  connection_epoch?: number;
+  connection_epoch_str?: string;
+  applied_rev?: number;
+  applied_rev_str?: string;
+  etag?: string;
+  member_diff?: RoutingPreviewMemberDiff[];
+  resolved_bindings?: RoutingPreviewResolvedBinding[];
 }
+
+export type RuntimeOverrideSlotStatus =
+  | 'active'
+  | 'suppressed'
+  | 'binding_mismatch'
+  | 'revoked'
+  | 'expired'
+  | 'unverified';
 
 export interface RuntimeOverrideSlot {
   slot_id: string;
+  operation_id?: string;
   server_id: string;
   boot_id: string;
   target_kind: GroupMemberKind;
@@ -359,12 +429,16 @@ export interface RuntimeOverrideSlot {
   action: 'cooldown' | 'deprioritize';
   writer_epoch: number;
   revision: number;
+  revoked_from_revision?: number;
   ttl_seconds: number;
   remaining_seconds: number;
   policy_deadline_ms?: number;
   active: boolean;
   suppressed?: boolean;
   suppressed_reason?: string;
+  status?: RuntimeOverrideSlotStatus | string;
+  binding_matched?: boolean | null;
+  current_binding_rev?: string | null;
   updated_at_ms: number;
   expires_at_ms?: number;
 }

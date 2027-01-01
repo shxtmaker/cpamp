@@ -54,7 +54,7 @@ func newHealthyAuthority() *fakeAuthority {
 				BootID:            "boot-001",
 				ContractVersion:   "v1",
 				AppliedRev:        1,
-				Capabilities:      []string{cpaext.CapGroupRoutingV1, cpaext.CapKeyHeadersV1},
+				Capabilities:      []string{cpaext.CapGroupRoutingV1, cpaext.CapGroupBindingGuardV1, cpaext.CapKeyHeadersV1},
 			},
 		},
 		writeAllowed: true,
@@ -359,10 +359,15 @@ func TestPreviewChainResolutionAndHighRiskPreviewIDConfirmation(t *testing.T) {
 
 	// 1. Preview bound client with explicit group prefix preserving embedded slash and suffix.
 	prevBound, err := svc.Preview(ctx, "tab-session-A", RoutingPreviewRequest{
-		ProviderGroups: candidateGroups,
-		GroupRouting:   denyRouting,
-		SampleModel:    "@group/coding-backup/openrouter/claude-3.7-sonnet(high)",
-		SampleClientID: "c_ide",
+		ETag:                    `"rev-1"`,
+		ExpectedAppliedRev:      SafeUint64Ptr(1),
+		ExpectedServerID:        "srv-alpha",
+		ExpectedBootID:          "boot-001",
+		ExpectedConnectionEpoch: SafeUint64Ptr(1),
+		ProviderGroups:          candidateGroups,
+		GroupRouting:            denyRouting,
+		SampleModel:             "@group/coding-backup/openrouter/claude-3.7-sonnet(high)",
+		SampleClientID:          "c_ide",
 	})
 	if err != nil {
 		t.Fatalf("Preview bound client: %v", err)
@@ -382,9 +387,13 @@ func TestPreviewChainResolutionAndHighRiskPreviewIDConfirmation(t *testing.T) {
 
 	// 2. Saving high-risk default->deny without preview_id is rejected (428).
 	_, err = svc.SaveGroupPolicy(ctx, "tab-session-A", `"rev-1"`, GroupPolicySaveRequest{
-		ETag:           `"rev-1"`,
-		ProviderGroups: candidateGroups,
-		GroupRouting:   denyRouting,
+		ETag:                    `"rev-1"`,
+		ExpectedAppliedRev:      SafeUint64Ptr(1),
+		ExpectedServerID:        "srv-alpha",
+		ExpectedBootID:          "boot-001",
+		ExpectedConnectionEpoch: SafeUint64Ptr(1),
+		ProviderGroups:          candidateGroups,
+		GroupRouting:            denyRouting,
 	})
 	if !errors.Is(err, ErrPreviewRequired) || HTTPStatusOf(err) != http.StatusPreconditionRequired {
 		t.Fatalf("expected 428 ErrPreviewRequired without preview_id, got %v", err)
@@ -392,10 +401,14 @@ func TestPreviewChainResolutionAndHighRiskPreviewIDConfirmation(t *testing.T) {
 
 	// 3. Missing client session header is rejected (400).
 	_, err = svc.SaveGroupPolicy(ctx, "", `"rev-1"`, GroupPolicySaveRequest{
-		ETag:           `"rev-1"`,
-		PreviewID:      prevBound.PreviewID,
-		ProviderGroups: candidateGroups,
-		GroupRouting:   denyRouting,
+		ETag:                    `"rev-1"`,
+		ExpectedAppliedRev:      SafeUint64Ptr(1),
+		ExpectedServerID:        "srv-alpha",
+		ExpectedBootID:          "boot-001",
+		ExpectedConnectionEpoch: SafeUint64Ptr(1),
+		PreviewID:               prevBound.PreviewID,
+		ProviderGroups:          candidateGroups,
+		GroupRouting:            denyRouting,
 	})
 	if !errors.Is(err, ErrClientSessionRequired) || HTTPStatusOf(err) != http.StatusBadRequest {
 		t.Fatalf("expected 400 ErrClientSessionRequired, got %v", err)
@@ -403,10 +416,14 @@ func TestPreviewChainResolutionAndHighRiskPreviewIDConfirmation(t *testing.T) {
 
 	// 4. Different browser tab session is rejected (409 ErrPreviewSessionMismatch).
 	_, err = svc.SaveGroupPolicy(ctx, "tab-session-B", `"rev-1"`, GroupPolicySaveRequest{
-		ETag:           `"rev-1"`,
-		PreviewID:      prevBound.PreviewID,
-		ProviderGroups: candidateGroups,
-		GroupRouting:   denyRouting,
+		ETag:                    `"rev-1"`,
+		ExpectedAppliedRev:      SafeUint64Ptr(1),
+		ExpectedServerID:        "srv-alpha",
+		ExpectedBootID:          "boot-001",
+		ExpectedConnectionEpoch: SafeUint64Ptr(1),
+		PreviewID:               prevBound.PreviewID,
+		ProviderGroups:          candidateGroups,
+		GroupRouting:            denyRouting,
 	})
 	if !errors.Is(err, ErrPreviewSessionMismatch) || HTTPStatusOf(err) != http.StatusConflict {
 		t.Fatalf("expected 409 ErrPreviewSessionMismatch, got %v", err)
@@ -416,10 +433,14 @@ func TestPreviewChainResolutionAndHighRiskPreviewIDConfirmation(t *testing.T) {
 	mutatedRouting := denyRouting
 	mutatedRouting.MaxAttempts = 5
 	_, err = svc.SaveGroupPolicy(ctx, "tab-session-A", `"rev-1"`, GroupPolicySaveRequest{
-		ETag:           `"rev-1"`,
-		PreviewID:      prevBound.PreviewID,
-		ProviderGroups: candidateGroups,
-		GroupRouting:   mutatedRouting,
+		ETag:                    `"rev-1"`,
+		ExpectedAppliedRev:      SafeUint64Ptr(1),
+		ExpectedServerID:        "srv-alpha",
+		ExpectedBootID:          "boot-001",
+		ExpectedConnectionEpoch: SafeUint64Ptr(1),
+		PreviewID:               prevBound.PreviewID,
+		ProviderGroups:          candidateGroups,
+		GroupRouting:            mutatedRouting,
 	})
 	if !errors.Is(err, ErrPreviewDigestMismatch) || HTTPStatusOf(err) != http.StatusConflict {
 		t.Fatalf("expected 409 ErrPreviewDigestMismatch, got %v", err)
@@ -428,10 +449,14 @@ func TestPreviewChainResolutionAndHighRiskPreviewIDConfirmation(t *testing.T) {
 	// 6. Expired preview_id is rejected using virtual clock (no time.Sleep).
 	now = now.Add(3 * time.Minute)
 	_, err = svc.SaveGroupPolicy(ctx, "tab-session-A", `"rev-1"`, GroupPolicySaveRequest{
-		ETag:           `"rev-1"`,
-		PreviewID:      prevBound.PreviewID,
-		ProviderGroups: candidateGroups,
-		GroupRouting:   denyRouting,
+		ETag:                    `"rev-1"`,
+		ExpectedAppliedRev:      SafeUint64Ptr(1),
+		ExpectedServerID:        "srv-alpha",
+		ExpectedBootID:          "boot-001",
+		ExpectedConnectionEpoch: SafeUint64Ptr(1),
+		PreviewID:               prevBound.PreviewID,
+		ProviderGroups:          candidateGroups,
+		GroupRouting:            denyRouting,
 	})
 	if !errors.Is(err, ErrPreviewExpired) || HTTPStatusOf(err) != http.StatusConflict {
 		t.Fatalf("expected 409 ErrPreviewExpired, got %v", err)
@@ -439,18 +464,27 @@ func TestPreviewChainResolutionAndHighRiskPreviewIDConfirmation(t *testing.T) {
 
 	// 7. Re-previewing and saving with exact session + policy succeeds, and preview_id is single-use.
 	prevFresh, err := svc.Preview(ctx, "tab-session-A", RoutingPreviewRequest{
-		ProviderGroups: candidateGroups,
-		GroupRouting:   denyRouting,
-		SampleModel:    "deepseek-r1",
+		ETag:                    `"rev-1"`,
+		ExpectedAppliedRev:      SafeUint64Ptr(1),
+		ExpectedServerID:        "srv-alpha",
+		ExpectedBootID:          "boot-001",
+		ExpectedConnectionEpoch: SafeUint64Ptr(1),
+		ProviderGroups:          candidateGroups,
+		GroupRouting:            denyRouting,
+		SampleModel:             "deepseek-r1",
 	})
 	if err != nil || !prevFresh.Valid {
 		t.Fatalf("fresh preview failed: %+v %v", prevFresh, err)
 	}
 	saved, err := svc.SaveGroupPolicy(ctx, "tab-session-A", `"rev-1"`, GroupPolicySaveRequest{
-		ETag:           `"rev-1"`,
-		PreviewID:      prevFresh.PreviewID,
-		ProviderGroups: candidateGroups,
-		GroupRouting:   denyRouting,
+		ETag:                    `"rev-1"`,
+		ExpectedAppliedRev:      SafeUint64Ptr(1),
+		ExpectedServerID:        "srv-alpha",
+		ExpectedBootID:          "boot-001",
+		ExpectedConnectionEpoch: SafeUint64Ptr(1),
+		PreviewID:               prevFresh.PreviewID,
+		ProviderGroups:          candidateGroups,
+		GroupRouting:            denyRouting,
 	})
 	if err != nil {
 		t.Fatalf("SaveGroupPolicy with valid preview_id failed: %v", err)
@@ -460,10 +494,14 @@ func TestPreviewChainResolutionAndHighRiskPreviewIDConfirmation(t *testing.T) {
 	}
 	// Replaying consumed preview_id must be rejected.
 	_, err = svc.SaveGroupPolicy(ctx, "tab-session-A", `"rev-2"`, GroupPolicySaveRequest{
-		ETag:           `"rev-2"`,
-		PreviewID:      prevFresh.PreviewID,
-		ProviderGroups: candidateGroups,
-		GroupRouting:   denyRouting,
+		ETag:                    `"rev-2"`,
+		ExpectedAppliedRev:      SafeUint64Ptr(2),
+		ExpectedServerID:        "srv-alpha",
+		ExpectedBootID:          "boot-001",
+		ExpectedConnectionEpoch: SafeUint64Ptr(1),
+		PreviewID:               prevFresh.PreviewID,
+		ProviderGroups:          candidateGroups,
+		GroupRouting:            denyRouting,
 	})
 	if !errors.Is(err, ErrPreviewInvalid) {
 		t.Fatalf("replaying consumed preview_id = %v, want ErrPreviewInvalid", err)
@@ -478,8 +516,12 @@ func TestConcurrentSameETagSaveReturns412ToLoser(t *testing.T) {
 	svc := New(auth, Options{})
 
 	saveReq := GroupPolicySaveRequest{
-		ETag:           `"rev-1"`,
-		ProviderGroups: auth.policy.ProviderGroups,
+		ETag:                    `"rev-1"`,
+		ExpectedAppliedRev:      SafeUint64Ptr(1),
+		ExpectedServerID:        "srv-alpha",
+		ExpectedBootID:          "boot-001",
+		ExpectedConnectionEpoch: SafeUint64Ptr(1),
+		ProviderGroups:          auth.policy.ProviderGroups,
 		GroupRouting: cpaext.GroupRoutingDTO{
 			Enabled:       true,
 			MaxAttempts:   4,
@@ -550,8 +592,13 @@ func TestABAGenerationValidationAndIdentityPersistence(t *testing.T) {
 		denyRouting.UnboundPolicy = unboundPolicyDeny
 
 		prev, err := svc.Preview(ctx, "sess-aba", RoutingPreviewRequest{
-			ProviderGroups: auth.policy.ProviderGroups,
-			GroupRouting:   denyRouting,
+			ETag:                    `"rev-1"`,
+			ExpectedAppliedRev:      SafeUint64Ptr(1),
+			ExpectedServerID:        "srv-alpha",
+			ExpectedBootID:          "boot-001",
+			ExpectedConnectionEpoch: SafeUint64Ptr(1),
+			ProviderGroups:          auth.policy.ProviderGroups,
+			GroupRouting:            denyRouting,
 		})
 		if err != nil || !prev.Valid {
 			t.Fatalf("Preview failed: %+v %v", prev, err)
@@ -574,10 +621,14 @@ func TestABAGenerationValidationAndIdentityPersistence(t *testing.T) {
 		auth.mu.Unlock()
 
 		_, err = svc.SaveGroupPolicy(ctx, "sess-aba", `"rev-1"`, GroupPolicySaveRequest{
-			ETag:           `"rev-1"`,
-			PreviewID:      prev.PreviewID,
-			ProviderGroups: auth.policy.ProviderGroups,
-			GroupRouting:   denyRouting,
+			ETag:                    `"rev-1"`,
+			ExpectedAppliedRev:      SafeUint64Ptr(1),
+			ExpectedServerID:        "srv-alpha",
+			ExpectedBootID:          "boot-001",
+			ExpectedConnectionEpoch: SafeUint64Ptr(3),
+			PreviewID:               prev.PreviewID,
+			ProviderGroups:          auth.policy.ProviderGroups,
+			GroupRouting:            denyRouting,
 		})
 		if !errors.Is(err, ErrGenerationMismatch) || HTTPStatusOf(err) != http.StatusConflict {
 			t.Fatalf("expected 409 ErrGenerationMismatch on A->B->A preview replay, got %v", err)
@@ -655,9 +706,13 @@ func TestUnsupportedCPA404NeverFallsBackToV0(t *testing.T) {
 		t.Fatalf("GetGroupPolicy on 404 CPA = (%+v, %v), want status=%s", policyResp, err, StatusUnsupported)
 	}
 	_, err = svc.SaveGroupPolicy(ctx, "sess", `"rev-1"`, GroupPolicySaveRequest{
-		ETag:           `"rev-1"`,
-		ProviderGroups: auth.policy.ProviderGroups,
-		GroupRouting:   auth.policy.GroupRouting,
+		ETag:                    `"rev-1"`,
+		ExpectedAppliedRev:      SafeUint64Ptr(1),
+		ExpectedServerID:        "srv-alpha",
+		ExpectedBootID:          "boot-001",
+		ExpectedConnectionEpoch: SafeUint64Ptr(1),
+		ProviderGroups:          auth.policy.ProviderGroups,
+		GroupRouting:            auth.policy.GroupRouting,
 	})
 	if !errors.Is(err, ErrUnsupported) || HTTPStatusOf(err) != http.StatusNotImplemented {
 		t.Fatalf("SaveGroupPolicy on 404 CPA = %v, want 501 ErrUnsupported", err)
@@ -735,9 +790,13 @@ func TestTrialHoldSafeReadAndWriteFreezeWithRealSQLite(t *testing.T) {
 	// 3. Once Trial Hold releases, writes succeed and record an audit event.
 	trialActive = false
 	saved, err := svc.SaveGroupPolicy(ctx, "sess-live", `"rev-1"`, GroupPolicySaveRequest{
-		ETag:           `"rev-1"`,
-		ProviderGroups: auth.policy.ProviderGroups,
-		GroupRouting:   auth.policy.GroupRouting,
+		ETag:                    `"rev-1"`,
+		ExpectedAppliedRev:      SafeUint64Ptr(1),
+		ExpectedServerID:        "srv-alpha",
+		ExpectedBootID:          "boot-001",
+		ExpectedConnectionEpoch: SafeUint64Ptr(1),
+		ProviderGroups:          auth.policy.ProviderGroups,
+		GroupRouting:            auth.policy.GroupRouting,
 	})
 	if err != nil || saved.AppliedRev != 2 {
 		t.Fatalf("SaveGroupPolicy after Trial Hold release = (%+v, %v)", saved, err)
@@ -938,9 +997,13 @@ func TestDisabledDenyToEnabledDenyAndStalePreviewHandling(t *testing.T) {
 
 		// Direct save without preview_id must return HTTP 428 with PreviewRequired=true.
 		_, err := svc.SaveGroupPolicy(ctx, "tab-f07", `"rev-1"`, GroupPolicySaveRequest{
-			ETag:           `"rev-1"`,
-			ProviderGroups: auth.policy.ProviderGroups,
-			GroupRouting:   nextRouting,
+			ETag:                    `"rev-1"`,
+			ExpectedAppliedRev:      SafeUint64Ptr(1),
+			ExpectedServerID:        "srv-alpha",
+			ExpectedBootID:          "boot-001",
+			ExpectedConnectionEpoch: SafeUint64Ptr(1),
+			ProviderGroups:          auth.policy.ProviderGroups,
+			GroupRouting:            nextRouting,
 		})
 		var se *ServiceError
 		if !errors.Is(err, ErrPreviewRequired) || !errors.As(err, &se) ||
@@ -952,8 +1015,13 @@ func TestDisabledDenyToEnabledDenyAndStalePreviewHandling(t *testing.T) {
 
 		// Preview reports PreviewRequired=true and issues a valid preview_id.
 		prev, err := svc.Preview(ctx, "tab-f07", RoutingPreviewRequest{
-			ProviderGroups: auth.policy.ProviderGroups,
-			GroupRouting:   nextRouting,
+			ETag:                    `"rev-1"`,
+			ExpectedAppliedRev:      SafeUint64Ptr(1),
+			ExpectedServerID:        "srv-alpha",
+			ExpectedBootID:          "boot-001",
+			ExpectedConnectionEpoch: SafeUint64Ptr(1),
+			ProviderGroups:          auth.policy.ProviderGroups,
+			GroupRouting:            nextRouting,
 		})
 		if err != nil || !prev.Valid || !prev.PreviewRequired || prev.PreviewID == "" {
 			t.Fatalf("Preview = (%#v, %v), want valid preview with PreviewRequired=true", prev, err)
@@ -962,10 +1030,14 @@ func TestDisabledDenyToEnabledDenyAndStalePreviewHandling(t *testing.T) {
 		// Expired preview_id fails cleanly with 409 preview_expired and PreviewRequired=true.
 		now = now.Add(3 * time.Minute)
 		_, err = svc.SaveGroupPolicy(ctx, "tab-f07", `"rev-1"`, GroupPolicySaveRequest{
-			ETag:           `"rev-1"`,
-			PreviewID:      prev.PreviewID,
-			ProviderGroups: auth.policy.ProviderGroups,
-			GroupRouting:   nextRouting,
+			ETag:                    `"rev-1"`,
+			ExpectedAppliedRev:      SafeUint64Ptr(1),
+			ExpectedServerID:        "srv-alpha",
+			ExpectedBootID:          "boot-001",
+			ExpectedConnectionEpoch: SafeUint64Ptr(1),
+			PreviewID:               prev.PreviewID,
+			ProviderGroups:          auth.policy.ProviderGroups,
+			GroupRouting:            nextRouting,
 		})
 		se = nil
 		if !errors.Is(err, ErrPreviewExpired) || !errors.As(err, &se) ||
@@ -977,17 +1049,26 @@ func TestDisabledDenyToEnabledDenyAndStalePreviewHandling(t *testing.T) {
 
 		// Fresh preview + save succeeds.
 		prev2, err := svc.Preview(ctx, "tab-f07", RoutingPreviewRequest{
-			ProviderGroups: auth.policy.ProviderGroups,
-			GroupRouting:   nextRouting,
+			ETag:                    `"rev-1"`,
+			ExpectedAppliedRev:      SafeUint64Ptr(1),
+			ExpectedServerID:        "srv-alpha",
+			ExpectedBootID:          "boot-001",
+			ExpectedConnectionEpoch: SafeUint64Ptr(1),
+			ProviderGroups:          auth.policy.ProviderGroups,
+			GroupRouting:            nextRouting,
 		})
 		if err != nil || !prev2.Valid || !prev2.PreviewRequired {
 			t.Fatalf("re-preview failed: (%#v, %v)", prev2, err)
 		}
 		saved, err := svc.SaveGroupPolicy(ctx, "tab-f07", `"rev-1"`, GroupPolicySaveRequest{
-			ETag:           `"rev-1"`,
-			PreviewID:      prev2.PreviewID,
-			ProviderGroups: auth.policy.ProviderGroups,
-			GroupRouting:   nextRouting,
+			ETag:                    `"rev-1"`,
+			ExpectedAppliedRev:      SafeUint64Ptr(1),
+			ExpectedServerID:        "srv-alpha",
+			ExpectedBootID:          "boot-001",
+			ExpectedConnectionEpoch: SafeUint64Ptr(1),
+			PreviewID:               prev2.PreviewID,
+			ProviderGroups:          auth.policy.ProviderGroups,
+			GroupRouting:            nextRouting,
 		})
 		if err != nil || saved.AppliedRev != 2 || !saved.GroupRouting.Enabled {
 			t.Fatalf("SaveGroupPolicy with fresh preview_id = (%#v, %v)", saved, err)
@@ -1002,8 +1083,13 @@ func TestDisabledDenyToEnabledDenyAndStalePreviewHandling(t *testing.T) {
 		routingV1 := auth.policy.GroupRouting
 		routingV1.MaxAttempts = 4
 		prev, err := svc.Preview(ctx, "tab-normal", RoutingPreviewRequest{
-			ProviderGroups: auth.policy.ProviderGroups,
-			GroupRouting:   routingV1,
+			ETag:                    `"rev-1"`,
+			ExpectedAppliedRev:      SafeUint64Ptr(1),
+			ExpectedServerID:        "srv-alpha",
+			ExpectedBootID:          "boot-001",
+			ExpectedConnectionEpoch: SafeUint64Ptr(1),
+			ProviderGroups:          auth.policy.ProviderGroups,
+			GroupRouting:            routingV1,
 		})
 		if err != nil || !prev.Valid || prev.PreviewRequired || prev.PreviewID == "" {
 			t.Fatalf("routine preview = (%#v, %v), want Valid=true PreviewRequired=false", prev, err)
@@ -1014,10 +1100,14 @@ func TestDisabledDenyToEnabledDenyAndStalePreviewHandling(t *testing.T) {
 		routingV2 := auth.policy.GroupRouting
 		routingV2.MaxAttempts = 5
 		_, err = svc.SaveGroupPolicy(ctx, "tab-normal", `"rev-1"`, GroupPolicySaveRequest{
-			ETag:           `"rev-1"`,
-			PreviewID:      prev.PreviewID,
-			ProviderGroups: auth.policy.ProviderGroups,
-			GroupRouting:   routingV2,
+			ETag:                    `"rev-1"`,
+			ExpectedAppliedRev:      SafeUint64Ptr(1),
+			ExpectedServerID:        "srv-alpha",
+			ExpectedBootID:          "boot-001",
+			ExpectedConnectionEpoch: SafeUint64Ptr(1),
+			PreviewID:               prev.PreviewID,
+			ProviderGroups:          auth.policy.ProviderGroups,
+			GroupRouting:            routingV2,
 		})
 		var se *ServiceError
 		if !errors.Is(err, ErrPreviewDigestMismatch) || !errors.As(err, &se) ||
@@ -1029,9 +1119,13 @@ func TestDisabledDenyToEnabledDenyAndStalePreviewHandling(t *testing.T) {
 
 		// Omitting the stale preview_id on a routine non-high-risk save succeeds cleanly.
 		saved, err := svc.SaveGroupPolicy(ctx, "tab-normal", `"rev-1"`, GroupPolicySaveRequest{
-			ETag:           `"rev-1"`,
-			ProviderGroups: auth.policy.ProviderGroups,
-			GroupRouting:   routingV2,
+			ETag:                    `"rev-1"`,
+			ExpectedAppliedRev:      SafeUint64Ptr(1),
+			ExpectedServerID:        "srv-alpha",
+			ExpectedBootID:          "boot-001",
+			ExpectedConnectionEpoch: SafeUint64Ptr(1),
+			ProviderGroups:          auth.policy.ProviderGroups,
+			GroupRouting:            routingV2,
 		})
 		if err != nil || saved.AppliedRev != 2 || saved.GroupRouting.MaxAttempts != 5 {
 			t.Fatalf("routine save without stale preview_id = (%#v, %v)", saved, err)
@@ -1048,8 +1142,13 @@ func TestDisabledDenyToEnabledDenyAndStalePreviewHandling(t *testing.T) {
 		targetRouting := auth.policy.GroupRouting
 		targetRouting.MaxAttempts = 4
 		prev, err := svc.Preview(ctx, "tab-drift", RoutingPreviewRequest{
-			ProviderGroups: auth.policy.ProviderGroups,
-			GroupRouting:   targetRouting,
+			ETag:                    `"rev-1"`,
+			ExpectedAppliedRev:      SafeUint64Ptr(1),
+			ExpectedServerID:        "srv-alpha",
+			ExpectedBootID:          "boot-001",
+			ExpectedConnectionEpoch: SafeUint64Ptr(1),
+			ProviderGroups:          auth.policy.ProviderGroups,
+			GroupRouting:            targetRouting,
 		})
 		if err != nil || !prev.Valid || prev.PreviewRequired {
 			t.Fatalf("initial non-high-risk preview = (%#v, %v)", prev, err)
@@ -1062,10 +1161,14 @@ func TestDisabledDenyToEnabledDenyAndStalePreviewHandling(t *testing.T) {
 		auth.mu.Unlock()
 
 		_, err = svc.SaveGroupPolicy(ctx, "tab-drift", `"rev-1"`, GroupPolicySaveRequest{
-			ETag:           `"rev-1"`,
-			PreviewID:      prev.PreviewID,
-			ProviderGroups: auth.policy.ProviderGroups,
-			GroupRouting:   targetRouting,
+			ETag:                    `"rev-1"`,
+			ExpectedAppliedRev:      SafeUint64Ptr(1),
+			ExpectedServerID:        "srv-alpha",
+			ExpectedBootID:          "boot-001",
+			ExpectedConnectionEpoch: SafeUint64Ptr(1),
+			PreviewID:               prev.PreviewID,
+			ProviderGroups:          auth.policy.ProviderGroups,
+			GroupRouting:            targetRouting,
 		})
 		var se *ServiceError
 		if !errors.Is(err, ErrPreviewRequired) || !errors.As(err, &se) ||

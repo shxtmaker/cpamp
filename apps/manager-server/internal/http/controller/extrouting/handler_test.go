@@ -49,7 +49,7 @@ func newStubAuthority() *stubAuthority {
 				BootID:            "boot-http",
 				ContractVersion:   "v1",
 				AppliedRev:        1,
-				Capabilities:      []string{cpaext.CapGroupRoutingV1},
+				Capabilities:      []string{cpaext.CapGroupRoutingV1, cpaext.CapGroupBindingGuardV1},
 			},
 		},
 		targets: []cpaext.RoutingTargetDTO{
@@ -184,7 +184,12 @@ func TestHTTPHandlerMountedInExtmountRouter(t *testing.T) {
 
 	// 3. Preview default -> deny, then save with preview_id and matching session.
 	previewBody, _ := json.Marshal(svc.RoutingPreviewRequest{
-		ProviderGroups: auth.policy.ProviderGroups,
+		ETag:                    `"etag-1"`,
+		ExpectedAppliedRev:      svc.SafeUint64Ptr(1),
+		ExpectedServerID:        "srv-http",
+		ExpectedBootID:          "boot-http",
+		ExpectedConnectionEpoch: svc.SafeUint64Ptr(1),
+		ProviderGroups:          auth.policy.ProviderGroups,
 		GroupRouting: cpaext.GroupRoutingDTO{
 			Enabled:       true,
 			MaxAttempts:   3,
@@ -204,9 +209,13 @@ func TestHTTPHandlerMountedInExtmountRouter(t *testing.T) {
 
 	// Wrong session must receive 409 Conflict.
 	saveBody, _ := json.Marshal(svc.GroupPolicySaveRequest{
-		ETag:           `"etag-1"`,
-		PreviewID:      prevResp.PreviewID,
-		ProviderGroups: auth.policy.ProviderGroups,
+		ETag:                    `"etag-1"`,
+		ExpectedAppliedRev:      svc.SafeUint64Ptr(1),
+		ExpectedServerID:        "srv-http",
+		ExpectedBootID:          "boot-http",
+		ExpectedConnectionEpoch: svc.SafeUint64Ptr(1),
+		PreviewID:               prevResp.PreviewID,
+		ProviderGroups:          auth.policy.ProviderGroups,
 		GroupRouting: cpaext.GroupRoutingDTO{
 			Enabled:       true,
 			MaxAttempts:   3,
@@ -227,9 +236,13 @@ func TestHTTPHandlerMountedInExtmountRouter(t *testing.T) {
 
 	// 4. Stale ETag receives 412 Precondition Failed.
 	staleBody, _ := json.Marshal(svc.GroupPolicySaveRequest{
-		ETag:           `"etag-1"`,
-		ProviderGroups: auth.policy.ProviderGroups,
-		GroupRouting:   auth.policy.GroupRouting,
+		ETag:                    `"etag-1"`,
+		ExpectedAppliedRev:      svc.SafeUint64Ptr(2),
+		ExpectedServerID:        "srv-http",
+		ExpectedBootID:          "boot-http",
+		ExpectedConnectionEpoch: svc.SafeUint64Ptr(1),
+		ProviderGroups:          auth.policy.ProviderGroups,
+		GroupRouting:            auth.policy.GroupRouting,
 	})
 	staleRec := serve(http.MethodPut, "routing/group-policy", "tab-1", `"etag-1"`, string(staleBody))
 	if staleRec.Code != http.StatusPreconditionFailed {
@@ -330,8 +343,12 @@ func TestHTTPHandlerConcurrentSameETagReturns412(t *testing.T) {
 	router := &extmount.Router{RoutingHandler: NewHandler(routingSvc)}
 
 	bodyBytes, _ := json.Marshal(svc.GroupPolicySaveRequest{
-		ETag:           `"etag-1"`,
-		ProviderGroups: auth.policy.ProviderGroups,
+		ETag:                    `"etag-1"`,
+		ExpectedAppliedRev:      svc.SafeUint64Ptr(1),
+		ExpectedServerID:        "srv-http",
+		ExpectedBootID:          "boot-http",
+		ExpectedConnectionEpoch: svc.SafeUint64Ptr(1),
+		ProviderGroups:          auth.policy.ProviderGroups,
 		GroupRouting: cpaext.GroupRoutingDTO{
 			Enabled:       true,
 			MaxAttempts:   4,
@@ -430,9 +447,13 @@ func TestHTTPHandlerPreviewRequired428ContractAndRecovery(t *testing.T) {
 	// 1. PUT without preview_id on disabled+deny -> enabled+deny returns HTTP 428
 	// with structured preview_required: true and code preview_confirmation_required.
 	directBody, _ := json.Marshal(svc.GroupPolicySaveRequest{
-		ETag:           `"etag-1"`,
-		ProviderGroups: auth.policy.ProviderGroups,
-		GroupRouting:   nextRouting,
+		ETag:                    `"etag-1"`,
+		ExpectedAppliedRev:      svc.SafeUint64Ptr(1),
+		ExpectedServerID:        "srv-http",
+		ExpectedBootID:          "boot-http",
+		ExpectedConnectionEpoch: svc.SafeUint64Ptr(1),
+		ProviderGroups:          auth.policy.ProviderGroups,
+		GroupRouting:            nextRouting,
 	})
 	rec428 := serve(http.MethodPut, "routing/group-policy", "tab-f07", `"etag-1"`, string(directBody))
 	if rec428.Code != fixture.Contract.Status {
@@ -467,8 +488,13 @@ func TestHTTPHandlerPreviewRequired428ContractAndRecovery(t *testing.T) {
 
 	// 3. Web catches 428, calls POST /routing/preview -> receives preview_required: true + preview_id.
 	prevBody, _ := json.Marshal(svc.RoutingPreviewRequest{
-		ProviderGroups: auth.policy.ProviderGroups,
-		GroupRouting:   nextRouting,
+		ETag:                    `"etag-1"`,
+		ExpectedAppliedRev:      svc.SafeUint64Ptr(1),
+		ExpectedServerID:        "srv-http",
+		ExpectedBootID:          "boot-http",
+		ExpectedConnectionEpoch: svc.SafeUint64Ptr(1),
+		ProviderGroups:          auth.policy.ProviderGroups,
+		GroupRouting:            nextRouting,
 	})
 	prevRec := serve(http.MethodPost, "routing/preview", "tab-f07", "", string(prevBody))
 	if prevRec.Code != http.StatusOK {
@@ -482,10 +508,14 @@ func TestHTTPHandlerPreviewRequired428ContractAndRecovery(t *testing.T) {
 	// 4. Advance virtual clock past PreviewTTL -> expired preview_id returns 409 with preview_required: true.
 	now = now.Add(3 * time.Minute)
 	expiredSaveBody, _ := json.Marshal(svc.GroupPolicySaveRequest{
-		ETag:           `"etag-1"`,
-		PreviewID:      prevResp.PreviewID,
-		ProviderGroups: auth.policy.ProviderGroups,
-		GroupRouting:   nextRouting,
+		ETag:                    `"etag-1"`,
+		ExpectedAppliedRev:      svc.SafeUint64Ptr(1),
+		ExpectedServerID:        "srv-http",
+		ExpectedBootID:          "boot-http",
+		ExpectedConnectionEpoch: svc.SafeUint64Ptr(1),
+		PreviewID:               prevResp.PreviewID,
+		ProviderGroups:          auth.policy.ProviderGroups,
+		GroupRouting:            nextRouting,
 	})
 	expRec := serve(http.MethodPut, "routing/group-policy", "tab-f07", `"etag-1"`, string(expiredSaveBody))
 	if expRec.Code != http.StatusConflict {
@@ -509,13 +539,155 @@ func TestHTTPHandlerPreviewRequired428ContractAndRecovery(t *testing.T) {
 		t.Fatalf("unexpected second preview response: %+v err=%v", prevResp2, err)
 	}
 	okBody, _ := json.Marshal(svc.GroupPolicySaveRequest{
-		ETag:           `"etag-1"`,
-		PreviewID:      prevResp2.PreviewID,
-		ProviderGroups: auth.policy.ProviderGroups,
-		GroupRouting:   nextRouting,
+		ETag:                    `"etag-1"`,
+		ExpectedAppliedRev:      svc.SafeUint64Ptr(1),
+		ExpectedServerID:        "srv-http",
+		ExpectedBootID:          "boot-http",
+		ExpectedConnectionEpoch: svc.SafeUint64Ptr(1),
+		PreviewID:               prevResp2.PreviewID,
+		ProviderGroups:          auth.policy.ProviderGroups,
+		GroupRouting:            nextRouting,
 	})
 	okRec := serve(http.MethodPut, "routing/group-policy", "tab-f07", `"etag-1"`, string(okBody))
 	if okRec.Code != http.StatusOK || okRec.Header().Get("ETag") != `"etag-2"` {
 		t.Fatalf("confirmed PUT = %d etag=%q body=%s", okRec.Code, okRec.Header().Get("ETag"), okRec.Body.String())
+	}
+}
+
+func TestHTTPHandlerStage5PreconditionsSafeIntAntiSpoofAndGuardHeader(t *testing.T) {
+	middleware.ReleaseProcessTrialHold()
+	t.Cleanup(middleware.ReleaseProcessTrialHold)
+
+	var (
+		mu          sync.Mutex
+		lastPUTHdrs http.Header
+	)
+
+	// Wrap a real httptest CPA server with cpaext.Authority to verify full header sanitization + X-CPA-Guard: 1.
+	cpaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-CPA-SERVER-ID", "srv-http-s5")
+		w.Header().Set("X-CPA-Boot-ID", "boot-http-s5")
+		switch {
+		case r.URL.Path == cpaext.CapabilitiesPath:
+			_ = json.NewEncoder(w).Encode(cpaext.CapabilitiesDTO{
+				ServerID:          "srv-http-s5",
+				IdentityPersisted: true,
+				BootID:            "boot-http-s5",
+				ContractVersion:   "v1",
+				AppliedRev:        4,
+				Capabilities:      []string{cpaext.CapGroupRoutingV1, cpaext.CapGroupBindingGuardV1},
+			})
+		case r.URL.Path == "/v8/management/routing/targets":
+			_ = json.NewEncoder(w).Encode(cpaext.RoutingTargetsDTO{
+				ServerID: "srv-http-s5", BootID: "boot-http-s5", AppliedRev: 4,
+				Targets: []cpaext.RoutingTargetDTO{
+					{TargetID: "p1", TargetKind: "provider", Provider: "openai", DisplayName: "P1", StaticID: "p1", BindingRev: "rev-p1", Available: true},
+				},
+			})
+		case r.URL.Path == "/v8/management/routing/group-policy" && r.Method == http.MethodGet:
+			w.Header().Set("ETag", `"etag-4"`)
+			_ = json.NewEncoder(w).Encode(cpaext.GroupPolicyDTO{
+				ServerID: "srv-http-s5", BootID: "boot-http-s5", AppliedRev: 4, ETag: `"etag-4"`,
+				ProviderGroups: []cpaext.ProviderGroupDTO{{ID: "primary", Enabled: true, Strategy: "round-robin", Members: []cpaext.GroupMemberDTO{{Kind: "provider", ID: "p1", Weight: 1}}}},
+				GroupRouting:   cpaext.GroupRoutingDTO{Enabled: true, MaxAttempts: 3, DefaultGroup: "primary", UnboundPolicy: "default"},
+			})
+		case r.URL.Path == "/v8/management/routing/group-policy" && r.Method == http.MethodPut:
+			mu.Lock()
+			lastPUTHdrs = r.Header.Clone()
+			mu.Unlock()
+			w.Header().Set("ETag", `"etag-5"`)
+			_ = json.NewEncoder(w).Encode(cpaext.GroupPolicyDTO{
+				ServerID: "srv-http-s5", BootID: "boot-http-s5", AppliedRev: 5, ETag: `"etag-5"`,
+				ProviderGroups: []cpaext.ProviderGroupDTO{{ID: "primary", Enabled: true, Strategy: "round-robin", Members: []cpaext.GroupMemberDTO{{Kind: "provider", ID: "p1", Weight: 1}}}},
+				GroupRouting:   cpaext.GroupRoutingDTO{Enabled: true, MaxAttempts: 3, DefaultGroup: "primary", UnboundPolicy: "default"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cpaSrv.Close()
+
+	bigEpoch := cpaext.MaxJSSafeInteger + 1 // 9007199254740992
+	realAuth := cpaext.NewStaticManagedAuthority("inst-s5", "conn-s5", cpaSrv.URL, "secret", bigEpoch, cpaSrv.Client()).
+		WithWritePolicy(cpaext.GuardedWritePolicy(cpaext.ActionGroupWrite))
+	routingSvc := svc.New(realAuth, svc.Options{})
+	router := &extmount.Router{RoutingHandler: NewHandler(routingSvc)}
+
+	// 1. GET group-policy exposes lossless connection_epoch_str and omits unsafe numeric connection_epoch.
+	getReq := httptest.NewRequest(http.MethodGet, "/control/api/v2/extensions/routing/group-policy", nil)
+	getRec := httptest.NewRecorder()
+	router.ServeSubpath(getRec, getReq, "routing/group-policy", true)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET group-policy = %d %s", getRec.Code, getRec.Body.String())
+	}
+	var getMap map[string]any
+	if err := json.Unmarshal(getRec.Body.Bytes(), &getMap); err != nil {
+		t.Fatalf("decode GET group-policy: %v", err)
+	}
+	if _, hasNumeric := getMap["connection_epoch"]; hasNumeric {
+		t.Fatalf("unsafe epoch > MAX_SAFE_INTEGER must omit numeric connection_epoch, got %v", getMap["connection_epoch"])
+	}
+	if getMap["connection_epoch_str"] != "9007199254740992" {
+		t.Fatalf("connection_epoch_str = %v, want 9007199254740992", getMap["connection_epoch_str"])
+	}
+
+	// 2. Raw JSON integer > Number.MAX_SAFE_INTEGER is rejected with 400 unsafe_integer_precondition.
+	unsafeBody := `{"etag":"\"etag-4\"","expected_applied_rev":4,"expected_server_id":"srv-http-s5","expected_boot_id":"boot-http-s5","expected_connection_epoch":9007199254740992,"provider-groups":[],"group-routing":{"enabled":false}}`
+	unsafeReq := httptest.NewRequest(http.MethodPut, "/control/api/v2/extensions/routing/group-policy", strings.NewReader(unsafeBody))
+	unsafeReq.Header.Set("If-Match", `"etag-4"`)
+	unsafeRec := httptest.NewRecorder()
+	router.ServeSubpath(unsafeRec, unsafeReq, "routing/group-policy", true)
+	if unsafeRec.Code != http.StatusBadRequest || !strings.Contains(unsafeRec.Body.String(), `"unsafe_integer_precondition"`) {
+		t.Fatalf("unsafe raw int PUT = %d %s, want 400 unsafe_integer_precondition", unsafeRec.Code, unsafeRec.Body.String())
+	}
+
+	// 3. Legacy Web missing preconditions receives 428 client_precondition_required with refresh_required=true.
+	legacyBody := `{"etag":"\"etag-4\"","provider-groups":[],"group-routing":{"enabled":false}}`
+	legacyReq := httptest.NewRequest(http.MethodPut, "/control/api/v2/extensions/routing/group-policy", strings.NewReader(legacyBody))
+	legacyReq.Header.Set("If-Match", `"etag-4"`)
+	legacyRec := httptest.NewRecorder()
+	router.ServeSubpath(legacyRec, legacyReq, "routing/group-policy", true)
+	if legacyRec.Code != http.StatusPreconditionRequired {
+		t.Fatalf("legacy PUT = %d %s, want 428", legacyRec.Code, legacyRec.Body.String())
+	}
+	var legacyPayload map[string]any
+	_ = json.Unmarshal(legacyRec.Body.Bytes(), &legacyPayload)
+	if legacyPayload["code"] != "client_precondition_required" || legacyPayload["refresh_required"] != true {
+		t.Fatalf("legacy 428 payload = %#v, want code=client_precondition_required refresh_required=true", legacyPayload)
+	}
+
+	// 4. Repeated If-Match headers are rejected with 412 weak_etag_rejected.
+	multiReq := httptest.NewRequest(http.MethodPut, "/control/api/v2/extensions/routing/group-policy", strings.NewReader(legacyBody))
+	multiReq.Header.Add("If-Match", `"etag-4"`)
+	multiReq.Header.Add("If-Match", `"etag-5"`)
+	multiRec := httptest.NewRecorder()
+	router.ServeSubpath(multiRec, multiReq, "routing/group-policy", true)
+	if multiRec.Code != http.StatusPreconditionFailed {
+		t.Fatalf("repeated If-Match = %d %s, want 412", multiRec.Code, multiRec.Body.String())
+	}
+
+	// 5. Valid PUT with lossless decimal string epoch + browser-spoofed identity/guard headers:
+	// Manager MUST ignore spoofed browser headers and send verified X-CPA-SERVER-ID, X-CPA-Boot-ID, and X-CPA-Guard: 1.
+	validBody := `{"etag":"\"etag-4\"","expected_applied_rev":"4","expected_server_id":"srv-http-s5","expected_boot_id":"boot-http-s5","expected_connection_epoch":"9007199254740992","provider-groups":[{"id":"primary","enabled":true,"strategy":"round-robin","members":[{"kind":"provider","id":"p1","weight":1}]}],"group-routing":{"enabled":true,"max-attempts":3,"default-group":"primary","unbound-policy":"default"},"provider_bindings":[{"kind":"provider","static_id":"p1","name":"P1","expected_binding_rev":"rev-p1"}]}`
+	okReq := httptest.NewRequest(http.MethodPut, "/control/api/v2/extensions/routing/group-policy", strings.NewReader(validBody))
+	okReq.Header.Set("If-Match", `"etag-4"`)
+	okReq.Header.Set(cpaext.HeaderClientSession, "tab-s5")
+	okReq.Header.Set("X-CPA-SERVER-ID", "spoofed-server-id")
+	okReq.Header.Set("X-CPA-Boot-ID", "spoofed-boot-id")
+	okReq.Header.Set("X-CPA-Guard", "0")
+	okRec := httptest.NewRecorder()
+	router.ServeSubpath(okRec, okReq, "routing/group-policy", true)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("valid decimal-epoch PUT = %d %s, want 200", okRec.Code, okRec.Body.String())
+	}
+
+	mu.Lock()
+	gotHdrs := lastPUTHdrs
+	mu.Unlock()
+	if gotHdrs.Get("X-CPA-SERVER-ID") != "srv-http-s5" ||
+		gotHdrs.Get("X-CPA-Boot-ID") != "boot-http-s5" ||
+		gotHdrs.Get(cpaext.HeaderGuard) != cpaext.HeaderGuardStrict {
+		t.Fatalf("outbound CPA headers = srv=%q boot=%q guard=%q, want srv-http-s5/boot-http-s5/1",
+			gotHdrs.Get("X-CPA-SERVER-ID"), gotHdrs.Get("X-CPA-Boot-ID"), gotHdrs.Get(cpaext.HeaderGuard))
 	}
 }

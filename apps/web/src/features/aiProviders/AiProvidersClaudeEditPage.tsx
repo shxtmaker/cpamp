@@ -62,6 +62,7 @@ export function AiProvidersClaudeEditPage() {
     handleSave,
     groupBindingSlot,
     pendingGroupRetry = false,
+    saveButtonLabel,
   } = useOutletContext<ClaudeEditOutletContext>();
 
   const title = hasIndexParam
@@ -329,9 +330,10 @@ export function AiProvidersClaudeEditPage() {
             disabled={!canSave}
             className={layoutStyles.floatingSaveButton}
           >
-            {pendingGroupRetry
-              ? t('ai_providers.retry_group_binding_save', { defaultValue: '仅重试分组绑定' })
-              : t('common.save')}
+            {saveButtonLabel ??
+              (pendingGroupRetry
+                ? t('ai_providers.retry_group_binding_save', { defaultValue: '仅重试分组绑定' })
+                : t('common.save'))}
           </Button>
         </div>
       }

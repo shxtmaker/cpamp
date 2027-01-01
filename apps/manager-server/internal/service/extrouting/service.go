@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -114,11 +115,14 @@ func (s *Service) GetTargets(ctx context.Context) (RoutingTargetsResponse, error
 		return RoutingTargetsResponse{}, err
 	}
 	if !supportsGroupRouting(beforeSnap) {
+		epochPtr, epochStr := cpaext.FormatJSSafeUint64(beforeSnap.ConnectionEpoch)
 		return RoutingTargetsResponse{
-			Status:   StatusUnsupported,
-			ServerID: beforeSnap.ServerID,
-			BootID:   beforeSnap.BootID,
-			Targets:  []cpaext.RoutingTargetDTO{},
+			Status:             StatusUnsupported,
+			ServerID:           beforeSnap.ServerID,
+			BootID:             beforeSnap.BootID,
+			ConnectionEpoch:    epochPtr,
+			ConnectionEpochStr: epochStr,
+			Targets:            []cpaext.RoutingTargetDTO{},
 		}, nil
 	}
 
@@ -127,11 +131,14 @@ func (s *Service) GetTargets(ctx context.Context) (RoutingTargetsResponse, error
 		return RoutingTargetsResponse{}, err
 	}
 	if !supported {
+		epochPtr, epochStr := cpaext.FormatJSSafeUint64(beforeSnap.ConnectionEpoch)
 		return RoutingTargetsResponse{
-			Status:   StatusUnsupported,
-			ServerID: beforeSnap.ServerID,
-			BootID:   beforeSnap.BootID,
-			Targets:  []cpaext.RoutingTargetDTO{},
+			Status:             StatusUnsupported,
+			ServerID:           beforeSnap.ServerID,
+			BootID:             beforeSnap.BootID,
+			ConnectionEpoch:    epochPtr,
+			ConnectionEpochStr: epochStr,
+			Targets:            []cpaext.RoutingTargetDTO{},
 		}, nil
 	}
 	if err := s.verifyAfterSnapshot(ctx, beforeSnap); err != nil {
@@ -140,12 +147,16 @@ func (s *Service) GetTargets(ctx context.Context) (RoutingTargetsResponse, error
 	if dto.Targets == nil {
 		dto.Targets = []cpaext.RoutingTargetDTO{}
 	}
+	epochPtr, epochStr := cpaext.FormatJSSafeUint64(beforeSnap.ConnectionEpoch)
 	return RoutingTargetsResponse{
-		Status:     StatusOK,
-		ServerID:   firstNonEmpty(dto.ServerID, beforeSnap.ServerID),
-		BootID:     firstNonEmpty(dto.BootID, beforeSnap.BootID),
-		AppliedRev: dto.AppliedRev,
-		Targets:    dto.Targets,
+		Status:             StatusOK,
+		ServerID:           firstNonEmpty(dto.ServerID, beforeSnap.ServerID),
+		BootID:             firstNonEmpty(dto.BootID, beforeSnap.BootID),
+		ConnectionEpoch:    epochPtr,
+		ConnectionEpochStr: epochStr,
+		AppliedRev:         dto.AppliedRev,
+		AppliedRevStr:      strconv.FormatUint(dto.AppliedRev, 10),
+		Targets:            dto.Targets,
 	}, nil
 }
 
@@ -171,11 +182,14 @@ func (s *Service) GetGroupPolicy(ctx context.Context) (GroupPolicyResponse, erro
 		return GroupPolicyResponse{}, err
 	}
 	if !supportsGroupRouting(beforeSnap) {
+		epochPtr, epochStr := cpaext.FormatJSSafeUint64(beforeSnap.ConnectionEpoch)
 		return GroupPolicyResponse{
-			Status:         StatusUnsupported,
-			ServerID:       beforeSnap.ServerID,
-			BootID:         beforeSnap.BootID,
-			ProviderGroups: []cpaext.ProviderGroupDTO{},
+			Status:             StatusUnsupported,
+			ServerID:           beforeSnap.ServerID,
+			BootID:             beforeSnap.BootID,
+			ConnectionEpoch:    epochPtr,
+			ConnectionEpochStr: epochStr,
+			ProviderGroups:     []cpaext.ProviderGroupDTO{},
 		}, nil
 	}
 
@@ -184,11 +198,14 @@ func (s *Service) GetGroupPolicy(ctx context.Context) (GroupPolicyResponse, erro
 		return GroupPolicyResponse{}, err
 	}
 	if !supported {
+		epochPtr, epochStr := cpaext.FormatJSSafeUint64(beforeSnap.ConnectionEpoch)
 		return GroupPolicyResponse{
-			Status:         StatusUnsupported,
-			ServerID:       beforeSnap.ServerID,
-			BootID:         beforeSnap.BootID,
-			ProviderGroups: []cpaext.ProviderGroupDTO{},
+			Status:             StatusUnsupported,
+			ServerID:           beforeSnap.ServerID,
+			BootID:             beforeSnap.BootID,
+			ConnectionEpoch:    epochPtr,
+			ConnectionEpochStr: epochStr,
+			ProviderGroups:     []cpaext.ProviderGroupDTO{},
 		}, nil
 	}
 	if err := s.verifyAfterSnapshot(ctx, beforeSnap); err != nil {
@@ -197,22 +214,34 @@ func (s *Service) GetGroupPolicy(ctx context.Context) (GroupPolicyResponse, erro
 	if dto.ProviderGroups == nil {
 		dto.ProviderGroups = []cpaext.ProviderGroupDTO{}
 	}
+	epochPtr, epochStr := cpaext.FormatJSSafeUint64(beforeSnap.ConnectionEpoch)
 	return GroupPolicyResponse{
-		Status:         StatusOK,
-		ServerID:       firstNonEmpty(dto.ServerID, beforeSnap.ServerID),
-		BootID:         firstNonEmpty(dto.BootID, beforeSnap.BootID),
-		AppliedRev:     dto.AppliedRev,
-		ETag:           dto.ETag,
-		ProviderGroups: dto.ProviderGroups,
-		GroupRouting:   dto.GroupRouting,
+		Status:             StatusOK,
+		ServerID:           firstNonEmpty(dto.ServerID, beforeSnap.ServerID),
+		BootID:             firstNonEmpty(dto.BootID, beforeSnap.BootID),
+		ConnectionEpoch:    epochPtr,
+		ConnectionEpochStr: epochStr,
+		AppliedRev:         dto.AppliedRev,
+		AppliedRevStr:      strconv.FormatUint(dto.AppliedRev, 10),
+		ETag:               dto.ETag,
+		ProviderGroups:     dto.ProviderGroups,
+		GroupRouting:       dto.GroupRouting,
 	}, nil
 }
 
-// Preview runs full static validation, calculates routing chain and affected
-// clients, warns on high-risk transitions (default -> deny), and issues a
-// short-lived preview_id bound to clientSession, policy digest, and generation.
-// It never writes to SQLite or CPA.
+// Preview runs full static validation, verifies strict preconditions and
+// provider_bindings uniqueness, computes normalized member diff and routing
+// chain, warns on high-risk transitions (default -> deny), and issues a
+// short-lived preview_id bound to clientSession, canonical preview digest
+// (policy + bindings + target binding_revs + member diff + base ETag/rev), and
+// generation. It never writes to SQLite or CPA.
 func (s *Service) Preview(ctx context.Context, clientSession string, req RoutingPreviewRequest) (RoutingPreviewResponse, error) {
+	return s.PreviewWithIfMatch(ctx, clientSession, "", req)
+}
+
+// PreviewWithIfMatch is identical to Preview while also accepting an HTTP
+// If-Match header alongside optional body etag.
+func (s *Service) PreviewWithIfMatch(ctx context.Context, clientSession string, ifMatchHeader string, req RoutingPreviewRequest) (RoutingPreviewResponse, error) {
 	ready, err := s.isSchemaReady(ctx)
 	if err != nil {
 		return RoutingPreviewResponse{}, newServiceError(err, http.StatusInternalServerError, "schema_probe_failed", "failed to probe extension schema readiness")
@@ -233,13 +262,58 @@ func (s *Service) Preview(ctx context.Context, clientSession string, req Routing
 	if err != nil {
 		return RoutingPreviewResponse{}, err
 	}
+	epochPtr, epochStr := cpaext.FormatJSSafeUint64(beforeSnap.ConnectionEpoch)
 	if !supportsGroupRouting(beforeSnap) {
 		return RoutingPreviewResponse{
-			Status:   StatusUnsupported,
-			Valid:    false,
-			Warnings: []string{},
-			Errors:   []string{"connected CPA gateway does not support v8 group routing"},
+			Status:             StatusUnsupported,
+			ServerID:           beforeSnap.ServerID,
+			BootID:             beforeSnap.BootID,
+			ConnectionEpoch:    epochPtr,
+			ConnectionEpochStr: epochStr,
+			Valid:              false,
+			Warnings:           []string{},
+			Errors:             []string{"connected CPA gateway does not support v8 group routing"},
 		}, nil
+	}
+	if !supportsGroupBindingGuard(beforeSnap) {
+		return RoutingPreviewResponse{
+			Status:             StatusUnsupported,
+			ServerID:           beforeSnap.ServerID,
+			BootID:             beforeSnap.BootID,
+			ConnectionEpoch:    epochPtr,
+			ConnectionEpochStr: epochStr,
+			Valid:              false,
+			Warnings:           []string{},
+			Errors:             []string{"connected CPA gateway does not support group_binding_guard_v1"},
+		}, nil
+	}
+
+	// Validate ETag format immediately if supplied, then enforce all strict
+	// caller preconditions (rejecting legacy clients missing preconditions).
+	var strongETag string
+	if strings.TrimSpace(ifMatchHeader) != "" || strings.TrimSpace(req.ETag) != "" {
+		strongETag, err = resolveStrongETag(ifMatchHeader, req.ETag)
+		if err != nil {
+			return RoutingPreviewResponse{}, err
+		}
+	}
+	if err := verifyRequiredPreconditions(
+		strongETag != "",
+		req.ExpectedServerID,
+		req.ExpectedBootID,
+		req.ExpectedConnectionEpoch,
+		req.ExpectedAppliedRev,
+		req.ProviderBindings,
+	); err != nil {
+		return RoutingPreviewResponse{}, err
+	}
+	if err := verifyCallerGenerationExpectations(
+		beforeSnap,
+		req.ExpectedServerID,
+		req.ExpectedBootID,
+		req.ExpectedConnectionEpoch,
+	); err != nil {
+		return RoutingPreviewResponse{}, err
 	}
 
 	targetsDTO, targetsSupported, err := s.fetchTargetsFromCPA(ctx, beforeSnap)
@@ -248,10 +322,14 @@ func (s *Service) Preview(ctx context.Context, clientSession string, req Routing
 	}
 	if !targetsSupported {
 		return RoutingPreviewResponse{
-			Status:   StatusUnsupported,
-			Valid:    false,
-			Warnings: []string{},
-			Errors:   []string{"connected CPA gateway does not support v8 routing targets"},
+			Status:             StatusUnsupported,
+			ServerID:           beforeSnap.ServerID,
+			BootID:             beforeSnap.BootID,
+			ConnectionEpoch:    epochPtr,
+			ConnectionEpochStr: epochStr,
+			Valid:              false,
+			Warnings:           []string{},
+			Errors:             []string{"connected CPA gateway does not support v8 routing targets"},
 		}, nil
 	}
 
@@ -261,41 +339,92 @@ func (s *Service) Preview(ctx context.Context, clientSession string, req Routing
 	}
 	if !policySupported {
 		return RoutingPreviewResponse{
-			Status:   StatusUnsupported,
-			Valid:    false,
-			Warnings: []string{},
-			Errors:   []string{"connected CPA gateway does not support v8 group policy"},
+			Status:             StatusUnsupported,
+			ServerID:           beforeSnap.ServerID,
+			BootID:             beforeSnap.BootID,
+			ConnectionEpoch:    epochPtr,
+			ConnectionEpochStr: epochStr,
+			Valid:              false,
+			Warnings:           []string{},
+			Errors:             []string{"connected CPA gateway does not support v8 group policy"},
 		}, nil
 	}
 	if err := s.verifyAfterSnapshot(ctx, beforeSnap); err != nil {
 		return RoutingPreviewResponse{}, err
 	}
 
-	analysis := ValidateAndAnalyze(
+	if req.ExpectedAppliedRev.Uint64() != policyDTO.AppliedRev {
+		curRev := policyDTO.AppliedRev
+		return RoutingPreviewResponse{}, &ServiceError{
+			Cause:             ErrPreconditionFailed,
+			HTTPStatus:        http.StatusPreconditionFailed,
+			Code:              "precondition_failed",
+			Message:           "expected_applied_rev does not match current gateway applied_rev",
+			CurrentAppliedRev: &curRev,
+		}
+	}
+	if !etagsEquivalent(policyDTO.ETag, strongETag) {
+		return RoutingPreviewResponse{}, newServiceError(
+			ErrPreconditionFailed,
+			http.StatusPreconditionFailed,
+			"precondition_failed",
+			"group policy ETag is stale; reload and retry",
+		)
+	}
+
+	resolvedBindings, bindErr := ResolveAndVerifyProviderBindings(req.ProviderBindings, targetsDTO.Targets, true)
+	if bindErr != nil {
+		return RoutingPreviewResponse{}, bindErr
+	}
+	if resolvedBindings == nil {
+		resolvedBindings = []PreviewResolvedBinding{}
+	}
+
+	analysis := ValidateAndAnalyzeWithResolvedBindings(
 		&policyDTO,
 		req.ProviderGroups,
 		req.GroupRouting,
 		targetsDTO.Targets,
 		true,
 		req.ProviderBindings,
+		resolvedBindings,
 		req.SampleModel,
 		req.SampleClientID,
 	)
 
+	memberDiff := ComputeNormalizedMemberDiff(&policyDTO, req.ProviderGroups, targetsDTO.Targets, resolvedBindings)
+	appliedRevVal := policyDTO.AppliedRev
 	resp := RoutingPreviewResponse{
-		Status:          StatusOK,
-		Valid:           analysis.Valid,
-		PreviewRequired: analysis.HighRiskSwitch,
-		Warnings:        analysis.Warnings,
-		Errors:          analysis.Errors,
-		AffectedClients: analysis.AffectedClients,
-		ResolvedChain:   analysis.ResolvedChain,
+		Status:             StatusOK,
+		Valid:              analysis.Valid,
+		PreviewRequired:    analysis.HighRiskSwitch,
+		Warnings:           analysis.Warnings,
+		Errors:             analysis.Errors,
+		AffectedClients:    analysis.AffectedClients,
+		ResolvedChain:      analysis.ResolvedChain,
+		ServerID:           firstNonEmpty(policyDTO.ServerID, beforeSnap.ServerID),
+		BootID:             firstNonEmpty(policyDTO.BootID, beforeSnap.BootID),
+		ConnectionEpoch:    epochPtr,
+		ConnectionEpochStr: epochStr,
+		AppliedRev:         &appliedRevVal,
+		AppliedRevStr:      strconv.FormatUint(policyDTO.AppliedRev, 10),
+		ETag:               policyDTO.ETag,
+		MemberDiff:         memberDiff,
+		ResolvedBindings:   resolvedBindings,
 	}
 
 	if analysis.Valid {
-		digest, err := CanonicalPolicyDigest(req.ProviderGroups, req.GroupRouting)
+		digest, err := CanonicalPreviewDigest(
+			req.ProviderGroups,
+			req.GroupRouting,
+			resolvedBindings,
+			memberDiff,
+			targetsDTO.Targets,
+			policyDTO.AppliedRev,
+			policyDTO.ETag,
+		)
 		if err != nil {
-			return RoutingPreviewResponse{}, newServiceError(err, http.StatusInternalServerError, "digest_failed", "failed to compute canonical policy digest")
+			return RoutingPreviewResponse{}, newServiceError(err, http.StatusInternalServerError, "digest_failed", "failed to compute canonical preview digest")
 		}
 		previewID, err := s.issuePreview(beforeSnap, strings.TrimSpace(clientSession), digest, analysis.HighRiskSwitch)
 		if err != nil {
@@ -308,8 +437,10 @@ func (s *Service) Preview(ctx context.Context, clientSession string, req Routing
 
 // SaveGroupPolicy proxies PUT /v8/management/routing/group-policy with Trial
 // Hold write blocking, identity persistence enforcement, A->B->A generation
-// checks, strong If-Match + expected_applied_rev forwarding, static validation,
-// and high-risk preview_id verification.
+// checks, strict client preconditions (expected_server_id, expected_boot_id,
+// expected_connection_epoch, expected_applied_rev, strong If-Match,
+// provider_bindings[].expected_binding_rev & real kind), target uniqueness
+// re-verification, X-CPA-Guard: 1 enforcement, and preview_id verification.
 func (s *Service) SaveGroupPolicy(ctx context.Context, clientSession string, ifMatchHeader string, req GroupPolicySaveRequest) (GroupPolicyResponse, error) {
 	if s.trialHoldFn() {
 		return GroupPolicyResponse{}, newServiceError(
@@ -335,6 +466,7 @@ func (s *Service) SaveGroupPolicy(ctx context.Context, clientSession string, ifM
 		return GroupPolicyResponse{}, newServiceError(ErrUpstreamUnavailable, http.StatusBadGateway, "authority_unavailable", "gateway extension authority is not configured")
 	}
 
+	trimmedSession := strings.TrimSpace(clientSession)
 	strongETag, err := resolveStrongETag(ifMatchHeader, req.ETag)
 	if err != nil {
 		return GroupPolicyResponse{}, err
@@ -347,6 +479,9 @@ func (s *Service) SaveGroupPolicy(ctx context.Context, clientSession string, ifM
 	if !supportsGroupRouting(beforeSnap) {
 		return GroupPolicyResponse{}, newServiceError(ErrUnsupported, http.StatusNotImplemented, "extension_unsupported", "connected CPA gateway does not support v8 group routing")
 	}
+	if !supportsGroupBindingGuard(beforeSnap) {
+		return GroupPolicyResponse{}, newServiceError(ErrUnsupported, http.StatusNotImplemented, "extension_unsupported", "connected CPA gateway does not support group_binding_guard_v1; strict conditional group writes are disabled")
+	}
 	if !beforeSnap.IdentityPersisted || !beforeSnap.Capabilities.IdentityPersisted {
 		return GroupPolicyResponse{}, newServiceError(ErrIdentityNotPersisted, http.StatusConflict, "identity_not_persisted", "gateway server_id is not persisted; group policy writes are blocked")
 	}
@@ -356,28 +491,54 @@ func (s *Service) SaveGroupPolicy(ctx context.Context, clientSession string, ifM
 	writable, reason := s.authority.WriteAllowed(ctx)
 	if !writable || !beforeSnap.Writable {
 		msg := firstNonEmpty(reason, beforeSnap.ReadOnlyReason, "gateway extension writes are currently disabled")
-		return GroupPolicyResponse{}, newServiceError(ErrReadOnly, http.StatusForbidden, "read_only", msg)
-	}
-
-	if err := verifyCallerGenerationExpectations(beforeSnap, req); err != nil {
-		return GroupPolicyResponse{}, err
+		code := "read_only"
+		if reason == cpaext.ReasonWriteModeObserve || beforeSnap.ReadOnlyReason == cpaext.ReasonWriteModeObserve {
+			code = cpaext.ReasonWriteModeObserve
+		} else if reason == cpaext.ReasonActionNotEnabled || beforeSnap.ReadOnlyReason == cpaext.ReasonActionNotEnabled {
+			code = cpaext.ReasonActionNotEnabled
+		}
+		return GroupPolicyResponse{}, newServiceError(ErrReadOnly, http.StatusForbidden, code, msg)
 	}
 
 	writeSpec := cpaext.WriteGuardSpec{
 		Action:                  cpaext.ActionGroupWrite,
-		RequiredCapabilities:    []string{cpaext.CapGroupRoutingV1},
+		RequiredCapabilities:    []string{cpaext.CapGroupRoutingV1, cpaext.CapGroupBindingGuardV1},
 		InstallationID:          beforeSnap.InstallationID,
 		ConnectionID:            beforeSnap.ConnectionID,
 		ExpectedServerID:        beforeSnap.ServerID,
 		ExpectedBootID:          beforeSnap.BootID,
 		ExpectedConnectionEpoch: cpaext.Uint64Ptr(beforeSnap.ConnectionEpoch),
 		RequirePersisted:        true,
+		StrictGuard:             true,
 	}
 	if _, err := cpaext.GuardWrite(ctx, s.authority, writeSpec); err != nil {
 		return GroupPolicyResponse{}, mapAuthorityError(err)
 	}
 
-	// Read current targets and policy for pre-write validation and high-risk detection.
+	// Enforce all strict client preconditions (rejecting legacy Web clients cleanly).
+	if err := verifyRequiredPreconditions(
+		true,
+		req.ExpectedServerID,
+		req.ExpectedBootID,
+		req.ExpectedConnectionEpoch,
+		req.ExpectedAppliedRev,
+		req.ProviderBindings,
+	); err != nil {
+		s.recordRejectedAuditBestEffort(ctx, beforeSnap, trimmedSession, req, err)
+		return GroupPolicyResponse{}, err
+	}
+
+	if err := verifyCallerGenerationExpectations(
+		beforeSnap,
+		req.ExpectedServerID,
+		req.ExpectedBootID,
+		req.ExpectedConnectionEpoch,
+	); err != nil {
+		s.recordRejectedAuditBestEffort(ctx, beforeSnap, trimmedSession, req, err)
+		return GroupPolicyResponse{}, err
+	}
+
+	// Read live targets and policy for pre-write uniqueness, precondition, and high-risk verification.
 	targetsDTO, targetsSupported, err := s.fetchTargetsFromCPA(ctx, beforeSnap)
 	if err != nil {
 		return GroupPolicyResponse{}, err
@@ -393,14 +554,49 @@ func (s *Service) SaveGroupPolicy(ctx context.Context, clientSession string, ifM
 		return GroupPolicyResponse{}, newServiceError(ErrUnsupported, http.StatusNotImplemented, "extension_unsupported", "connected CPA gateway does not support v8 group policy")
 	}
 
+	if req.ExpectedAppliedRev.Uint64() != currentPolicy.AppliedRev {
+		curRev := currentPolicy.AppliedRev
+		revErr := &ServiceError{
+			Cause:             ErrPreconditionFailed,
+			HTTPStatus:        http.StatusPreconditionFailed,
+			Code:              "precondition_failed",
+			Message:           "expected_applied_rev does not match current gateway applied_rev",
+			CurrentAppliedRev: &curRev,
+		}
+		s.recordRejectedAuditBestEffort(ctx, beforeSnap, trimmedSession, req, revErr)
+		return GroupPolicyResponse{}, revErr
+	}
+	if !etagsEquivalent(currentPolicy.ETag, strongETag) {
+		etagErr := newServiceError(
+			ErrPreconditionFailed,
+			http.StatusPreconditionFailed,
+			"precondition_failed",
+			"group policy ETag is stale; reload and retry",
+		)
+		s.recordRejectedAuditBestEffort(ctx, beforeSnap, trimmedSession, req, etagErr)
+		return GroupPolicyResponse{}, etagErr
+	}
+
+	// Re-verify provider_bindings uniqueness, real kind, and expected_binding_rev
+	// against live targets (never trusting UI or earlier preview alone).
+	resolvedBindings, bindErr := ResolveAndVerifyProviderBindings(req.ProviderBindings, targetsDTO.Targets, true)
+	if bindErr != nil {
+		s.recordRejectedAuditBestEffort(ctx, beforeSnap, trimmedSession, req, bindErr)
+		return GroupPolicyResponse{}, bindErr
+	}
+	if resolvedBindings == nil {
+		resolvedBindings = []PreviewResolvedBinding{}
+	}
+
 	// Run full static policy validation before issuing CPA PUT.
-	analysis := ValidateAndAnalyze(
+	analysis := ValidateAndAnalyzeWithResolvedBindings(
 		&currentPolicy,
 		req.ProviderGroups,
 		req.GroupRouting,
 		targetsDTO.Targets,
 		true,
 		req.ProviderBindings,
+		resolvedBindings,
 		"",
 		"",
 	)
@@ -414,62 +610,48 @@ func (s *Service) SaveGroupPolicy(ctx context.Context, clientSession string, ifM
 		)
 	}
 
+	memberDiff := ComputeNormalizedMemberDiff(&currentPolicy, req.ProviderGroups, targetsDTO.Targets, resolvedBindings)
+
 	// Validate preview_id when required (high-risk switch) or explicitly provided.
 	trimmedPreviewID := strings.TrimSpace(req.PreviewID)
-	trimmedSession := strings.TrimSpace(clientSession)
 	if analysis.HighRiskSwitch || trimmedPreviewID != "" {
-		digest, err := CanonicalPolicyDigest(req.ProviderGroups, req.GroupRouting)
+		digest, err := CanonicalPreviewDigest(
+			req.ProviderGroups,
+			req.GroupRouting,
+			resolvedBindings,
+			memberDiff,
+			targetsDTO.Targets,
+			currentPolicy.AppliedRev,
+			currentPolicy.ETag,
+		)
 		if err != nil {
-			return GroupPolicyResponse{}, newServiceError(err, http.StatusInternalServerError, "digest_failed", "failed to compute canonical policy digest")
+			return GroupPolicyResponse{}, newServiceError(err, http.StatusInternalServerError, "digest_failed", "failed to compute canonical preview digest")
 		}
 		if err := s.verifyPreview(beforeSnap, trimmedSession, trimmedPreviewID, digest, analysis.HighRiskSwitch); err != nil {
+			s.recordRejectedAuditBestEffort(ctx, beforeSnap, trimmedSession, req, err)
 			return GroupPolicyResponse{}, err
 		}
 	}
 
-	if req.ExpectedAppliedRev != nil && *req.ExpectedAppliedRev != currentPolicy.AppliedRev {
-		return GroupPolicyResponse{}, newServiceError(
-			ErrPreconditionFailed,
-			http.StatusPreconditionFailed,
-			"precondition_failed",
-			"expected_applied_rev does not match current gateway applied_rev",
-		)
-	}
-	if !etagsEquivalent(currentPolicy.ETag, strongETag) {
-		return GroupPolicyResponse{}, newServiceError(
-			ErrPreconditionFailed,
-			http.StatusPreconditionFailed,
-			"precondition_failed",
-			"group policy ETag is stale; reload and retry",
-		)
-	}
-
-	// Build CPA PUT payload with strong If-Match and expected_applied_rev.
-	expectedRev := req.ExpectedAppliedRev
-	if expectedRev == nil {
-		rev := currentPolicy.AppliedRev
-		expectedRev = &rev
-	}
+	// Build CPA PUT payload with strong If-Match, explicit expected_applied_rev,
+	// and normalized provider_bindings (including expected_binding_rev & real kind).
+	expectedRev := req.ExpectedAppliedRev.Uint64()
 	putPayload := cpaext.GroupPolicyPutRequestDTO{
-		ExpectedAppliedRev: expectedRev,
+		ExpectedAppliedRev: cpaext.Uint64Ptr(expectedRev),
 		ProviderGroups:     nonNilGroups(req.ProviderGroups),
 		GroupRouting:       req.GroupRouting,
-		ProviderBindings:   req.ProviderBindings,
+		ProviderBindings:   normalizeProviderBindings(req.ProviderBindings),
 	}
 	bodyBytes, err := json.Marshal(putPayload)
 	if err != nil {
 		return GroupPolicyResponse{}, newServiceError(err, http.StatusInternalServerError, "marshal_failed", "failed to encode group policy request")
 	}
 
+	// DoGuardedWrite strips any untrusted identity/guard headers and attaches
+	// Manager-verified X-CPA-SERVER-ID, X-CPA-Boot-ID, and X-CPA-Guard: 1.
 	headers := http.Header{}
 	headers.Set("Content-Type", "application/json")
 	headers.Set("If-Match", strongETag)
-	if beforeSnap.ServerID != "" {
-		headers.Set(headerCPAServerID, beforeSnap.ServerID)
-	}
-	if beforeSnap.BootID != "" {
-		headers.Set(headerCPABootID, beforeSnap.BootID)
-	}
 	if trimmedSession != "" {
 		headers.Set(cpaext.HeaderClientSession, trimmedSession)
 	}
@@ -505,21 +687,25 @@ func (s *Service) SaveGroupPolicy(ctx context.Context, clientSession string, ifM
 		if trimmedPreviewID != "" {
 			s.consumePreview(trimmedPreviewID)
 		}
-		s.recordAuditBestEffort(ctx, beforeSnap.ServerID, trimmedSession, updated.AppliedRev, analysis.HighRiskSwitch)
+		s.recordAuditBestEffort(ctx, beforeSnap, trimmedSession, updated.AppliedRev, analysis.HighRiskSwitch, len(resolvedBindings), len(memberDiff))
 		if updated.ProviderGroups == nil {
 			updated.ProviderGroups = []cpaext.ProviderGroupDTO{}
 		}
+		epochPtr, epochStr := cpaext.FormatJSSafeUint64(beforeSnap.ConnectionEpoch)
 		return GroupPolicyResponse{
-			Status:         StatusOK,
-			ServerID:       firstNonEmpty(updated.ServerID, beforeSnap.ServerID),
-			BootID:         firstNonEmpty(updated.BootID, beforeSnap.BootID),
-			AppliedRev:     updated.AppliedRev,
-			ETag:           updated.ETag,
-			ProviderGroups: updated.ProviderGroups,
-			GroupRouting:   updated.GroupRouting,
+			Status:             StatusOK,
+			ServerID:           firstNonEmpty(updated.ServerID, beforeSnap.ServerID),
+			BootID:             firstNonEmpty(updated.BootID, beforeSnap.BootID),
+			ConnectionEpoch:    epochPtr,
+			ConnectionEpochStr: epochStr,
+			AppliedRev:         updated.AppliedRev,
+			AppliedRevStr:      strconv.FormatUint(updated.AppliedRev, 10),
+			ETag:               updated.ETag,
+			ProviderGroups:     updated.ProviderGroups,
+			GroupRouting:       updated.GroupRouting,
 		}, nil
 	case http.StatusPreconditionFailed:
-		return GroupPolicyResponse{}, newServiceError(ErrPreconditionFailed, http.StatusPreconditionFailed, "precondition_failed", extractUpstreamMessage(resp.Body, "group policy was modified concurrently; reload and retry"))
+		return GroupPolicyResponse{}, mapUpstreamPreconditionFailed(resp.Body)
 	case http.StatusPreconditionRequired:
 		return GroupPolicyResponse{}, newServiceError(ErrPreconditionRequired, http.StatusPreconditionRequired, "precondition_required", extractUpstreamMessage(resp.Body, "strong If-Match precondition is required"))
 	case http.StatusUnprocessableEntity:
@@ -527,7 +713,7 @@ func (s *Service) SaveGroupPolicy(ctx context.Context, clientSession string, ifM
 	case http.StatusNotFound:
 		return GroupPolicyResponse{}, newServiceError(ErrUnsupported, http.StatusNotImplemented, "extension_unsupported", "connected CPA gateway does not implement v8 group policy")
 	case http.StatusConflict:
-		return GroupPolicyResponse{}, newServiceError(ErrConflict, http.StatusConflict, "conflict", extractUpstreamMessage(resp.Body, "gateway reported a routing policy conflict"))
+		return GroupPolicyResponse{}, mapUpstreamConflict(resp.Body)
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return GroupPolicyResponse{}, newServiceError(ErrGatewayAuthFailed, http.StatusBadGateway, "gateway_auth_failed", "gateway rejected management credentials")
 	default:
@@ -855,7 +1041,15 @@ func (s *Service) consumePreview(previewID string) {
 	s.mu.Unlock()
 }
 
-func (s *Service) recordAuditBestEffort(ctx context.Context, serverID, actorSession string, appliedRev uint64, highRisk bool) {
+func (s *Service) recordAuditBestEffort(
+	ctx context.Context,
+	snap cpaext.AuthoritySnapshot,
+	actorSession string,
+	appliedRev uint64,
+	highRisk bool,
+	bindingCount int,
+	memberDiffGroups int,
+) {
 	if s.db == nil || s.trialHoldFn() {
 		return
 	}
@@ -869,15 +1063,20 @@ func (s *Service) recordAuditBestEffort(ctx context.Context, serverID, actorSess
 	}
 	eventID := "evt_" + hex.EncodeToString(raw[:])
 	detail, _ := json.Marshal(map[string]any{
-		"applied_rev": appliedRev,
-		"high_risk":   highRisk,
+		"outcome":            "applied",
+		"applied_rev":        appliedRev,
+		"high_risk":          highRisk,
+		"connection_epoch":   strconv.FormatUint(snap.ConnectionEpoch, 10),
+		"boot_id":            snap.BootID,
+		"binding_count":      bindingCount,
+		"member_diff_groups": memberDiffGroups,
 	})
 	_, _ = s.db.ExecContext(
 		ctx,
 		`INSERT INTO ext_cpa_audit_events (event_id, server_id, category, action, actor_session, target_id, detail_json, created_at_ms)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		eventID,
-		serverID,
+		snap.ServerID,
 		"routing",
 		"group_policy_put",
 		actorSession,
@@ -887,8 +1086,69 @@ func (s *Service) recordAuditBestEffort(ctx context.Context, serverID, actorSess
 	)
 }
 
+func (s *Service) recordRejectedAuditBestEffort(
+	ctx context.Context,
+	snap cpaext.AuthoritySnapshot,
+	actorSession string,
+	req GroupPolicySaveRequest,
+	cause error,
+) {
+	if s.db == nil || s.trialHoldFn() || cause == nil {
+		return
+	}
+	ready, err := s.isSchemaReady(ctx)
+	if err != nil || !ready {
+		return
+	}
+	var raw [12]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return
+	}
+	eventID := "evt_" + hex.EncodeToString(raw[:])
+	payload := map[string]any{
+		"outcome":          "rejected",
+		"connection_epoch": strconv.FormatUint(snap.ConnectionEpoch, 10),
+		"boot_id":          snap.BootID,
+	}
+	if req.ExpectedConnectionEpoch != nil {
+		payload["expected_connection_epoch"] = strconv.FormatUint(req.ExpectedConnectionEpoch.Uint64(), 10)
+	}
+	if req.ExpectedAppliedRev != nil {
+		payload["expected_applied_rev"] = strconv.FormatUint(req.ExpectedAppliedRev.Uint64(), 10)
+	}
+	var se *ServiceError
+	if errors.As(cause, &se) {
+		payload["code"] = se.Code
+		payload["http_status"] = se.HTTPStatus
+		if se.Reason != "" {
+			payload["reason"] = se.Reason
+		}
+		if len(se.MissingPreconditions) > 0 {
+			payload["missing_preconditions"] = se.MissingPreconditions
+		}
+	}
+	detail, _ := json.Marshal(payload)
+	_, _ = s.db.ExecContext(
+		ctx,
+		`INSERT INTO ext_cpa_audit_events (event_id, server_id, category, action, actor_session, target_id, detail_json, created_at_ms)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		eventID,
+		snap.ServerID,
+		"routing",
+		"group_policy_put_rejected",
+		actorSession,
+		"group-policy",
+		string(detail),
+		s.nowFn().UTC().UnixMilli(),
+	)
+}
+
 func supportsGroupRouting(snap cpaext.AuthoritySnapshot) bool {
 	return snap.Supported && snap.Capabilities.HasCapability(cpaext.CapGroupRoutingV1)
+}
+
+func supportsGroupBindingGuard(snap cpaext.AuthoritySnapshot) bool {
+	return snap.Supported && snap.Capabilities.HasCapability(cpaext.CapGroupBindingGuardV1)
 }
 
 func verifyResponseEnvelope(snap cpaext.AuthoritySnapshot, resp cpaext.ManagementResponse) error {
@@ -921,17 +1181,102 @@ func verifyPayloadGeneration(snap cpaext.AuthoritySnapshot, serverID, bootID str
 	return nil
 }
 
-func verifyCallerGenerationExpectations(snap cpaext.AuthoritySnapshot, req GroupPolicySaveRequest) error {
-	if req.ExpectedServerID != "" && req.ExpectedServerID != snap.ServerID {
-		return newServiceError(ErrGenerationMismatch, http.StatusConflict, "generation_mismatch", "expected_server_id does not match active gateway")
+func verifyRequiredPreconditions(
+	hasETag bool,
+	expectedServerID string,
+	expectedBootID string,
+	expectedConnEpoch *SafeUint64,
+	expectedAppliedRev *SafeUint64,
+	bindings []cpaext.ProviderBindingUpsertDTO,
+) error {
+	missing := make([]string, 0, 5)
+	if !hasETag {
+		missing = append(missing, "etag")
 	}
-	if req.ExpectedBootID != "" && req.ExpectedBootID != snap.BootID {
-		return newServiceError(ErrGenerationMismatch, http.StatusConflict, "generation_mismatch", "expected_boot_id does not match active gateway")
+	if strings.TrimSpace(expectedServerID) == "" {
+		missing = append(missing, "expected_server_id")
 	}
-	if req.ExpectedConnectionEpoch != nil && *req.ExpectedConnectionEpoch != snap.ConnectionEpoch {
-		return newServiceError(ErrGenerationMismatch, http.StatusConflict, "generation_mismatch", "expected_connection_epoch does not match active gateway")
+	if strings.TrimSpace(expectedBootID) == "" {
+		missing = append(missing, "expected_boot_id")
+	}
+	if expectedConnEpoch == nil {
+		missing = append(missing, "expected_connection_epoch")
+	}
+	if expectedAppliedRev == nil {
+		missing = append(missing, "expected_applied_rev")
+	}
+	for idx, b := range bindings {
+		if strings.TrimSpace(b.Kind) == "" {
+			missing = append(missing, fmt.Sprintf("provider_bindings[%d].kind", idx))
+		}
+		if strings.TrimSpace(b.ExpectedBindingRev) == "" {
+			missing = append(missing, fmt.Sprintf("provider_bindings[%d].expected_binding_rev", idx))
+		}
+	}
+	if len(missing) > 0 {
+		return &ServiceError{
+			Cause:                ErrClientPreconditionRequired,
+			HTTPStatus:           http.StatusPreconditionRequired,
+			Code:                 "client_precondition_required",
+			Message:              fmt.Sprintf("missing required preconditions (%s); refresh the page or upgrade client and retry", strings.Join(missing, ", ")),
+			RefreshRequired:      true,
+			MissingPreconditions: missing,
+		}
 	}
 	return nil
+}
+
+func verifyCallerGenerationExpectations(
+	snap cpaext.AuthoritySnapshot,
+	expectedServerID string,
+	expectedBootID string,
+	expectedConnEpoch *SafeUint64,
+) error {
+	if sid := strings.TrimSpace(expectedServerID); sid != "" && sid != snap.ServerID {
+		return &ServiceError{
+			Cause:      ErrGenerationMismatch,
+			HTTPStatus: http.StatusConflict,
+			Code:       "generation_mismatch",
+			Reason:     "server_id_mismatch",
+			Message:    "expected_server_id does not match active gateway",
+		}
+	}
+	if bid := strings.TrimSpace(expectedBootID); bid != "" && bid != snap.BootID {
+		return &ServiceError{
+			Cause:      ErrGenerationMismatch,
+			HTTPStatus: http.StatusConflict,
+			Code:       "generation_mismatch",
+			Reason:     "boot_id_mismatch",
+			Message:    "expected_boot_id does not match active gateway",
+		}
+	}
+	if expectedConnEpoch != nil && expectedConnEpoch.Uint64() != snap.ConnectionEpoch {
+		return &ServiceError{
+			Cause:      ErrGenerationMismatch,
+			HTTPStatus: http.StatusConflict,
+			Code:       "generation_mismatch",
+			Reason:     "connection_epoch_mismatch",
+			Message:    "expected_connection_epoch does not match active gateway",
+		}
+	}
+	return nil
+}
+
+func normalizeProviderBindings(bindings []cpaext.ProviderBindingUpsertDTO) []cpaext.ProviderBindingUpsertDTO {
+	if len(bindings) == 0 {
+		return nil
+	}
+	out := make([]cpaext.ProviderBindingUpsertDTO, len(bindings))
+	for i, b := range bindings {
+		out[i] = cpaext.ProviderBindingUpsertDTO{
+			Kind:               strings.ToLower(strings.TrimSpace(b.Kind)),
+			StaticID:           strings.TrimSpace(b.StaticID),
+			ExpectedBindingRev: strings.TrimSpace(b.ExpectedBindingRev),
+			Name:               strings.TrimSpace(b.Name),
+			AuthIndex:          strings.TrimSpace(b.AuthIndex),
+		}
+	}
+	return out
 }
 
 func resolveStrongETag(ifMatchHeader, bodyETag string) (string, error) {
@@ -940,11 +1285,11 @@ func resolveStrongETag(ifMatchHeader, bodyETag string) (string, error) {
 	if hdr == "" && body == "" {
 		return "", newServiceError(ErrPreconditionRequired, http.StatusPreconditionRequired, "precondition_required", "strong If-Match ETag is required")
 	}
-	if hdr != "" && isWeakOrWildcardETag(hdr) {
-		return "", newServiceError(ErrPreconditionFailed, http.StatusPreconditionFailed, "weak_etag_rejected", "weak or wildcard If-Match ETag is not permitted")
+	if hdr != "" && isWeakOrInvalidETag(hdr) {
+		return "", newServiceError(ErrPreconditionFailed, http.StatusPreconditionFailed, "weak_etag_rejected", "weak, wildcard, or malformed If-Match ETag is not permitted")
 	}
-	if body != "" && isWeakOrWildcardETag(body) {
-		return "", newServiceError(ErrPreconditionFailed, http.StatusPreconditionFailed, "weak_etag_rejected", "weak or wildcard ETag is not permitted")
+	if body != "" && isWeakOrInvalidETag(body) {
+		return "", newServiceError(ErrPreconditionFailed, http.StatusPreconditionFailed, "weak_etag_rejected", "weak, wildcard, or malformed ETag is not permitted")
 	}
 	if hdr != "" && body != "" && !etagsEquivalent(hdr, body) {
 		return "", newServiceError(ErrInvalidRequest, http.StatusBadRequest, "etag_mismatch", "If-Match header does not match body etag")
@@ -955,11 +1300,64 @@ func resolveStrongETag(ifMatchHeader, bodyETag string) (string, error) {
 	return body, nil
 }
 
-func isWeakOrWildcardETag(etag string) bool {
+func isWeakOrInvalidETag(etag string) bool {
 	if etag == "*" || strings.HasPrefix(etag, "W/") || strings.HasPrefix(etag, "w/") {
 		return true
 	}
-	return strings.ContainsAny(etag, "\r\n")
+	if strings.ContainsAny(etag, "\r\n,") {
+		return true
+	}
+	if len(etag) < 2 || etag[0] != '"' || etag[len(etag)-1] != '"' {
+		return true
+	}
+	inner := etag[1 : len(etag)-1]
+	return inner == "" || strings.Contains(inner, `"`)
+}
+
+func mapUpstreamPreconditionFailed(body []byte) *ServiceError {
+	var parsed struct {
+		Error             string  `json:"error"`
+		CurrentAppliedRev *uint64 `json:"current_applied_rev"`
+	}
+	_ = json.Unmarshal(body, &parsed)
+	return &ServiceError{
+		Cause:             ErrPreconditionFailed,
+		HTTPStatus:        http.StatusPreconditionFailed,
+		Code:              "precondition_failed",
+		Message:           cpaext.StaticErrorHint(http.StatusPreconditionFailed, "precondition_failed"),
+		CurrentAppliedRev: parsed.CurrentAppliedRev,
+	}
+}
+
+func mapUpstreamConflict(body []byte) *ServiceError {
+	var parsed struct {
+		Error             string `json:"error"`
+		CurrentBindingRev string `json:"current_binding_rev"`
+	}
+	_ = json.Unmarshal(body, &parsed)
+	code := strings.TrimSpace(parsed.Error)
+	switch code {
+	case "binding_rev_mismatch":
+		return &ServiceError{
+			Cause:             ErrBindingRevMismatch,
+			HTTPStatus:        http.StatusConflict,
+			Code:              "binding_rev_mismatch",
+			Message:           cpaext.StaticErrorHint(http.StatusConflict, "binding_rev_mismatch"),
+			CurrentBindingRev: strings.TrimSpace(parsed.CurrentBindingRev),
+		}
+	case "ambiguous_target":
+		return newServiceError(ErrAmbiguousTarget, http.StatusConflict, "ambiguous_target", cpaext.StaticErrorHint(http.StatusConflict, "ambiguous_target"))
+	case "server_id_mismatch", "boot_id_mismatch":
+		return &ServiceError{
+			Cause:      ErrGenerationMismatch,
+			HTTPStatus: http.StatusConflict,
+			Code:       "generation_mismatch",
+			Reason:     code,
+			Message:    cpaext.StaticErrorHint(http.StatusConflict, code),
+		}
+	default:
+		return newServiceError(ErrConflict, http.StatusConflict, "conflict", cpaext.StaticErrorHint(http.StatusConflict, "conflict"))
+	}
 }
 
 func etagsEquivalent(a, b string) bool {

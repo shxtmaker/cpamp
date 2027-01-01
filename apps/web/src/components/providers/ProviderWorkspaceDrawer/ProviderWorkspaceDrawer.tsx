@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useEffect,
   useId,
   useImperativeHandle,
   useMemo,
@@ -26,7 +27,9 @@ import { Button } from '@/components/ui/Button';
 import { Drawer } from '@/components/ui/Drawer';
 import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedTabs';
 import { useConfigStore, useNotificationStore } from '@/stores';
+import { useAuthStore as useDirectAuthStore } from '@/stores/useAuthStore';
 import { copyToClipboard } from '@/utils/clipboard';
+import { useMonotonicScopeGeneration } from '@/utils/connectionScopeGeneration';
 import { getProviderKindIcon, PROVIDER_KIND_LABELS } from '../ProviderTable/kindMeta';
 import type {
   CodexTargetDegradationSummary,
@@ -38,9 +41,13 @@ import type { ProviderDrawerTab } from '../types';
 import type { ProviderRecentUsageMap } from '../utils';
 import { ProviderGroupBindingField } from '@/features/aiProviders/ProviderGroupBindingField';
 import {
-  ensureProviderStaticId,
+  resolveDefaultTargetKindForProvider,
   useProviderGroupBinding,
 } from '@/features/aiProviders/providerGroupBinding';
+import {
+  formatProviderSavedGroupBindingFailedNotice,
+  formatProviderSavedGroupPendingVerifyNotice,
+} from '@/features/aiProviders/providerStagedSave';
 import { ProviderConfigurationTab } from './ProviderConfigurationTab';
 import { ProviderConnectivityTab } from './ProviderConnectivityTab';
 import { ProviderModelsTab } from './ProviderModelsTab';
@@ -88,13 +95,25 @@ export interface ProviderWorkspaceDrawerProps {
   sessionId?: string | number;
   managerServiceAvailable?: boolean;
   managerServiceBase?: string;
+  extensionCapabilities?: import('@/types').ExtensionCapabilitiesResponse | null;
+  extensionConnectionEpoch?: number;
+  extensionConnectionEpochStr?: string;
+  extensionRuntimeMode?: 'full_web' | 'panel_lite';
+  canWriteGroupPolicy?: boolean;
   quotaSnapshot?: ProviderQuotaSnapshot | null;
   degradationSummary?: CodexTargetDegradationSummary | null;
   extensionWritable?: boolean;
   extensionTrialHold?: boolean;
   supportsKeyHeaders?: boolean;
   supportsGroupRouting?: boolean;
-  onQuotaSnapshotUpdated?: (rowKey: string, snapshot: ProviderQuotaSnapshot) => void;
+  onQuotaRefreshStart?: (rowKey: string) => number | void;
+  onQuotaConfigSaved?: (rowKey: string) => void;
+  onQuotaSnapshotUpdated?: (
+    rowKey: string,
+    snapshot: ProviderQuotaSnapshot,
+    token?: number
+  ) => void;
+  onQuotaRefreshFailed?: (rowKey: string, errorMessage: string, token?: number) => void;
   onProbeDegradation?: (row: ProviderRow) => void;
   onOpenDegradationReport?: (row: ProviderRow, summary: CodexTargetDegradationSummary) => void;
   onClose: () => void;
@@ -148,13 +167,21 @@ export function ProviderWorkspaceDrawer({
   sessionId,
   managerServiceAvailable = false,
   managerServiceBase = '',
+  extensionCapabilities = null,
+  extensionConnectionEpoch,
+  extensionConnectionEpochStr,
+  extensionRuntimeMode = 'full_web',
+  canWriteGroupPolicy,
   quotaSnapshot = null,
   degradationSummary = null,
   extensionWritable = false,
   extensionTrialHold = false,
   supportsKeyHeaders = false,
   supportsGroupRouting = false,
+  onQuotaRefreshStart,
+  onQuotaConfigSaved,
   onQuotaSnapshotUpdated,
+  onQuotaRefreshFailed,
   onProbeDegradation,
   onOpenDegradationReport,
   onClose,
@@ -299,36 +326,133 @@ export function ProviderWorkspaceDrawer({
     setTabState({ sessionKey, tab: activeTab });
   }
 
+  const apiBase = useDirectAuthStore((state) => state?.apiBase ?? '');
+  const managementKey = useDirectAuthStore((state) => state?.managementKey ?? '');
+  const effectiveCanWriteGroupPolicy = canWriteGroupPolicy ?? extensionWritable;
   const groupBindingEnabled =
-    open && managerServiceAvailable && supportsGroupRouting && !extensionTrialHold;
+    open &&
+    (managerServiceAvailable || extensionRuntimeMode === 'panel_lite') &&
+    supportsGroupRouting &&
+    !extensionTrialHold;
   const groupBinding = useProviderGroupBinding({
     enabled: groupBindingEnabled,
+    runtimeMode: extensionRuntimeMode,
     managerServiceBase,
+    capabilities: extensionCapabilities,
+    connectionEpoch: extensionConnectionEpoch,
+    connectionEpochStr: extensionConnectionEpochStr,
+    canWrite: effectiveCanWriteGroupPolicy,
+    providerKind: activeKind,
     staticId: mode === 'view-edit' ? row?.raw.id : undefined,
     fallbackName: mode === 'view-edit' ? row?.raw.name : undefined,
   });
 
+  const {
+    scopeGeneration: drawerSaveScopeGeneration,
+    generationRef: drawerSaveGenRef,
+    isCurrent: isDrawerSaveCurrent,
+  } = useMonotonicScopeGeneration(
+    [
+      open,
+      mode,
+      sessionKey,
+      extensionRuntimeMode,
+      managerServiceBase,
+      apiBase,
+      extensionConnectionEpochStr ?? extensionConnectionEpoch ?? '',
+      effectiveCanWriteGroupPolicy,
+    ],
+    managementKey
+  );
+  const groupCommitAbortRef = useRef<AbortController | null>(null);
+  const groupCommitRunIdRef = useRef(0);
+
+  useEffect(() => {
+    groupCommitRunIdRef.current += 1;
+    groupCommitAbortRef.current?.abort();
+    groupCommitAbortRef.current = null;
+    return () => {
+      groupCommitRunIdRef.current += 1;
+      groupCommitAbortRef.current?.abort();
+      groupCommitAbortRef.current = null;
+    };
+  }, [drawerSaveScopeGeneration]);
+
   const handleEditorSaved = useCallback(
     async (savedKind: ProviderKind, savedIdentity?: ProviderSavedIdentityHint) => {
-      if (groupBindingEnabled && groupBinding.isDirty && extensionWritable) {
-        const staticId = ensureProviderStaticId(
-          savedIdentity?.id ?? (mode === 'view-edit' ? row?.raw.id : undefined),
-          savedKind,
-          savedIdentity?.name ?? row?.raw.name
-        );
-        try {
-          await groupBinding.commitBindings({
-            staticId,
-            providerName: savedIdentity?.name ?? row?.raw.name,
-            authIndex: savedIdentity?.authIndex ?? row?.raw.authIndex,
-          });
-        } catch (groupErr: unknown) {
+      if (groupBindingEnabled && groupBinding.isDirty && effectiveCanWriteGroupPolicy) {
+        const persistedStaticId = String(
+          savedIdentity?.id ?? (mode === 'view-edit' ? row?.raw.id : undefined) ?? ''
+        ).trim();
+
+        // Never synthesize a random client-side static_id that was not persisted in Step 1 (V01/S1).
+        if (!persistedStaticId) {
           showNotification(
-            `${t('notification.update_failed')}: ${
-              groupErr instanceof Error ? groupErr.message : String(groupErr ?? '')
-            }`,
+            formatProviderSavedGroupPendingVerifyNotice(
+              t,
+              'Provider static_id was not returned after save; verify before binding groups.'
+            ),
             'warning'
           );
+        } else {
+          const capturedGen = drawerSaveGenRef.current;
+          const runId = (groupCommitRunIdRef.current += 1);
+          groupCommitAbortRef.current?.abort();
+          const controller = new AbortController();
+          groupCommitAbortRef.current = controller;
+          const isStillActive = () =>
+            !controller.signal.aborted &&
+            groupCommitRunIdRef.current === runId &&
+            isDrawerSaveCurrent(capturedGen);
+
+          try {
+            const verified = await groupBinding.verifyTargetCatalog({
+              staticId: persistedStaticId,
+              providerKind: savedKind,
+              signal: controller.signal,
+              isCurrent: isStillActive,
+            });
+            if (!isStillActive() || verified.status === 'aborted') {
+              return false;
+            }
+            if (verified.status !== 'verified' || !verified.bindingRev) {
+              showNotification(
+                formatProviderSavedGroupPendingVerifyNotice(t, verified.message),
+                'warning'
+              );
+            } else {
+              const targetKind =
+                verified.targetKind ?? resolveDefaultTargetKindForProvider(savedKind);
+              const savedPolicy = await groupBinding.commitBindings({
+                staticId: persistedStaticId,
+                targetKind,
+                expectedBindingRev: verified.bindingRev,
+                providerName: savedIdentity?.name ?? row?.raw.name,
+                authIndex: savedIdentity?.authIndex ?? row?.raw.authIndex,
+                mode: 'rebase',
+                signal: controller.signal,
+                isCurrent: isStillActive,
+              });
+              if (!savedPolicy || !isStillActive()) {
+                return false;
+              }
+            }
+          } catch (groupErr: unknown) {
+            if (!isStillActive()) {
+              return false;
+            }
+            showNotification(
+              formatProviderSavedGroupBindingFailedNotice(
+                t,
+                groupErr instanceof Error ? groupErr.message : String(groupErr ?? '')
+              ),
+              'warning'
+            );
+          } finally {
+            if (groupCommitAbortRef.current === controller) {
+              groupCommitAbortRef.current = null;
+            }
+          }
         }
       }
       setTabState({
@@ -354,10 +478,12 @@ export function ProviderWorkspaceDrawer({
     [
       activeTab,
       currentRowSessionToken,
-      extensionWritable,
+      drawerSaveGenRef,
+      effectiveCanWriteGroupPolicy,
       groupBinding,
       groupBindingEnabled,
       initialTab,
+      isDrawerSaveCurrent,
       mode,
       onSaved,
       openEpoch,
@@ -857,11 +983,15 @@ export function ProviderWorkspaceDrawer({
                 globalDisableCooling={effectiveGlobalDisableCooling}
                 managerServiceAvailable={managerServiceAvailable}
                 managerServiceBase={managerServiceBase}
+                extensionConnectionEpoch={extensionConnectionEpochStr ?? extensionConnectionEpoch}
                 quotaSnapshot={quotaSnapshot}
                 degradationSummary={degradationSummary}
                 extensionWritable={extensionWritable}
                 extensionTrialHold={extensionTrialHold}
+                onQuotaRefreshStart={onQuotaRefreshStart}
+                onQuotaConfigSaved={onQuotaConfigSaved}
                 onQuotaSnapshotUpdated={onQuotaSnapshotUpdated}
+                onQuotaRefreshFailed={onQuotaRefreshFailed}
                 onProbeDegradation={onProbeDegradation}
                 onOpenDegradationReport={onOpenDegradationReport}
                 onSwitchTab={switchTab}
@@ -887,7 +1017,7 @@ export function ProviderWorkspaceDrawer({
                     selectedGroupIds={groupBinding.selectedGroupIds}
                     onChange={groupBinding.setSelectedGroupIds}
                     loading={groupBinding.loading}
-                    disabled={actionsDisabled || editor.saving || !extensionWritable}
+                    disabled={actionsDisabled || editor.saving || !effectiveCanWriteGroupPolicy}
                   />
                 }
                 onOpenAIKeyCountChange={handleOpenAIKeyCountChange}

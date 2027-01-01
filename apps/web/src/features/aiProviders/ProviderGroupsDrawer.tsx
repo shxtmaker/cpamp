@@ -23,8 +23,14 @@ import {
 import { extensionsApi, type ExtensionsApiError } from '@/services/api/extensions';
 import { useNotificationStore } from '@/stores';
 import { useAuthStore as useDirectAuthStore } from '@/stores/useAuthStore';
+import {
+  isStrongEtag,
+  parseWireUint64,
+  useMonotonicScopeGeneration,
+} from '@/utils/connectionScopeGeneration';
 import type {
   ClientKeyBinding,
+  ExtensionCapabilitiesResponse,
   GroupModelRule,
   GroupPolicyResponse,
   GroupRoutingConfig,
@@ -33,6 +39,7 @@ import type {
   RoutingPreviewResponse,
   RoutingTargetItem,
   UnboundGroupPolicy,
+  WireUint64,
 } from '@/types';
 import {
   computePolicyDraftDigestKey,
@@ -47,6 +54,9 @@ export interface ProviderGroupsDrawerProps {
   onClose: () => void;
   managerServiceAvailable: boolean;
   managerServiceBase: string;
+  capabilities?: ExtensionCapabilitiesResponse | null;
+  connectionEpoch?: number;
+  connectionEpochStr?: string;
   writable?: boolean;
   trialHold?: boolean;
   onSaved?: (policy: GroupPolicyResponse) => void;
@@ -86,33 +96,44 @@ export function ProviderGroupsDrawer({
   onClose,
   managerServiceAvailable,
   managerServiceBase,
+  capabilities,
+  connectionEpoch,
+  connectionEpochStr,
   writable = true,
   trialHold = false,
   onSaved,
 }: ProviderGroupsDrawerProps) {
   const { t } = useTranslation();
   const showNotification = useNotificationStore((state) => state.showNotification);
+  const apiBase = useDirectAuthStore((state) => state?.apiBase ?? '');
   const managementKey = useDirectAuthStore((state) => state.managementKey);
 
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [previewing, setPreviewing] = useState(false);
-  const [loadErrorState, setLoadErrorState] = useState<{ scopeKey: string; message: string }>({
-    scopeKey: '',
+  const [loadErrorState, setLoadErrorState] = useState<{ scopeToken: string; message: string }>({
+    scopeToken: '',
     message: '',
   });
-  const [conflictErrorState, setConflictErrorState] = useState<{ scopeKey: string; message: string }>({
-    scopeKey: '',
+  const [conflictErrorState, setConflictErrorState] = useState<{
+    scopeToken: string;
+    message: string;
+  }>({
+    scopeToken: '',
     message: '',
   });
   const [trialHoldUninitialized, setTrialHoldUninitialized] = useState(trialHold);
 
-  const [loadedScopeKey, setLoadedScopeKey] = useState('');
+  const [loadedScopeToken, setLoadedScopeToken] = useState('');
   const [policyMeta, setPolicyMeta] = useState<{
     etag: string;
     appliedRev: number;
+    appliedRevStr?: string;
     serverId: string;
-  }>({ etag: '', appliedRev: 0, serverId: '' });
+    bootId: string;
+    connectionEpoch?: number;
+    connectionEpochStr?: string;
+  }>({ etag: '', appliedRev: 0, serverId: '', bootId: '' });
 
   const [initialSnapshot, setInitialSnapshot] = useState<{
     groups: ProviderGroupConfig[];
@@ -134,36 +155,49 @@ export function ProviderGroupsDrawer({
   const [riskNotice, setRiskNotice] = useState('');
 
   const abortControllerRef = useRef<AbortController | null>(null);
+  const previewAbortControllerRef = useRef<AbortController | null>(null);
+  const saveAbortControllerRef = useRef<AbortController | null>(null);
+  const saveRunIdRef = useRef(0);
+  const previewRunIdRef = useRef(0);
+  const { scopeGeneration, scopeToken, generationRef, isCurrent } = useMonotonicScopeGeneration(
+    [
+      managerServiceAvailable,
+      managerServiceBase,
+      apiBase,
+      connectionEpochStr ?? connectionEpoch ?? '',
+      writable,
+    ],
+    managementKey
+  );
   const drawerGenerationRef = useRef(0);
-  const drawerScopeKey = `${managerServiceBase}\u001f${managementKey}`;
-  const inScope = loadedScopeKey === drawerScopeKey;
+  const inScope = loadedScopeToken === scopeToken;
   const activeInitialSnapshot = inScope ? initialSnapshot : null;
   const activeGroups = inScope ? groups : EMPTY_GROUPS;
   const activeRouting = inScope ? routing : DEFAULT_GROUP_ROUTING;
   const activeTargets = inScope ? targets : EMPTY_TARGETS;
   const activePolicyMeta = inScope
     ? policyMeta
-    : { etag: '', appliedRev: 0, serverId: '' };
+    : { etag: '', appliedRev: 0, serverId: '', bootId: '' };
   const activePreviewResult = inScope ? previewResult : null;
   const activeRiskModalOpen = open && inScope && riskModalOpen;
   const activeRiskPreview = inScope ? riskPreview : null;
   const activeRiskNotice = inScope ? riskNotice : '';
   const activeLoadError =
-    loadErrorState.scopeKey === drawerScopeKey ? loadErrorState.message : '';
+    loadErrorState.scopeToken === scopeToken ? loadErrorState.message : '';
   const activeConflictError =
-    conflictErrorState.scopeKey === drawerScopeKey ? conflictErrorState.message : '';
+    conflictErrorState.scopeToken === scopeToken ? conflictErrorState.message : '';
 
   const currentPolicyDigest = useMemo(
     () => computePolicyDraftDigestKey(activeGroups, activeRouting),
     [activeGroups, activeRouting]
   );
   const latestPolicyDigestRef = useRef(currentPolicyDigest);
-  const latestScopeKeyRef = useRef(drawerScopeKey);
+  const latestScopeTokenRef = useRef(scopeToken);
 
   useEffect(() => {
     latestPolicyDigestRef.current = currentPolicyDigest;
-    latestScopeKeyRef.current = drawerScopeKey;
-  }, [currentPolicyDigest, drawerScopeKey]);
+    latestScopeTokenRef.current = scopeToken;
+  }, [currentPolicyDigest, scopeToken]);
 
   const invalidateStalePreviews = useCallback(() => {
     setPreviewResult(null);
@@ -192,18 +226,26 @@ export function ProviderGroupsDrawer({
     abortControllerRef.current?.abort();
     const controller = new AbortController();
     abortControllerRef.current = controller;
+    const capturedScopeGen = generationRef.current;
+    const capturedToken = scopeToken;
     const generation = (drawerGenerationRef.current += 1);
 
     setLoading(true);
-    setLoadErrorState({ scopeKey: drawerScopeKey, message: '' });
-    setConflictErrorState({ scopeKey: drawerScopeKey, message: '' });
+    setLoadErrorState({ scopeToken: capturedToken, message: '' });
+    setConflictErrorState({ scopeToken: capturedToken, message: '' });
 
     try {
       const [policyRes, targetsRes] = await Promise.all([
         extensionsApi.getGroupPolicy(managerServiceBase, managementKey, controller.signal),
         extensionsApi.getRoutingTargets(managerServiceBase, managementKey, controller.signal),
       ]);
-      if (controller.signal.aborted || drawerGenerationRef.current !== generation) return;
+      if (
+        controller.signal.aborted ||
+        drawerGenerationRef.current !== generation ||
+        !isCurrent(capturedScopeGen)
+      ) {
+        return;
+      }
 
       const isTrial =
         trialHold ||
@@ -213,11 +255,23 @@ export function ProviderGroupsDrawer({
 
       const loadedGroups = (policyRes['provider-groups'] ?? []).map(cloneGroup);
       const loadedRouting = cloneRouting(policyRes['group-routing'] ?? DEFAULT_GROUP_ROUTING);
-      setLoadedScopeKey(drawerScopeKey);
+      setLoadedScopeToken(capturedToken);
       setPolicyMeta({
         etag: policyRes.etag ?? '',
         appliedRev: policyRes.applied_rev ?? 0,
-        serverId: policyRes.server_id ?? '',
+        appliedRevStr: policyRes.applied_rev_str,
+        serverId: policyRes.server_id || targetsRes.server_id || capabilities?.server_id || '',
+        bootId: policyRes.boot_id || targetsRes.boot_id || capabilities?.boot_id || '',
+        connectionEpoch:
+          policyRes.connection_epoch ??
+          targetsRes.connection_epoch ??
+          connectionEpoch ??
+          capabilities?.connection_epoch,
+        connectionEpochStr:
+          policyRes.connection_epoch_str ??
+          targetsRes.connection_epoch_str ??
+          connectionEpochStr ??
+          capabilities?.connection_epoch_str,
       });
       setInitialSnapshot({
         groups: loadedGroups.map(cloneGroup),
@@ -231,29 +285,58 @@ export function ProviderGroupsDrawer({
       setRiskModalOpen(false);
       setRiskNotice('');
     } catch (err: unknown) {
-      if (controller.signal.aborted || drawerGenerationRef.current !== generation) return;
+      if (
+        controller.signal.aborted ||
+        drawerGenerationRef.current !== generation ||
+        !isCurrent(capturedScopeGen)
+      ) {
+        return;
+      }
       setLoadErrorState({
-        scopeKey: drawerScopeKey,
+        scopeToken: capturedToken,
         message: err instanceof Error ? err.message : String(err ?? ''),
       });
     } finally {
-      if (!controller.signal.aborted && drawerGenerationRef.current === generation) {
+      if (
+        !controller.signal.aborted &&
+        drawerGenerationRef.current === generation &&
+        isCurrent(capturedScopeGen)
+      ) {
         setLoading(false);
       }
     }
-  }, [drawerScopeKey, managementKey, managerServiceAvailable, managerServiceBase, trialHold]);
+  }, [
+    capabilities?.boot_id,
+    capabilities?.connection_epoch,
+    capabilities?.connection_epoch_str,
+    capabilities?.server_id,
+    connectionEpoch,
+    connectionEpochStr,
+    generationRef,
+    isCurrent,
+    managementKey,
+    managerServiceAvailable,
+    managerServiceBase,
+    scopeToken,
+    trialHold,
+  ]);
 
   useEffect(() => {
     if (!open || !managerServiceAvailable) {
       drawerGenerationRef.current += 1;
+      abortControllerRef.current?.abort();
+      previewAbortControllerRef.current?.abort();
+      saveAbortControllerRef.current?.abort();
       return;
     }
     void loadPolicyAndTargets();
     return () => {
       drawerGenerationRef.current += 1;
       abortControllerRef.current?.abort();
+      previewAbortControllerRef.current?.abort();
+      saveAbortControllerRef.current?.abort();
     };
-  }, [loadPolicyAndTargets, managerServiceAvailable, open]);
+  }, [loadPolicyAndTargets, managerServiceAvailable, open, scopeGeneration]);
 
   const targetById = useMemo(() => {
     const map = new Map<string, RoutingTargetItem>();
@@ -340,23 +423,101 @@ export function ProviderGroupsDrawer({
     });
   };
 
+  const buildDrawerPreconditions = (): {
+    etag: string;
+    expected_applied_rev: WireUint64;
+    expected_server_id: string;
+    expected_boot_id: string;
+    expected_connection_epoch: WireUint64;
+  } | null => {
+    const etag = activePolicyMeta.etag.trim();
+    if (!isStrongEtag(etag)) {
+      setConflictErrorState({
+        scopeToken,
+        message: t('ai_providers.groups_etag_conflict', {
+          defaultValue: '缺少有效的强 ETag，请点击「重新加载」后再保存。',
+        }),
+      });
+      return null;
+    }
+    const serverId = activePolicyMeta.serverId.trim();
+    const bootId = activePolicyMeta.bootId.trim();
+    if (!serverId || !bootId) {
+      setConflictErrorState({
+        scopeToken,
+        message: t('ai_providers.groups_missing_preconditions', {
+          defaultValue:
+            '缺少必需的网关身份前提（server_id / boot_id），请点击「重新加载」后再保存。',
+        }),
+      });
+      return null;
+    }
+    const parsedRev = parseWireUint64(
+      'expected_applied_rev',
+      activePolicyMeta.appliedRev,
+      activePolicyMeta.appliedRevStr
+    );
+    if (!parsedRev.ok) {
+      setConflictErrorState({
+        scopeToken,
+        message: parsedRev.message,
+      });
+      return null;
+    }
+    const parsedEpoch = parseWireUint64(
+      'expected_connection_epoch',
+      activePolicyMeta.connectionEpoch,
+      activePolicyMeta.connectionEpochStr
+    );
+    if (!parsedEpoch.ok) {
+      setConflictErrorState({
+        scopeToken,
+        message: parsedEpoch.message,
+      });
+      return null;
+    }
+    return {
+      etag,
+      expected_applied_rev: parsedRev.value,
+      expected_server_id: serverId,
+      expected_boot_id: bootId,
+      expected_connection_epoch: parsedEpoch.value,
+    };
+  };
+
   const handleRunPreview = async () => {
     if (!managerServiceBase || !managementKey || !activeInitialSnapshot) return;
+    const preconditions = buildDrawerPreconditions();
+    if (!preconditions) return;
+    const capturedScopeGen = generationRef.current;
     const generation = drawerGenerationRef.current;
-    const requestScope = drawerScopeKey;
+    const runId = (previewRunIdRef.current += 1);
+    const requestToken = scopeToken;
     const requestDigest = currentPolicyDigest;
+    previewAbortControllerRef.current?.abort();
+    const controller = new AbortController();
+    previewAbortControllerRef.current = controller;
     setPreviewing(true);
-    setConflictErrorState({ scopeKey: requestScope, message: '' });
+    setConflictErrorState({ scopeToken: requestToken, message: '' });
     try {
-      const res = await extensionsApi.previewGroupPolicy(managerServiceBase, managementKey, {
-        'provider-groups': activeGroups,
-        'group-routing': activeRouting,
-        ...(sampleModel.trim() ? { sample_model: sampleModel.trim() } : {}),
-        ...(sampleClientId.trim() ? { sample_client_id: sampleClientId.trim() } : {}),
-      });
+      const res = await extensionsApi.previewGroupPolicy(
+        managerServiceBase,
+        managementKey,
+        {
+          ...preconditions,
+          'provider-groups': activeGroups,
+          'group-routing': activeRouting,
+          ...(sampleModel.trim() ? { sample_model: sampleModel.trim() } : {}),
+          ...(sampleClientId.trim() ? { sample_client_id: sampleClientId.trim() } : {}),
+        },
+        controller.signal
+      );
       if (
+        controller.signal.aborted ||
         drawerGenerationRef.current !== generation ||
-        latestScopeKeyRef.current !== requestScope ||
+        !isCurrent(capturedScopeGen) ||
+        previewRunIdRef.current !== runId ||
+        latestScopeTokenRef.current !== requestToken ||
         latestPolicyDigestRef.current !== requestDigest
       ) {
         return;
@@ -364,15 +525,25 @@ export function ProviderGroupsDrawer({
       setPreviewResult(res);
     } catch (err: unknown) {
       if (
+        controller.signal.aborted ||
         drawerGenerationRef.current !== generation ||
-        latestScopeKeyRef.current !== requestScope
+        !isCurrent(capturedScopeGen) ||
+        previewRunIdRef.current !== runId ||
+        latestScopeTokenRef.current !== requestToken
       ) {
         return;
       }
       const msg = err instanceof Error ? err.message : String(err ?? '');
       showNotification(msg, 'error');
     } finally {
-      if (drawerGenerationRef.current === generation) {
+      if (previewAbortControllerRef.current === controller) {
+        previewAbortControllerRef.current = null;
+      }
+      if (
+        drawerGenerationRef.current === generation &&
+        isCurrent(capturedScopeGen) &&
+        previewRunIdRef.current === runId
+      ) {
         setPreviewing(false);
       }
     }
@@ -380,21 +551,37 @@ export function ProviderGroupsDrawer({
 
   const openHighRiskPreviewModal = async (options?: { notice?: string }) => {
     if (!managerServiceBase || !managementKey || !activeInitialSnapshot) return;
+    const preconditions = buildDrawerPreconditions();
+    if (!preconditions) return;
+    const capturedScopeGen = generationRef.current;
     const generation = drawerGenerationRef.current;
-    const requestScope = drawerScopeKey;
+    const runId = (previewRunIdRef.current += 1);
+    const requestToken = scopeToken;
     const requestDigest = currentPolicyDigest;
+    previewAbortControllerRef.current?.abort();
+    const controller = new AbortController();
+    previewAbortControllerRef.current = controller;
     setPreviewing(true);
-    setConflictErrorState({ scopeKey: requestScope, message: '' });
+    setConflictErrorState({ scopeToken: requestToken, message: '' });
     try {
-      const preview = await extensionsApi.previewGroupPolicy(managerServiceBase, managementKey, {
-        'provider-groups': activeGroups,
-        'group-routing': activeRouting,
-        ...(sampleModel.trim() ? { sample_model: sampleModel.trim() } : {}),
-        ...(sampleClientId.trim() ? { sample_client_id: sampleClientId.trim() } : {}),
-      });
+      const preview = await extensionsApi.previewGroupPolicy(
+        managerServiceBase,
+        managementKey,
+        {
+          ...preconditions,
+          'provider-groups': activeGroups,
+          'group-routing': activeRouting,
+          ...(sampleModel.trim() ? { sample_model: sampleModel.trim() } : {}),
+          ...(sampleClientId.trim() ? { sample_client_id: sampleClientId.trim() } : {}),
+        },
+        controller.signal
+      );
       if (
+        controller.signal.aborted ||
         drawerGenerationRef.current !== generation ||
-        latestScopeKeyRef.current !== requestScope ||
+        !isCurrent(capturedScopeGen) ||
+        previewRunIdRef.current !== runId ||
+        latestScopeTokenRef.current !== requestToken ||
         latestPolicyDigestRef.current !== requestDigest
       ) {
         return;
@@ -404,15 +591,25 @@ export function ProviderGroupsDrawer({
       setRiskModalOpen(true);
     } catch (err: unknown) {
       if (
+        controller.signal.aborted ||
         drawerGenerationRef.current !== generation ||
-        latestScopeKeyRef.current !== requestScope
+        !isCurrent(capturedScopeGen) ||
+        previewRunIdRef.current !== runId ||
+        latestScopeTokenRef.current !== requestToken
       ) {
         return;
       }
       const msg = err instanceof Error ? err.message : String(err ?? '');
       showNotification(msg, 'error');
     } finally {
-      if (drawerGenerationRef.current === generation) {
+      if (previewAbortControllerRef.current === controller) {
+        previewAbortControllerRef.current = null;
+      }
+      if (
+        drawerGenerationRef.current === generation &&
+        isCurrent(capturedScopeGen) &&
+        previewRunIdRef.current === runId
+      ) {
         setPreviewing(false);
       }
     }
@@ -420,23 +617,37 @@ export function ProviderGroupsDrawer({
 
   const commitPolicySave = async (previewId?: string) => {
     if (!managerServiceBase || !managementKey || saving || !activeInitialSnapshot) return;
+    const preconditions = buildDrawerPreconditions();
+    if (!preconditions) return;
+    const capturedScopeGen = generationRef.current;
     const generation = drawerGenerationRef.current;
-    const requestScope = drawerScopeKey;
+    const runId = (saveRunIdRef.current += 1);
+    const requestToken = scopeToken;
     const requestDigest = currentPolicyDigest;
+    saveAbortControllerRef.current?.abort();
+    const controller = new AbortController();
+    saveAbortControllerRef.current = controller;
     setSaving(true);
-    setConflictErrorState({ scopeKey: requestScope, message: '' });
+    setConflictErrorState({ scopeToken: requestToken, message: '' });
     let recoveryOptions: { notice?: string } | null = null;
     try {
-      const saved = await extensionsApi.saveGroupPolicy(managerServiceBase, managementKey, {
-        etag: activePolicyMeta.etag,
-        expected_applied_rev: activePolicyMeta.appliedRev,
-        ...(previewId ? { preview_id: previewId } : {}),
-        'provider-groups': activeGroups,
-        'group-routing': activeRouting,
-      });
+      const saved = await extensionsApi.saveGroupPolicy(
+        managerServiceBase,
+        managementKey,
+        {
+          ...preconditions,
+          ...(previewId ? { preview_id: previewId } : {}),
+          'provider-groups': activeGroups,
+          'group-routing': activeRouting,
+        },
+        controller.signal
+      );
       if (
+        controller.signal.aborted ||
         drawerGenerationRef.current !== generation ||
-        latestScopeKeyRef.current !== requestScope
+        !isCurrent(capturedScopeGen) ||
+        saveRunIdRef.current !== runId ||
+        latestScopeTokenRef.current !== requestToken
       ) {
         return;
       }
@@ -445,7 +656,11 @@ export function ProviderGroupsDrawer({
       setPolicyMeta({
         etag: saved.etag ?? '',
         appliedRev: saved.applied_rev ?? activePolicyMeta.appliedRev + 1,
-        serverId: saved.server_id ?? activePolicyMeta.serverId,
+        appliedRevStr: saved.applied_rev_str,
+        serverId: saved.server_id || activePolicyMeta.serverId,
+        bootId: saved.boot_id || activePolicyMeta.bootId,
+        connectionEpoch: saved.connection_epoch ?? activePolicyMeta.connectionEpoch,
+        connectionEpochStr: saved.connection_epoch_str ?? activePolicyMeta.connectionEpochStr,
       });
       setInitialSnapshot({
         groups: savedGroups.map(cloneGroup),
@@ -464,8 +679,11 @@ export function ProviderGroupsDrawer({
       onSaved?.(saved);
     } catch (err: unknown) {
       if (
+        controller.signal.aborted ||
         drawerGenerationRef.current !== generation ||
-        latestScopeKeyRef.current !== requestScope
+        !isCurrent(capturedScopeGen) ||
+        saveRunIdRef.current !== runId ||
+        latestScopeTokenRef.current !== requestToken
       ) {
         return;
       }
@@ -478,12 +696,22 @@ export function ProviderGroupsDrawer({
             defaultValue: '预览确认已过期或草稿已变更，已重新生成最新影响预览，请再次确认提交。',
           }),
         };
-      } else if (apiErr?.status === 412) {
+      } else if (apiErr?.status === 412 || apiErr?.code === 'weak_etag_rejected') {
         setConflictErrorState({
-          scopeKey: requestScope,
+          scopeToken: requestToken,
           message: t('ai_providers.groups_etag_conflict', {
             defaultValue: '配置版本已变更（HTTP 412），请点击「重新加载」获取最新 ETag 后再保存。',
           }),
+        });
+      } else if (
+        apiErr?.code === 'client_precondition_required' ||
+        apiErr?.code === 'generation_mismatch' ||
+        apiErr?.code === 'binding_rev_mismatch' ||
+        apiErr?.code === 'ambiguous_target'
+      ) {
+        setConflictErrorState({
+          scopeToken: requestToken,
+          message: apiErr.message || 'Gateway precondition mismatch; reload and retry.',
         });
       } else {
         showNotification(
@@ -494,15 +722,25 @@ export function ProviderGroupsDrawer({
         );
       }
     } finally {
-      if (drawerGenerationRef.current === generation) {
+      if (saveAbortControllerRef.current === controller) {
+        saveAbortControllerRef.current = null;
+      }
+      if (
+        drawerGenerationRef.current === generation &&
+        isCurrent(capturedScopeGen) &&
+        saveRunIdRef.current === runId
+      ) {
         setSaving(false);
       }
     }
 
     if (
       recoveryOptions !== null &&
+      !controller.signal.aborted &&
       drawerGenerationRef.current === generation &&
-      latestScopeKeyRef.current === requestScope &&
+      isCurrent(capturedScopeGen) &&
+      saveRunIdRef.current === runId &&
+      latestScopeTokenRef.current === requestToken &&
       latestPolicyDigestRef.current === requestDigest
     ) {
       await openHighRiskPreviewModal(recoveryOptions);

@@ -16,10 +16,11 @@ import (
 func TestStage2_ObserveAndSelectiveGroupWriteGateAndHeaderAntispoofing(t *testing.T) {
 	ctx := context.Background()
 	var (
-		mu          sync.Mutex
-		putCalls    atomic.Int32
-		lastSrvHdr  string
-		lastBootHdr string
+		mu           sync.Mutex
+		putCalls     atomic.Int32
+		lastSrvHdr   string
+		lastBootHdr  string
+		lastGuardHdr string
 	)
 	cpaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-CPA-SERVER-ID", "srv-grp")
@@ -32,7 +33,7 @@ func TestStage2_ObserveAndSelectiveGroupWriteGateAndHeaderAntispoofing(t *testin
 				BootID:            "boot-grp",
 				ContractVersion:   "v1",
 				AppliedRev:        1,
-				Capabilities:      []string{cpaext.CapGroupRoutingV1},
+				Capabilities:      []string{cpaext.CapGroupRoutingV1, cpaext.CapGroupBindingGuardV1},
 			})
 		case r.URL.Path == cpaPathRoutingTargets:
 			_ = json.NewEncoder(w).Encode(cpaext.RoutingTargetsDTO{
@@ -53,6 +54,7 @@ func TestStage2_ObserveAndSelectiveGroupWriteGateAndHeaderAntispoofing(t *testin
 			mu.Lock()
 			lastSrvHdr = r.Header.Get("X-CPA-SERVER-ID")
 			lastBootHdr = r.Header.Get("X-CPA-Boot-ID")
+			lastGuardHdr = r.Header.Get(cpaext.HeaderGuard)
 			mu.Unlock()
 			w.Header().Set("ETag", `"etag-2"`)
 			_ = json.NewEncoder(w).Encode(cpaext.GroupPolicyDTO{
@@ -67,10 +69,13 @@ func TestStage2_ObserveAndSelectiveGroupWriteGateAndHeaderAntispoofing(t *testin
 	defer cpaSrv.Close()
 
 	saveReq := GroupPolicySaveRequest{
-		ETag:               `"etag-1"`,
-		ExpectedAppliedRev: cpaext.Uint64Ptr(1),
-		ProviderGroups:     []cpaext.ProviderGroupDTO{{ID: "g1", Enabled: true, Strategy: "round-robin", Members: []cpaext.GroupMemberDTO{{Kind: "provider", ID: "p1", Weight: 1}}}},
-		GroupRouting:       cpaext.GroupRoutingDTO{Enabled: true, MaxAttempts: 2, DefaultGroup: "g1", UnboundPolicy: "default"},
+		ETag:                    `"etag-1"`,
+		ExpectedAppliedRev:      SafeUint64Ptr(1),
+		ExpectedServerID:        "srv-grp",
+		ExpectedBootID:          "boot-grp",
+		ExpectedConnectionEpoch: SafeUint64Ptr(0),
+		ProviderGroups:          []cpaext.ProviderGroupDTO{{ID: "g1", Enabled: true, Strategy: "round-robin", Members: []cpaext.GroupMemberDTO{{Kind: "provider", ID: "p1", Weight: 1}}}},
+		GroupRouting:            cpaext.GroupRoutingDTO{Enabled: true, MaxAttempts: 2, DefaultGroup: "g1", UnboundPolicy: "default"},
 	}
 
 	// 1. 默认 observe 模式：只读 GET 正常，PUT 必须被拒且发 0 条远端 PUT！
@@ -109,9 +114,9 @@ func TestStage2_ObserveAndSelectiveGroupWriteGateAndHeaderAntispoofing(t *testin
 		t.Fatalf("unexpected save result: res=%+v puts=%d", res, putCalls.Load())
 	}
 	mu.Lock()
-	gotSrv, gotBoot := lastSrvHdr, lastBootHdr
+	gotSrv, gotBoot, gotGuard := lastSrvHdr, lastBootHdr, lastGuardHdr
 	mu.Unlock()
-	if gotSrv != "srv-grp" || gotBoot != "boot-grp" {
-		t.Fatalf("expected verified headers srv-grp/boot-grp, got %q/%q", gotSrv, gotBoot)
+	if gotSrv != "srv-grp" || gotBoot != "boot-grp" || gotGuard != cpaext.HeaderGuardStrict {
+		t.Fatalf("expected verified headers srv-grp/boot-grp/guard=1, got %q/%q/%q", gotSrv, gotBoot, gotGuard)
 	}
 }

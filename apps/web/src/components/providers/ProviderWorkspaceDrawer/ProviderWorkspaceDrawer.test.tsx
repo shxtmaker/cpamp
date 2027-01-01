@@ -52,6 +52,14 @@ const mocks = vi.hoisted(() => ({
   showConfirmation: vi.fn(),
   updateConfigValue: vi.fn(),
   clearCache: vi.fn(),
+  extensionsApi: {
+    getGroupPolicy: vi.fn(),
+    getRoutingTargets: vi.fn(),
+    saveGroupPolicy: vi.fn(),
+    getDirectCpaGroupPolicy: vi.fn(),
+    getDirectCpaRoutingTargets: vi.fn(),
+    saveDirectCpaGroupPolicy: vi.fn(),
+  },
   drawerPropsRef: {
     current: null as {
       onBeforeClose?: () => boolean | Promise<boolean>;
@@ -59,6 +67,24 @@ const mocks = vi.hoisted(() => ({
     } | null,
   },
 }));
+
+vi.mock('@/services/api/extensions', async () => {
+  const actual = await vi.importActual<typeof import('@/services/api/extensions')>(
+    '@/services/api/extensions'
+  );
+  return {
+    ...actual,
+    extensionsApi: {
+      ...actual.extensionsApi,
+      getGroupPolicy: mocks.extensionsApi.getGroupPolicy,
+      getRoutingTargets: mocks.extensionsApi.getRoutingTargets,
+      saveGroupPolicy: mocks.extensionsApi.saveGroupPolicy,
+      getDirectCpaGroupPolicy: mocks.extensionsApi.getDirectCpaGroupPolicy,
+      getDirectCpaRoutingTargets: mocks.extensionsApi.getDirectCpaRoutingTargets,
+      saveDirectCpaGroupPolicy: mocks.extensionsApi.saveDirectCpaGroupPolicy,
+    },
+  };
+});
 
 vi.mock('@/services/api', () => ({
   providersApi: {
@@ -4991,5 +5017,217 @@ describe('ProviderWorkspaceDrawer', () => {
     expect(
       multiRenderer.root.findAllByProps({ 'data-testid': 'drawer-missing-models-panel' })
     ).toHaveLength(0);
+  });
+
+  it('Stage 5 (S1/S2): blocks group PUT when persisted static_id or CPA catalog verification is missing, and aborts in-flight group commit on drawer unmount without calling onSaved', async () => {
+    const policy = {
+      status: 'ok' as const,
+      server_id: 'srv-1',
+      boot_id: 'boot-1',
+      connection_epoch: 4,
+      connection_epoch_str: '4',
+      applied_rev: 10,
+      applied_rev_str: '10',
+      etag: '"etag-10"',
+      'provider-groups': [
+        { id: 'primary', name: 'Primary', enabled: true, members: [] },
+      ],
+      'group-routing': { enabled: true, 'unbound-policy': 'default' as const },
+    };
+
+    // Case 1: Legacy provider without persisted static_id -> notifies "供应商已保存，分组待核对" with ZERO group PUTs
+    mocks.extensionsApi.getGroupPolicy.mockResolvedValue(policy);
+    mocks.extensionsApi.getRoutingTargets.mockResolvedValue({
+      status: 'ok',
+      server_id: 'srv-1',
+      boot_id: 'boot-1',
+      connection_epoch: 4,
+      connection_epoch_str: '4',
+      applied_rev: 10,
+      targets: [],
+    });
+    mocks.updateOpenAIProvider.mockResolvedValue(undefined);
+    mocks.getOpenAIProviders.mockResolvedValue([
+      {
+        name: 'LegacySite',
+        baseUrl: 'https://legacy-updated.example/v1',
+        apiKeyEntries: [{ apiKey: 'sk-1' }],
+      },
+    ]);
+
+    const legacyRow = buildProviderRows({
+      gemini: [],
+      codex: [],
+      claude: [],
+      xai: [],
+      vertex: [],
+      openai: [
+        {
+          name: 'LegacySite',
+          baseUrl: 'https://legacy.example/v1',
+          apiKeyEntries: [{ apiKey: 'sk-1' }],
+        },
+      ],
+      usageByProvider: emptyUsageByProvider,
+    })[0];
+
+    const onSavedLegacy = vi.fn();
+    let legacyRenderer!: ReactTestRenderer;
+    await act(async () => {
+      legacyRenderer = create(
+        <ProviderWorkspaceDrawer
+          open
+          mode="view-edit"
+          row={legacyRow}
+          initialTab="config"
+          usageByProvider={emptyUsageByProvider}
+          managerServiceAvailable
+          managerServiceBase="https://panel.example/api/v2/cpamp"
+          extensionWritable
+          canWriteGroupPolicy
+          supportsGroupRouting
+          extensionConnectionEpoch={4}
+          extensionConnectionEpochStr="4"
+          onClose={vi.fn()}
+          onSaved={onSavedLegacy}
+          onToggleEnabled={vi.fn()}
+          onDelete={vi.fn()}
+        />
+      );
+    });
+    renderers.push(legacyRenderer);
+    await flush();
+
+    // Select Primary group and save
+    const groupField = legacyRenderer.root.findByProps({
+      'data-testid': 'provider-group-binding-field',
+    });
+    const checkbox = groupField.findAllByType('input')[0];
+    await act(async () => {
+      checkbox.props.onChange({ target: { checked: true } });
+    });
+
+    await act(async () => {
+      await findButtonByText(legacyRenderer.root, i18n.t('common.save'))!.props.onClick();
+    });
+    await flush();
+
+    expect(mocks.extensionsApi.saveGroupPolicy).toHaveBeenCalledTimes(0);
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      expect.stringContaining('供应商已保存，分组待核对'),
+      'warning'
+    );
+
+    // Case 2: Persisted static_id + verified catalog, but drawer unmounts while verifyTargetCatalog is in flight -> 0 PUTs and onSaved NOT called
+    vi.clearAllMocks();
+    mocks.extensionsApi.getGroupPolicy.mockResolvedValue(policy);
+    let capturedSignal: AbortSignal | undefined;
+    let resolveTargets!: (val: unknown) => void;
+    mocks.extensionsApi.getRoutingTargets.mockImplementationOnce(
+      (_base: string, _key: string, signal?: AbortSignal) => {
+        capturedSignal = signal;
+        return new Promise((res) => {
+          resolveTargets = res;
+        });
+      }
+    );
+    mocks.updateOpenAIProvider.mockResolvedValue(undefined);
+    mocks.getOpenAIProviders.mockResolvedValue([
+      {
+        id: 'p_verified_1',
+        name: 'VerifiedSite',
+        baseUrl: 'https://verified.example/v1',
+        apiKeyEntries: [{ apiKey: 'sk-1' }],
+      },
+    ]);
+
+    const verifiedRow = buildProviderRows({
+      gemini: [],
+      codex: [],
+      claude: [],
+      xai: [],
+      vertex: [],
+      openai: [
+        {
+          id: 'p_verified_1',
+          name: 'VerifiedSite',
+          baseUrl: 'https://verified.example/v1',
+          apiKeyEntries: [{ apiKey: 'sk-1' }],
+        },
+      ],
+      usageByProvider: emptyUsageByProvider,
+    })[0];
+
+    const onSavedAborted = vi.fn();
+    let abortRenderer!: ReactTestRenderer;
+    await act(async () => {
+      abortRenderer = create(
+        <ProviderWorkspaceDrawer
+          open
+          mode="view-edit"
+          row={verifiedRow}
+          initialTab="config"
+          usageByProvider={emptyUsageByProvider}
+          managerServiceAvailable
+          managerServiceBase="https://panel.example/api/v2/cpamp"
+          extensionWritable
+          canWriteGroupPolicy
+          supportsGroupRouting
+          extensionConnectionEpoch={4}
+          extensionConnectionEpochStr="4"
+          onClose={vi.fn()}
+          onSaved={onSavedAborted}
+          onToggleEnabled={vi.fn()}
+          onDelete={vi.fn()}
+        />
+      );
+    });
+    renderers.push(abortRenderer);
+    await flush();
+
+    const groupField2 = abortRenderer.root.findByProps({
+      'data-testid': 'provider-group-binding-field',
+    });
+    await act(async () => {
+      groupField2.findAllByType('input')[0].props.onChange({ target: { checked: true } });
+    });
+
+    const savePromise = findButtonByText(abortRenderer.root, i18n.t('common.save'))!.props.onClick();
+    await flush();
+    expect(capturedSignal).toBeDefined();
+    expect(capturedSignal?.aborted).toBe(false);
+
+    await act(async () => {
+      abortRenderer.unmount();
+    });
+    expect(capturedSignal?.aborted).toBe(true);
+
+    resolveTargets({
+      status: 'ok',
+      server_id: 'srv-1',
+      boot_id: 'boot-1',
+      connection_epoch: 4,
+      connection_epoch_str: '4',
+      applied_rev: 10,
+      targets: [
+        {
+          target_id: 'p_verified_1',
+          static_id: 'p_verified_1',
+          target_kind: 'provider',
+          provider: 'openai-compatibility',
+          display_name: 'VerifiedSite',
+          binding_rev: 'rev-v1',
+          disabled: false,
+          available: true,
+        },
+      ],
+    });
+    await act(async () => {
+      await savePromise;
+    });
+    await flush();
+
+    expect(mocks.extensionsApi.saveGroupPolicy).toHaveBeenCalledTimes(0);
+    expect(onSavedAborted).not.toHaveBeenCalled();
   });
 });

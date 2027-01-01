@@ -44,8 +44,11 @@ import { useExtensionCapabilities } from '@/components/providers/hooks/useExtens
 import { ProviderGroupBindingField } from './ProviderGroupBindingField';
 import { useProviderGroupBinding } from './providerGroupBinding';
 import {
+  formatPendingStagedSaveNotice,
   formatProviderSavedGroupBindingFailedNotice,
-  resolveSavedProviderIndex,
+  formatProviderSavedGroupPendingVerifyNotice,
+  formatProviderStep1PendingVerifyNotice,
+  formatStagedSaveButtonLabel,
   useStagedProviderSave,
 } from './providerStagedSave';
 import layoutStyles from './AiProvidersEditLayout.module.scss';
@@ -144,7 +147,6 @@ export function AiProvidersGeminiEditPage() {
 
   const [configs, setConfigs] = useState<GeminiKeyConfig[]>(() => config?.geminiApiKeys ?? []);
   const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [form, setForm] = useState<GeminiFormState>(() => buildEmptyForm());
   const [baseline, setBaseline] = useState(() => buildGeminiBaseline(buildEmptyForm()));
@@ -172,18 +174,31 @@ export function AiProvidersGeminiEditPage() {
   }, [configs, editIndex]);
 
   const extensionCaps = useExtensionCapabilities();
-  const stagedSave = useStagedProviderSave(`${sessionKey}\u001f${extensionCaps.managerServiceBase}`);
-  const groupBindingEnabled =
-    extensionCaps.managerServiceAvailable &&
-    extensionCaps.hasGroupRoutingV1 &&
-    !extensionCaps.trialHold;
+  const groupBindingEnabled = extensionCaps.hasGroupRoutingV1 && !extensionCaps.trialHold;
+  const canWriteGroupBinding = extensionCaps.canWriteGroupPolicy;
+  const stagedSave = useStagedProviderSave(
+    `${sessionKey}\u001f${extensionCaps.runtimeMode}\u001f${extensionCaps.managerServiceBase}`,
+    {
+      permissionKey: `${canWriteGroupBinding}:${extensionCaps.connectionEpochStr ?? extensionCaps.connectionEpoch ?? ''}:${extensionCaps.serverId}:${extensionCaps.bootId}`,
+    }
+  );
+  const saving = stagedSave.saving;
   const groupBinding = useProviderGroupBinding({
     enabled: groupBindingEnabled,
+    runtimeMode: extensionCaps.runtimeMode,
     managerServiceBase: extensionCaps.managerServiceBase,
+    capabilities: extensionCaps.response,
+    connectionEpoch: extensionCaps.connectionEpoch,
+    connectionEpochStr: extensionCaps.connectionEpochStr,
+    canWrite: canWriteGroupBinding,
+    providerKind: 'gemini',
     staticId: initialData?.id,
     fallbackName: initialData?.name,
     sessionKey,
-    preserveDraft: stagedSave.lockedState !== null || stagedSave.hasPendingGroupRetry,
+    preserveDraft:
+      stagedSave.lockedState !== null ||
+      stagedSave.hasPendingGroupRetry ||
+      stagedSave.hasPendingVerification,
   });
 
   const invalidIndex = editIndex !== null && !initialData;
@@ -556,7 +571,9 @@ export function AiProvidersGeminiEditPage() {
     isModelsDirty ||
     isExcludedModelsDirty;
   const isDirty = isProviderDirty || groupBinding.isDirty;
-  const isRetryingGroupOnly = stagedSave.hasPendingGroupRetry && !isProviderDirty;
+  const isRetryingGroupOnly =
+    stagedSave.phase === 'step1_pending_verify' ||
+    (stagedSave.hasPendingGroupRetry && !isProviderDirty);
   const canSave =
     !disableControls &&
     !saving &&
@@ -602,13 +619,12 @@ export function AiProvidersGeminiEditPage() {
   const handleSave = useCallback(async () => {
     if (!canSave) return;
 
-    setSaving(true);
     setError('');
     try {
       const canCommitGroupBinding = Boolean(
-        groupBindingEnabled && extensionCaps.writable && groupBinding.policy
+        groupBindingEnabled && canWriteGroupBinding && groupBinding.policy
       );
-      const result = await stagedSave.runStagedSave({
+      const result = await stagedSave.runStagedSave<GeminiKeyConfig>({
         providerKind: 'gemini',
         routeEditIndex: editIndex,
         isProviderDirty,
@@ -618,71 +634,91 @@ export function AiProvidersGeminiEditPage() {
         providerName: form.name?.trim() || undefined,
         authIndex: normalizeAuthIndex(form.authIndex) ?? initialData?.authIndex,
         groupBinding,
-        saveProviderStep: async ({ effectiveEditIndex: stepEditIndex, staticId }) => {
-          const normalizedModelEntries = form.modelEntries.map((entry) => ({
-            ...entry,
-            name: stripGeminiModelResourceName(entry.name),
-          }));
-
-          const existingConfig = stepEditIndex !== null ? configs[stepEditIndex] : undefined;
-          const v8Source = existingConfig?.v8Source ?? form.v8Source;
-          const payload: GeminiKeyConfig = {
-            ...(v8Source ? { v8Source } : {}),
-            ...(staticId ? { id: staticId } : {}),
-            name: form.name?.trim() || undefined,
-            apiKey: form.apiKey.trim(),
-            priority: form.priority !== undefined ? Math.trunc(form.priority) : undefined,
-            weight: normalizeCredentialWeight(form.weight),
-            prefix: form.prefix?.trim() || undefined,
-            baseUrl: form.baseUrl?.trim() || undefined,
-            proxyUrl: form.proxyUrl?.trim() || undefined,
-            headers: buildHeaderObject(form.headers),
-            models: entriesToModels(normalizedModelEntries),
-            excludedModels: parseExcludedModels(form.excludedText),
-            authIndex: normalizeAuthIndex(form.authIndex) ?? undefined,
-            disableCooling: coolingPolicyToOverride(form.disableCooling),
-          };
-
-          if (stepEditIndex !== null) {
-            await providersApi.updateGeminiKey(configs[stepEditIndex], payload);
-          } else {
-            await providersApi.createGeminiKey(payload);
-          }
-
-          const syncedList = await providersApi.getGeminiKeys().catch(() =>
-            stepEditIndex !== null
-              ? configs.map((item, index) => (index === stepEditIndex ? payload : item))
-              : [...configs, payload]
-          );
-          const savedEditIndex = resolveSavedProviderIndex(syncedList, {
-            previousEditIndex: stepEditIndex,
+        providerStep: {
+          writeProvider: async ({
+            effectiveEditIndex: stepEditIndex,
             staticId,
-            matchFallback: (item) =>
-              item.apiKey === payload.apiKey && (item.baseUrl ?? '') === (payload.baseUrl ?? ''),
-          });
-          setConfigs(syncedList);
-          updateConfigValue('gemini-api-key', syncedList);
-          clearCache('gemini-api-key');
-          setBaseline(buildGeminiBaseline(form));
+            isLegacyIdentityBackfill,
+          }) => {
+            const existingConfig = stepEditIndex !== null ? configs[stepEditIndex] : undefined;
+            if (isLegacyIdentityBackfill && stepEditIndex !== null && existingConfig) {
+              const backfillPayload: GeminiKeyConfig = {
+                ...existingConfig,
+                id: staticId,
+              };
+              await providersApi.updateGeminiKey(existingConfig, backfillPayload);
+              return;
+            }
+            const normalizedModelEntries = form.modelEntries.map((entry) => ({
+              ...entry,
+              name: stripGeminiModelResourceName(entry.name),
+            }));
+            const v8Source = existingConfig?.v8Source ?? form.v8Source;
+            const payload: GeminiKeyConfig = {
+              ...(v8Source ? { v8Source } : {}),
+              ...(staticId ? { id: staticId } : {}),
+              name: form.name?.trim() || undefined,
+              apiKey: form.apiKey.trim(),
+              priority: form.priority !== undefined ? Math.trunc(form.priority) : undefined,
+              weight: normalizeCredentialWeight(form.weight),
+              prefix: form.prefix?.trim() || undefined,
+              baseUrl: form.baseUrl?.trim() || undefined,
+              proxyUrl: form.proxyUrl?.trim() || undefined,
+              headers: buildHeaderObject(form.headers),
+              models: entriesToModels(normalizedModelEntries),
+              excludedModels: parseExcludedModels(form.excludedText),
+              authIndex: normalizeAuthIndex(form.authIndex) ?? undefined,
+              disableCooling: coolingPolicyToOverride(form.disableCooling),
+            };
 
-          const syncedTarget = savedEditIndex !== null ? syncedList[savedEditIndex] : undefined;
-          return {
-            savedEditIndex,
-            staticId: syncedTarget?.id ?? staticId,
-            providerName: payload.name,
-            authIndex: syncedTarget?.authIndex ?? payload.authIndex,
-            notification: {
-              message:
-                stepEditIndex !== null
-                  ? t('notification.gemini_key_updated')
-                  : t('notification.gemini_key_added'),
-              type: 'success',
-            },
-          };
+            if (stepEditIndex !== null) {
+              await providersApi.updateGeminiKey(configs[stepEditIndex], payload);
+            } else {
+              await providersApi.createGeminiKey(payload);
+            }
+          },
+          onWriteCommitted: () => {
+            setBaseline(buildGeminiBaseline(form));
+          },
+          readBackProviders: async () => {
+            const list = await providersApi.getGeminiKeys();
+            return { items: list };
+          },
+          applySyncedList: ({ readBack }) => {
+            const syncedList = [...readBack.items];
+            setConfigs(syncedList);
+            updateConfigValue('gemini-api-key', syncedList);
+            clearCache('gemini-api-key');
+            setBaseline(buildGeminiBaseline(form));
+          },
+          onReadBackUnavailable: () => {
+            clearCache('gemini-api-key');
+          },
+          buildNotification: ({ effectiveEditIndex: stepEditIndex }) => ({
+            message:
+              stepEditIndex !== null
+                ? t('notification.gemini_key_updated')
+                : t('notification.gemini_key_added'),
+            type: 'success',
+          }),
         },
       });
 
       if (result.outcome === 'aborted') {
+        return;
+      }
+
+      if (result.outcome === 'step1_pending_verify') {
+        const notice = formatProviderStep1PendingVerifyNotice(t, result.reason);
+        setError(notice);
+        showNotification(notice, 'warning');
+        return;
+      }
+
+      if (result.outcome === 'step1_saved_group_pending') {
+        const notice = formatProviderSavedGroupPendingVerifyNotice(t, result.reason);
+        setError(notice);
+        showNotification(notice, 'warning');
         return;
       }
 
@@ -715,16 +751,14 @@ export function AiProvidersGeminiEditPage() {
       const message = err instanceof Error ? err.message : '';
       setError(message);
       showNotification(`${t('notification.update_failed')}: ${message}`, 'error');
-    } finally {
-      setSaving(false);
     }
   }, [
     allowNextNavigation,
     canSave,
+    canWriteGroupBinding,
     clearCache,
     configs,
     editIndex,
-    extensionCaps.writable,
     form,
     groupBinding,
     groupBindingEnabled,
@@ -738,9 +772,8 @@ export function AiProvidersGeminiEditPage() {
     updateConfigValue,
   ]);
 
-  const pendingRetryNotice = stagedSave.pendingGroupRetry
-    ? formatProviderSavedGroupBindingFailedNotice(t, stagedSave.pendingGroupRetry.reason)
-    : undefined;
+  const pendingRetryNotice = formatPendingStagedSaveNotice(t, stagedSave.pendingGroupRetry);
+  const saveButtonLabel = formatStagedSaveButtonLabel(t, stagedSave.phase, isProviderDirty);
 
   const canOpenModelDiscovery =
     !disableControls && !saving && !loading && !invalidIndexParam && !invalidIndex;
@@ -776,9 +809,7 @@ export function AiProvidersGeminiEditPage() {
             disabled={!canSave}
             className={layoutStyles.floatingSaveButton}
           >
-            {isRetryingGroupOnly
-              ? t('ai_providers.retry_group_binding_save', { defaultValue: '仅重试分组绑定' })
-              : t('common.save')}
+            {saveButtonLabel}
           </Button>
         </div>
       }
@@ -934,9 +965,12 @@ export function AiProvidersGeminiEditPage() {
               selectedGroupIds={groupBinding.selectedGroupIds}
               onChange={groupBinding.setSelectedGroupIds}
               loading={groupBinding.loading}
-              disabled={disableControls || saving || !extensionCaps.writable}
+              disabled={disableControls || saving || !canWriteGroupBinding}
               pendingRetryNotice={pendingRetryNotice}
               isConflict={stagedSave.pendingGroupRetry?.isConflict}
+              onRecheckStatus={
+                stagedSave.hasPendingVerification ? () => void handleSave() : undefined
+              }
               onReloadLatestGroups={
                 stagedSave.pendingGroupRetry ? () => void handleReloadLatestGroups() : undefined
               }

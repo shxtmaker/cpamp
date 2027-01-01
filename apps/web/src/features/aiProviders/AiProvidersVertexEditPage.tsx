@@ -42,8 +42,11 @@ import { useExtensionCapabilities } from '@/components/providers/hooks/useExtens
 import { ProviderGroupBindingField } from './ProviderGroupBindingField';
 import { useProviderGroupBinding } from './providerGroupBinding';
 import {
+  formatPendingStagedSaveNotice,
   formatProviderSavedGroupBindingFailedNotice,
-  resolveSavedProviderIndex,
+  formatProviderSavedGroupPendingVerifyNotice,
+  formatProviderStep1PendingVerifyNotice,
+  formatStagedSaveButtonLabel,
   useStagedProviderSave,
 } from './providerStagedSave';
 import layoutStyles from './AiProvidersEditLayout.module.scss';
@@ -123,11 +126,13 @@ export function AiProvidersVertexEditPage() {
   const updateConfigValue = useConfigStore((state) => state.updateConfigValue);
   const clearCache = useConfigStore((state) => state.clearCache);
   const tRef = useRef(t);
-  tRef.current = t;
+  useEffect(() => {
+    tRef.current = t;
+  }, [t]);
 
   const [configs, setConfigs] = useState<ProviderKeyConfig[]>(() => config?.vertexApiKeys ?? []);
-  const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
+  const [loadedFetchConfig, setLoadedFetchConfig] = useState<typeof fetchConfig | null>(null);
+  const loading = loadedFetchConfig !== fetchConfig;
   const [error, setError] = useState('');
   const [form, setForm] = useState<VertexFormState>(() => buildEmptyForm());
   const [baseline, setBaseline] = useState(() => buildVertexBaseline(buildEmptyForm()));
@@ -136,7 +141,7 @@ export function AiProvidersVertexEditPage() {
   const editIndex = useMemo(() => parseProviderIndexParam(params.index), [params.index]);
   const invalidIndexParam = hasIndexParam && editIndex === null;
   const sessionKey = hasIndexParam ? `vertex:${params.index ?? ''}` : 'vertex:new';
-  const formInitializedSessionRef = useRef<string | null>(null);
+  const [initializedSessionKey, setInitializedSessionKey] = useState<string | null>(null);
 
   const initialData = useMemo(() => {
     if (editIndex === null) return undefined;
@@ -144,18 +149,31 @@ export function AiProvidersVertexEditPage() {
   }, [configs, editIndex]);
 
   const extensionCaps = useExtensionCapabilities();
-  const stagedSave = useStagedProviderSave(`${sessionKey}\u001f${extensionCaps.managerServiceBase}`);
-  const groupBindingEnabled =
-    extensionCaps.managerServiceAvailable &&
-    extensionCaps.hasGroupRoutingV1 &&
-    !extensionCaps.trialHold;
+  const groupBindingEnabled = extensionCaps.hasGroupRoutingV1 && !extensionCaps.trialHold;
+  const canWriteGroupBinding = extensionCaps.canWriteGroupPolicy;
+  const stagedSave = useStagedProviderSave(
+    `${sessionKey}\u001f${extensionCaps.runtimeMode}\u001f${extensionCaps.managerServiceBase}`,
+    {
+      permissionKey: `${canWriteGroupBinding}:${extensionCaps.connectionEpochStr ?? extensionCaps.connectionEpoch ?? ''}:${extensionCaps.serverId}:${extensionCaps.bootId}`,
+    }
+  );
+  const saving = stagedSave.saving;
   const groupBinding = useProviderGroupBinding({
     enabled: groupBindingEnabled,
+    runtimeMode: extensionCaps.runtimeMode,
     managerServiceBase: extensionCaps.managerServiceBase,
+    capabilities: extensionCaps.response,
+    connectionEpoch: extensionCaps.connectionEpoch,
+    connectionEpochStr: extensionCaps.connectionEpochStr,
+    canWrite: canWriteGroupBinding,
+    providerKind: 'vertex',
     staticId: initialData?.id,
     fallbackName: initialData?.name,
     sessionKey,
-    preserveDraft: stagedSave.lockedState !== null || stagedSave.hasPendingGroupRetry,
+    preserveDraft:
+      stagedSave.lockedState !== null ||
+      stagedSave.hasPendingGroupRetry ||
+      stagedSave.hasPendingVerification,
   });
 
   const invalidIndex = editIndex !== null && !initialData;
@@ -198,8 +216,6 @@ export function AiProvidersVertexEditPage() {
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
-    setError('');
 
     Promise.all([fetchConfig('vertex-api-key'), providersApi.getVertexConfigs()])
       .then(([configResult, vertexResult]) => {
@@ -211,6 +227,7 @@ export function AiProvidersVertexEditPage() {
             ? (configResult as ProviderKeyConfig[])
             : [];
         setConfigs(list);
+        setError('');
         updateConfigValue('vertex-api-key', list);
         clearCache('vertex-api-key');
       })
@@ -221,18 +238,16 @@ export function AiProvidersVertexEditPage() {
       })
       .finally(() => {
         if (cancelled) return;
-        setLoading(false);
+        setLoadedFetchConfig(() => fetchConfig);
       });
 
     return () => {
       cancelled = true;
     };
   }, [clearCache, fetchConfig, updateConfigValue]);
-  useEffect(() => {
-    if (loading) return;
-    if (formInitializedSessionRef.current === sessionKey) return;
-    formInitializedSessionRef.current = sessionKey;
 
+  if (!loading && initializedSessionKey !== sessionKey) {
+    setInitializedSessionKey(sessionKey);
     if (initialData) {
       const nextForm: VertexFormState = {
         ...initialData,
@@ -244,12 +259,12 @@ export function AiProvidersVertexEditPage() {
       };
       setForm(nextForm);
       setBaseline(buildVertexBaseline(nextForm));
-      return;
+    } else {
+      const nextForm = buildEmptyForm();
+      setForm(nextForm);
+      setBaseline(buildVertexBaseline(nextForm));
     }
-    const nextForm = buildEmptyForm();
-    setForm(nextForm);
-    setBaseline(buildVertexBaseline(nextForm));
-  }, [initialData, loading, sessionKey]);
+  }
 
   const normalizedHeaders = useMemo(() => normalizeHeaderEntries(form.headers), [form.headers]);
   const normalizedModels = useMemo(
@@ -292,7 +307,9 @@ export function AiProvidersVertexEditPage() {
     isModelsDirty ||
     isExcludedModelsDirty;
   const isDirty = isProviderDirty || groupBinding.isDirty;
-  const isRetryingGroupOnly = stagedSave.hasPendingGroupRetry && !isProviderDirty;
+  const isRetryingGroupOnly =
+    stagedSave.phase === 'step1_pending_verify' ||
+    (stagedSave.hasPendingGroupRetry && !isProviderDirty);
   const canSave =
     !disableControls &&
     !saving &&
@@ -341,13 +358,12 @@ export function AiProvidersVertexEditPage() {
     const trimmedBaseUrl = (form.baseUrl ?? '').trim();
     const baseUrl = trimmedBaseUrl || undefined;
 
-    setSaving(true);
     setError('');
     try {
       const canCommitGroupBinding = Boolean(
-        groupBindingEnabled && extensionCaps.writable && groupBinding.policy
+        groupBindingEnabled && canWriteGroupBinding && groupBinding.policy
       );
-      const result = await stagedSave.runStagedSave({
+      const result = await stagedSave.runStagedSave<ProviderKeyConfig>({
         providerKind: 'vertex',
         routeEditIndex: editIndex,
         isProviderDirty,
@@ -357,71 +373,90 @@ export function AiProvidersVertexEditPage() {
         providerName: form.name?.trim() || undefined,
         authIndex: normalizeAuthIndex(form.authIndex) ?? initialData?.authIndex,
         groupBinding,
-        saveProviderStep: async ({ effectiveEditIndex: stepEditIndex, staticId }) => {
-          const existingConfig = stepEditIndex !== null ? configs[stepEditIndex] : undefined;
-          const v8Source = form.v8Source ?? existingConfig?.v8Source;
-          const payload: ProviderKeyConfig = {
-            ...(v8Source ? { v8Source } : {}),
-            ...(staticId ? { id: staticId } : {}),
-            name: form.name?.trim() || undefined,
-            apiKey: form.apiKey.trim(),
-            priority:
-              form.priority !== undefined && Number.isFinite(form.priority)
-                ? Math.trunc(form.priority)
-                : undefined,
-            weight: normalizeCredentialWeight(form.weight),
-            prefix: form.prefix?.trim() || undefined,
-            baseUrl,
-            proxyUrl: form.proxyUrl?.trim() || undefined,
-            headers: buildHeaderObject(form.headers),
-            models: entriesToModels(form.modelEntries),
-            authIndex: normalizeAuthIndex(form.authIndex) ?? undefined,
-            excludedModels: parseExcludedModels(form.excludedText),
-            disableCooling: coolingPolicyToOverride(form.disableCooling),
-          };
-
-          if (stepEditIndex !== null) {
-            await providersApi.updateVertexConfig(configs[stepEditIndex], payload);
-          } else {
-            await providersApi.createVertexConfig(payload);
-          }
-
-          const syncedList = await providersApi
-            .getVertexConfigs()
-            .catch(() =>
-              stepEditIndex !== null
-                ? configs.map((item, index) => (index === stepEditIndex ? payload : item))
-                : [...configs, payload]
-            );
-          const savedEditIndex = resolveSavedProviderIndex(syncedList, {
-            previousEditIndex: stepEditIndex,
+        providerStep: {
+          writeProvider: async ({
+            effectiveEditIndex: stepEditIndex,
             staticId,
-            matchFallback: (item) =>
-              item.apiKey === payload.apiKey && (item.baseUrl ?? '') === (payload.baseUrl ?? ''),
-          });
-          setConfigs(syncedList);
-          updateConfigValue('vertex-api-key', syncedList);
-          clearCache('vertex-api-key');
-          setBaseline(buildVertexBaseline(form));
+            isLegacyIdentityBackfill,
+          }) => {
+            const existingConfig = stepEditIndex !== null ? configs[stepEditIndex] : undefined;
+            if (isLegacyIdentityBackfill && stepEditIndex !== null && existingConfig) {
+              const backfillPayload: ProviderKeyConfig = {
+                ...existingConfig,
+                id: staticId,
+              };
+              await providersApi.updateVertexConfig(existingConfig, backfillPayload);
+              return;
+            }
+            const v8Source = form.v8Source ?? existingConfig?.v8Source;
+            const payload: ProviderKeyConfig = {
+              ...(v8Source ? { v8Source } : {}),
+              ...(staticId ? { id: staticId } : {}),
+              name: form.name?.trim() || undefined,
+              apiKey: form.apiKey.trim(),
+              priority:
+                form.priority !== undefined && Number.isFinite(form.priority)
+                  ? Math.trunc(form.priority)
+                  : undefined,
+              weight: normalizeCredentialWeight(form.weight),
+              prefix: form.prefix?.trim() || undefined,
+              baseUrl,
+              proxyUrl: form.proxyUrl?.trim() || undefined,
+              headers: buildHeaderObject(form.headers),
+              models: entriesToModels(form.modelEntries),
+              authIndex: normalizeAuthIndex(form.authIndex) ?? undefined,
+              excludedModels: parseExcludedModels(form.excludedText),
+              disableCooling: coolingPolicyToOverride(form.disableCooling),
+            };
 
-          const syncedTarget = savedEditIndex !== null ? syncedList[savedEditIndex] : undefined;
-          return {
-            savedEditIndex,
-            staticId: syncedTarget?.id ?? staticId,
-            providerName: payload.name,
-            authIndex: syncedTarget?.authIndex ?? payload.authIndex,
-            notification: {
-              message:
-                stepEditIndex !== null
-                  ? t('notification.vertex_config_updated')
-                  : t('notification.vertex_config_added'),
-              type: 'success',
-            },
-          };
+            if (stepEditIndex !== null) {
+              await providersApi.updateVertexConfig(configs[stepEditIndex], payload);
+            } else {
+              await providersApi.createVertexConfig(payload);
+            }
+          },
+          onWriteCommitted: () => {
+            setBaseline(buildVertexBaseline(form));
+          },
+          readBackProviders: async () => {
+            const list = await providersApi.getVertexConfigs();
+            return { items: list };
+          },
+          applySyncedList: ({ readBack }) => {
+            const syncedList = [...readBack.items];
+            setConfigs(syncedList);
+            updateConfigValue('vertex-api-key', syncedList);
+            clearCache('vertex-api-key');
+            setBaseline(buildVertexBaseline(form));
+          },
+          onReadBackUnavailable: () => {
+            clearCache('vertex-api-key');
+          },
+          buildNotification: ({ effectiveEditIndex: stepEditIndex }) => ({
+            message:
+              stepEditIndex !== null
+                ? t('notification.vertex_config_updated')
+                : t('notification.vertex_config_added'),
+            type: 'success',
+          }),
         },
       });
 
       if (result.outcome === 'aborted') {
+        return;
+      }
+
+      if (result.outcome === 'step1_pending_verify') {
+        const notice = formatProviderStep1PendingVerifyNotice(t, result.reason);
+        setError(notice);
+        showNotification(notice, 'warning');
+        return;
+      }
+
+      if (result.outcome === 'step1_saved_group_pending') {
+        const notice = formatProviderSavedGroupPendingVerifyNotice(t, result.reason);
+        setError(notice);
+        showNotification(notice, 'warning');
         return;
       }
 
@@ -454,22 +489,19 @@ export function AiProvidersVertexEditPage() {
       const message = err instanceof Error ? err.message : '';
       setError(message);
       showNotification(`${t('notification.update_failed')}: ${message}`, 'error');
-    } finally {
-      setSaving(false);
     }
   }, [
     allowNextNavigation,
     canSave,
+    canWriteGroupBinding,
     clearCache,
     configs,
     editIndex,
-    extensionCaps.writable,
     form,
     groupBinding,
     groupBindingEnabled,
     handleBack,
-    initialData?.authIndex,
-    initialData?.id,
+    initialData,
     isProviderDirty,
     showNotification,
     stagedSave,
@@ -477,9 +509,8 @@ export function AiProvidersVertexEditPage() {
     updateConfigValue,
   ]);
 
-  const pendingRetryNotice = stagedSave.pendingGroupRetry
-    ? formatProviderSavedGroupBindingFailedNotice(t, stagedSave.pendingGroupRetry.reason)
-    : undefined;
+  const pendingRetryNotice = formatPendingStagedSaveNotice(t, stagedSave.pendingGroupRetry);
+  const saveButtonLabel = formatStagedSaveButtonLabel(t, stagedSave.phase, isProviderDirty);
 
   return (
     <>
@@ -510,9 +541,7 @@ export function AiProvidersVertexEditPage() {
             disabled={!canSave}
             className={layoutStyles.floatingSaveButton}
           >
-            {isRetryingGroupOnly
-              ? t('ai_providers.retry_group_binding_save', { defaultValue: '仅重试分组绑定' })
-              : t('common.save')}
+            {saveButtonLabel}
           </Button>
         </div>
       }
@@ -617,9 +646,12 @@ export function AiProvidersVertexEditPage() {
               selectedGroupIds={groupBinding.selectedGroupIds}
               onChange={groupBinding.setSelectedGroupIds}
               loading={groupBinding.loading}
-              disabled={disableControls || saving || !extensionCaps.writable}
+              disabled={disableControls || saving || !canWriteGroupBinding}
               pendingRetryNotice={pendingRetryNotice}
               isConflict={stagedSave.pendingGroupRetry?.isConflict}
+              onRecheckStatus={
+                stagedSave.hasPendingVerification ? () => void handleSave() : undefined
+              }
               onReloadLatestGroups={
                 stagedSave.pendingGroupRetry ? () => void handleReloadLatestGroups() : undefined
               }

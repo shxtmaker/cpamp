@@ -32,9 +32,11 @@ type ExtensionCapabilitiesResponse struct {
 	ServerID              string                                      `json:"server_id,omitempty"`
 	IdentityPersisted     bool                                        `json:"identity_persisted,omitempty"`
 	BootID                string                                      `json:"boot_id,omitempty"`
-	ConnectionEpoch       uint64                                      `json:"connection_epoch,omitempty"`
+	ConnectionEpoch       *uint64                                     `json:"connection_epoch,omitempty"`
+	ConnectionEpochStr    string                                      `json:"connection_epoch_str,omitempty"`
 	ContractVersion       string                                      `json:"contract_version,omitempty"`
 	AppliedRev            uint64                                      `json:"applied_rev,omitempty"`
+	AppliedRevStr         string                                      `json:"applied_rev_str,omitempty"`
 	Capabilities          []string                                    `json:"capabilities"`
 	AllowedActions        []string                                    `json:"allowed_actions"`
 	LastConfirmedAtMS     int64                                       `json:"last_confirmed_at_ms,omitempty"`
@@ -270,7 +272,15 @@ func (h *Handler) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		reasons = []string{snap.ReadOnlyReason}
 	}
 
-	// 按 apps/web/src/types/extensions.ts 契约扁平输出顶层字段，并区分 CPA 原始 capabilities 与 Manager allowed_actions。
+	epochPtr, epochStr := cpaext.FormatJSSafeUint64(snap.ConnectionEpoch)
+	appliedRevStr := ""
+	if snap.Supported {
+		appliedRevStr = strconv.FormatUint(snap.Capabilities.AppliedRev, 10)
+	}
+
+	// Output flat top-level fields matching apps/web/src/types/extensions.ts,
+	// distinguishing raw CPA capabilities from Manager-computed allowed_actions
+	// and exposing connection_epoch losslessly (including 0 and > MAX_SAFE_INTEGER).
 	writeJSON(w, http.StatusOK, ExtensionCapabilitiesResponse{
 		Status:                status,
 		Mode:                  snap.Mode,
@@ -282,9 +292,11 @@ func (h *Handler) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		ServerID:              snap.ServerID,
 		IdentityPersisted:     snap.IdentityPersisted,
 		BootID:                snap.BootID,
-		ConnectionEpoch:       snap.ConnectionEpoch,
+		ConnectionEpoch:       epochPtr,
+		ConnectionEpochStr:    epochStr,
 		ContractVersion:       snap.Capabilities.ContractVersion,
 		AppliedRev:            snap.Capabilities.AppliedRev,
+		AppliedRevStr:         appliedRevStr,
 		Capabilities:          caps,
 		AllowedActions:        allowedActions,
 		LastConfirmedAtMS:     lastConfirmedAtMS,

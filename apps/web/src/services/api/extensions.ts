@@ -1,4 +1,5 @@
 import axios, { type AxiosRequestConfig } from 'axios';
+import { apiClient } from './client';
 import type {
   CodexAccountPoliciesResponse,
   CodexAccountPolicy,
@@ -40,10 +41,14 @@ import type {
   RuntimeOverrideSlot,
 } from '@/types';
 import { normalizeApiBase } from '@/utils/connection';
+import { isStrongEtag, parseWireUint64 } from '@/utils/connectionScopeGeneration';
 import { isProxyRedirectFailure, withSameOriginEdgeAuthAxiosConfig } from '@/utils/edgeAuthCookies';
 import { isValidHeaderCredentialValue } from '@/utils/headerCredential';
 
 export const CLIENT_SESSION_HEADER = 'X-CPAMP-Client-Session';
+export const CPA_GUARD_HEADER = 'X-CPA-Guard';
+export const CPA_SERVER_ID_HEADER = 'X-CPA-SERVER-ID';
+export const CPA_BOOT_ID_HEADER = 'X-CPA-Boot-ID';
 const CLIENT_SESSION_STORAGE_KEY = 'cpamp_client_session_id';
 const EXTENSIONS_TIMEOUT_MS = 20_000;
 
@@ -296,6 +301,32 @@ export interface RuntimeLeasesResponse {
   items: RuntimeOverrideSlot[];
 }
 
+const readResponseHeaderValue = (headers: unknown, name: string): string => {
+  if (!headers || typeof headers !== 'object') return '';
+  const getter = (headers as { get?: (key: string) => unknown }).get;
+  if (typeof getter === 'function') {
+    const val = getter.call(headers, name);
+    if (typeof val === 'string' && val.trim()) return val.trim();
+  }
+  const lower = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
+    if (k.toLowerCase() === lower && typeof v === 'string' && v.trim()) {
+      return v.trim();
+    }
+  }
+  return '';
+};
+
+export interface DirectCpaGroupPolicySaveRequest {
+  etag: string;
+  expected_server_id: string;
+  expected_boot_id: string;
+  expected_applied_rev: number | string;
+  'provider-groups': GroupPolicySaveRequest['provider-groups'];
+  'group-routing': GroupPolicySaveRequest['group-routing'];
+  provider_bindings?: GroupPolicySaveRequest['provider_bindings'];
+}
+
 export const UNSUPPORTED_CAPABILITIES_RESPONSE: ExtensionCapabilitiesResponse = {
   status: 'unsupported',
   mode: 'unknown',
@@ -328,6 +359,9 @@ export const extensionsApi = {
         supported: Boolean(data.supported),
         writable: Boolean(data.writable),
         capabilities: Array.isArray(data.capabilities) ? data.capabilities : [],
+        // Preserve `allowed_actions` as undefined when omitted by an older Manager so
+        // Full Web fails closed instead of synthesizing write permission.
+        ...(Array.isArray(data.allowed_actions) ? { allowed_actions: data.allowed_actions } : {}),
       };
     } catch (error) {
       const normalized = toExtensionsApiError(error);
@@ -358,6 +392,10 @@ export const extensionsApi = {
       return {
         status: data?.status ?? 'ok',
         server_id: data?.server_id,
+        ...(data?.connection_epoch !== undefined ? { connection_epoch: data.connection_epoch } : {}),
+        ...(data?.connection_epoch_str !== undefined
+          ? { connection_epoch_str: data.connection_epoch_str }
+          : {}),
         items: Array.isArray(data?.items) ? data.items : [],
       };
     });
@@ -608,7 +646,12 @@ export const extensionsApi = {
         status: data?.status ?? 'ok',
         server_id: data?.server_id ?? '',
         boot_id: data?.boot_id,
+        ...(data?.connection_epoch !== undefined ? { connection_epoch: data.connection_epoch } : {}),
+        ...(data?.connection_epoch_str !== undefined
+          ? { connection_epoch_str: data.connection_epoch_str }
+          : {}),
         applied_rev: data?.applied_rev ?? 0,
+        ...(data?.applied_rev_str !== undefined ? { applied_rev_str: data.applied_rev_str } : {}),
         targets: Array.isArray(data?.targets) ? data.targets : [],
       };
     });
@@ -626,12 +669,18 @@ export const extensionsApi = {
         makeAxiosConfig(url, managementKey, { signal })
       );
       const data = response.data;
+      const responseEtag = readResponseHeaderValue(response.headers, 'etag');
       return {
         status: data?.status ?? 'ok',
         server_id: data?.server_id ?? '',
         boot_id: data?.boot_id,
+        ...(data?.connection_epoch !== undefined ? { connection_epoch: data.connection_epoch } : {}),
+        ...(data?.connection_epoch_str !== undefined
+          ? { connection_epoch_str: data.connection_epoch_str }
+          : {}),
         applied_rev: data?.applied_rev ?? 0,
-        etag: data?.etag ?? '',
+        ...(data?.applied_rev_str !== undefined ? { applied_rev_str: data.applied_rev_str } : {}),
+        etag: data?.etag || responseEtag || '',
         'provider-groups': Array.isArray(data?.['provider-groups']) ? data['provider-groups'] : [],
         'group-routing': data?.['group-routing'] ?? {
           enabled: false,
@@ -651,20 +700,41 @@ export const extensionsApi = {
     signal?: AbortSignal
   ): Promise<RoutingPreviewResponse> => {
     const url = buildExtensionUrl(managerServiceBase, '/routing/preview');
+    const extraHeaders: Record<string, string> = {};
+    if (payload.etag?.trim()) {
+      extraHeaders['If-Match'] = payload.etag.trim();
+    }
     return runRequest(async () => {
       const response = await axios.post<RoutingPreviewResponse>(
         url,
         payload,
-        makeAxiosConfig(url, managementKey, { signal })
+        makeAxiosConfig(url, managementKey, { signal, extraHeaders })
       );
       const data = response.data;
       return {
+        ...(data?.status ? { status: data.status } : {}),
         preview_id: data?.preview_id ?? '',
         valid: Boolean(data?.valid),
+        ...(typeof data?.preview_required === 'boolean'
+          ? { preview_required: data.preview_required }
+          : {}),
         warnings: Array.isArray(data?.warnings) ? data.warnings : [],
         errors: Array.isArray(data?.errors) ? data.errors : [],
         affected_clients: Array.isArray(data?.affected_clients) ? data.affected_clients : [],
         resolved_chain: Array.isArray(data?.resolved_chain) ? data.resolved_chain : [],
+        ...(data?.server_id !== undefined ? { server_id: data.server_id } : {}),
+        ...(data?.boot_id !== undefined ? { boot_id: data.boot_id } : {}),
+        ...(data?.connection_epoch !== undefined ? { connection_epoch: data.connection_epoch } : {}),
+        ...(data?.connection_epoch_str !== undefined
+          ? { connection_epoch_str: data.connection_epoch_str }
+          : {}),
+        ...(data?.applied_rev !== undefined ? { applied_rev: data.applied_rev } : {}),
+        ...(data?.applied_rev_str !== undefined ? { applied_rev_str: data.applied_rev_str } : {}),
+        ...(data?.etag !== undefined ? { etag: data.etag } : {}),
+        ...(Array.isArray(data?.member_diff) ? { member_diff: data.member_diff } : {}),
+        ...(Array.isArray(data?.resolved_bindings)
+          ? { resolved_bindings: data.resolved_bindings }
+          : {}),
       };
     });
   },
@@ -672,7 +742,8 @@ export const extensionsApi = {
   saveGroupPolicy: async (
     managerServiceBase: string,
     managementKey: string | undefined,
-    payload: GroupPolicySaveRequest
+    payload: GroupPolicySaveRequest,
+    signal?: AbortSignal
   ): Promise<GroupPolicyResponse> => {
     const url = buildExtensionUrl(managerServiceBase, '/routing/group-policy');
     const extraHeaders: Record<string, string> = {};
@@ -683,10 +754,181 @@ export const extensionsApi = {
       const response = await axios.put<GroupPolicyResponse>(
         url,
         payload,
-        makeAxiosConfig(url, managementKey, { extraHeaders })
+        makeAxiosConfig(url, managementKey, { signal, extraHeaders })
       );
-      return response.data;
+      const data = response.data;
+      const responseEtag = readResponseHeaderValue(response.headers, 'etag');
+      if (isRecord(data) && !data.etag && responseEtag) {
+        return { ...data, etag: responseEtag } as GroupPolicyResponse;
+      }
+      return data;
     });
+  },
+
+  // =========================================================================
+  // Panel Lite Direct CPA v8 Routing API (no Manager-only preconditions)
+  // =========================================================================
+
+  getDirectCpaCapabilities: async (signal?: AbortSignal): Promise<ExtensionCapabilitiesResponse> => {
+    try {
+      const data = await apiClient.getV8<Partial<ExtensionCapabilitiesResponse>>(
+        '/extensions/capabilities',
+        { signal }
+      );
+      if (!isRecord(data)) {
+        return { ...UNSUPPORTED_CAPABILITIES_RESPONSE };
+      }
+      const caps = Array.isArray(data.capabilities) ? data.capabilities : [];
+      const identityPersisted = data.identity_persisted !== false;
+      const serverId = typeof data.server_id === 'string' ? data.server_id.trim() : '';
+      const bootId = typeof data.boot_id === 'string' ? data.boot_id.trim() : '';
+      return {
+        status: 'ok',
+        mode: 'external',
+        supported: caps.length > 0 || Boolean(data.contract_version),
+        writable: Boolean(identityPersisted && serverId && bootId),
+        server_id: serverId,
+        identity_persisted: identityPersisted,
+        boot_id: bootId,
+        contract_version: data.contract_version,
+        ...(data.applied_rev !== undefined ? { applied_rev: data.applied_rev } : {}),
+        capabilities: caps,
+        ...(data.oauth_channels ? { oauth_channels: data.oauth_channels } : {}),
+      };
+    } catch (error) {
+      const normalized = toExtensionsApiError(error);
+      if (normalized.status === 404 || normalized.status === 501) {
+        return { ...UNSUPPORTED_CAPABILITIES_RESPONSE };
+      }
+      throw normalized;
+    }
+  },
+
+  getDirectCpaRoutingTargets: async (signal?: AbortSignal): Promise<RoutingTargetsResponse> => {
+    try {
+      const data = await apiClient.getV8<Partial<RoutingTargetsResponse>>('/routing/targets', {
+        signal,
+      });
+      return {
+        status: 'ok',
+        server_id: data?.server_id ?? '',
+        boot_id: data?.boot_id,
+        applied_rev: data?.applied_rev ?? 0,
+        targets: Array.isArray(data?.targets) ? data.targets : [],
+      };
+    } catch (error) {
+      throw toExtensionsApiError(error);
+    }
+  },
+
+  getDirectCpaGroupPolicy: async (signal?: AbortSignal): Promise<GroupPolicyResponse> => {
+    try {
+      const response = await apiClient.getRawV8<Partial<GroupPolicyResponse>>(
+        '/routing/group-policy',
+        { signal }
+      );
+      const data = response.data;
+      const responseEtag = readResponseHeaderValue(response.headers, 'etag');
+      const responseServerId = readResponseHeaderValue(response.headers, CPA_SERVER_ID_HEADER);
+      const responseBootId = readResponseHeaderValue(response.headers, CPA_BOOT_ID_HEADER);
+      return {
+        status: 'ok',
+        server_id: data?.server_id || responseServerId || '',
+        boot_id: data?.boot_id || responseBootId || undefined,
+        applied_rev: data?.applied_rev ?? 0,
+        etag: data?.etag || responseEtag || '',
+        'provider-groups': Array.isArray(data?.['provider-groups']) ? data['provider-groups'] : [],
+        'group-routing': data?.['group-routing'] ?? {
+          enabled: false,
+          'max-attempts': 3,
+          'reserve-backup-attempt': true,
+          'allow-group-prefix': true,
+          'unbound-policy': 'default',
+        },
+      };
+    } catch (error) {
+      throw toExtensionsApiError(error);
+    }
+  },
+
+  saveDirectCpaGroupPolicy: async (
+    payload: DirectCpaGroupPolicySaveRequest,
+    signal?: AbortSignal
+  ): Promise<GroupPolicyResponse> => {
+    const etag = payload.etag?.trim() ?? '';
+    if (!isStrongEtag(etag)) {
+      const err = new Error('Strong If-Match ETag is required for direct CPA group policy write.') as ExtensionsApiError;
+      err.name = 'ExtensionsApiError';
+      err.status = 412;
+      err.code = etag ? 'weak_etag_rejected' : 'precondition_required';
+      throw err;
+    }
+    const serverId = payload.expected_server_id?.trim() ?? '';
+    const bootId = payload.expected_boot_id?.trim() ?? '';
+    if (!serverId || !bootId) {
+      const err = new Error(
+        'expected_server_id and expected_boot_id are required for direct CPA group policy write.'
+      ) as ExtensionsApiError;
+      err.name = 'ExtensionsApiError';
+      err.status = 428;
+      err.code = 'client_precondition_required';
+      throw err;
+    }
+    const parsedRev =
+      typeof payload.expected_applied_rev === 'string'
+        ? parseWireUint64('expected_applied_rev', undefined, payload.expected_applied_rev)
+        : parseWireUint64('expected_applied_rev', payload.expected_applied_rev, undefined);
+    if (!parsedRev.ok || !parsedRev.isSafeNumber) {
+      const err = new Error(
+        !parsedRev.ok
+          ? parsedRev.message
+          : 'expected_applied_rev exceeds JavaScript safe integer limit for direct CPA write.'
+      ) as ExtensionsApiError;
+      err.name = 'ExtensionsApiError';
+      err.status = 400;
+      err.code = !parsedRev.ok ? parsedRev.code : 'unsafe_integer_precondition';
+      throw err;
+    }
+
+    const body: Record<string, unknown> = {
+      expected_applied_rev: parsedRev.value,
+      'provider-groups': payload['provider-groups'],
+      'group-routing': payload['group-routing'],
+    };
+    if (payload.provider_bindings && payload.provider_bindings.length > 0) {
+      body.provider_bindings = payload.provider_bindings;
+    }
+
+    try {
+      const response = await apiClient.putRawV8<GroupPolicyResponse>(
+        '/routing/group-policy',
+        body,
+        {
+          signal,
+          headers: {
+            'If-Match': etag,
+            [CPA_GUARD_HEADER]: '1',
+            [CPA_SERVER_ID_HEADER]: serverId,
+            [CPA_BOOT_ID_HEADER]: bootId,
+          },
+        }
+      );
+      const data = response.data;
+      const responseEtag = readResponseHeaderValue(response.headers, 'etag');
+      const responseServerId = readResponseHeaderValue(response.headers, CPA_SERVER_ID_HEADER);
+      const responseBootId = readResponseHeaderValue(response.headers, CPA_BOOT_ID_HEADER);
+      return {
+        status: 'ok',
+        server_id: data?.server_id || responseServerId || serverId,
+        boot_id: data?.boot_id || responseBootId || bootId,
+        applied_rev: data?.applied_rev ?? Number(parsedRev.value),
+        etag: data?.etag || responseEtag || '',
+        'provider-groups': Array.isArray(data?.['provider-groups']) ? data['provider-groups'] : [],
+        'group-routing': data?.['group-routing'] ?? payload['group-routing'],
+      };
+    } catch (error) {
+      throw toExtensionsApiError(error);
+    }
   },
 
   // =========================================================================

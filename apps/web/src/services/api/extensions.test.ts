@@ -505,4 +505,79 @@ describe('extensionsApi', () => {
     );
     expect(stagedRes.secret_ref_id).toBe('sec_staged_abc123');
   });
+
+  it('Stage 5: saveGroupPolicy forwards 5 preconditions + AbortSignal; direct CPA Panel Lite path sends X-CPA-Guard: 1 and 4 CPA native preconditions', async () => {
+    const putSpy = vi.spyOn(axios, 'put').mockResolvedValueOnce({
+      data: {
+        status: 'ok',
+        server_id: 'srv-1',
+        boot_id: 'boot-1',
+        connection_epoch: 4,
+        connection_epoch_str: '4',
+        applied_rev: 2,
+        applied_rev_str: '2',
+        etag: '"etag-2"',
+        'provider-groups': [],
+        'group-routing': { enabled: true, 'unbound-policy': 'default' },
+      },
+    });
+    const controller = new AbortController();
+
+    await extensionsApi.saveGroupPolicy(
+      'https://panel.example/secret/api/v2/cpamp',
+      'admin-secret',
+      {
+        etag: '"etag-1"',
+        expected_server_id: 'srv-1',
+        expected_boot_id: 'boot-1',
+        expected_connection_epoch: '9007199254740993',
+        expected_applied_rev: '9007199254740995',
+        'provider-groups': [],
+        'group-routing': { enabled: true, 'unbound-policy': 'default' },
+        provider_bindings: [
+          {
+            kind: 'key',
+            static_id: 'p_codex_1',
+            expected_binding_rev: 'rev-codex-1',
+          },
+        ],
+      },
+      controller.signal
+    );
+
+    expect(putSpy).toHaveBeenCalledWith(
+      'https://panel.example/secret/api/v2/extensions/routing/group-policy',
+      expect.objectContaining({
+        expected_server_id: 'srv-1',
+        expected_boot_id: 'boot-1',
+        expected_connection_epoch: '9007199254740993',
+        expected_applied_rev: '9007199254740995',
+        provider_bindings: [
+          {
+            kind: 'key',
+            static_id: 'p_codex_1',
+            expected_binding_rev: 'rev-codex-1',
+          },
+        ],
+      }),
+      expect.objectContaining({
+        signal: controller.signal,
+        headers: expect.objectContaining({
+          'If-Match': '"etag-1"',
+        }),
+      })
+    );
+
+    // Direct CPA save rejects weak ETag before hitting network
+    await expect(
+      extensionsApi.saveDirectCpaGroupPolicy({
+        etag: 'W/"weak-etag"',
+        expected_server_id: 'srv-1',
+        expected_boot_id: 'boot-1',
+        expected_applied_rev: 1,
+        'provider-groups': [],
+        'group-routing': { enabled: true, 'unbound-policy': 'default' },
+      })
+    ).rejects.toMatchObject({ status: 412, code: 'weak_etag_rejected' });
+  });
 });

@@ -82,7 +82,10 @@ const samplePolicy: GroupPolicyResponse = {
   status: 'ok',
   server_id: 'srv-1',
   boot_id: 'boot-1',
+  connection_epoch: 4,
+  connection_epoch_str: '4',
   applied_rev: 3,
+  applied_rev_str: '3',
   etag: '"etag-3"',
   'provider-groups': [
     {
@@ -344,10 +347,14 @@ describe('ProviderGroupsDrawer & single-transaction group binding', () => {
       'admin-secret',
       expect.objectContaining({
         etag: '"etag-3"',
+        expected_server_id: 'srv-1',
+        expected_boot_id: 'boot-1',
+        expected_connection_epoch: 4,
         expected_applied_rev: 3,
         preview_id: 'prev-high-risk-1',
         'group-routing': expect.objectContaining({ 'unbound-policy': 'deny' }),
-      })
+      }),
+      expect.any(AbortSignal)
     );
 
     act(() => renderer.unmount());
@@ -406,9 +413,13 @@ describe('ProviderGroupsDrawer & single-transaction group binding', () => {
       'admin-secret',
       expect.objectContaining({
         etag: '"etag-3"',
+        expected_server_id: 'srv-1',
+        expected_boot_id: 'boot-1',
+        expected_connection_epoch: 4,
         preview_id: 'prev-high-risk-1',
         'group-routing': expect.objectContaining({ enabled: true, 'unbound-policy': 'deny' }),
-      })
+      }),
+      expect.any(AbortSignal)
     );
 
     act(() => renderer.unmount());
@@ -528,8 +539,12 @@ describe('ProviderGroupsDrawer & single-transaction group binding', () => {
       'https://panel.example/api/v2/cpamp',
       'admin-secret',
       expect.objectContaining({
+        expected_server_id: 'srv-1',
+        expected_boot_id: 'boot-1',
+        expected_connection_epoch: 4,
         'group-routing': expect.objectContaining({ 'max-attempts': 6 }),
-      })
+      }),
+      expect.any(AbortSignal)
     );
     expect(mocks.showNotification).not.toHaveBeenCalledWith(expect.anything(), 'error');
 
@@ -548,9 +563,13 @@ describe('ProviderGroupsDrawer & single-transaction group binding', () => {
       'admin-secret',
       expect.objectContaining({
         etag: '"etag-3"',
+        expected_server_id: 'srv-1',
+        expected_boot_id: 'boot-1',
+        expected_connection_epoch: 4,
         preview_id: 'prev-428-recovery',
         'group-routing': expect.objectContaining({ 'max-attempts': 6 }),
-      })
+      }),
+      expect.any(AbortSignal)
     );
 
     act(() => renderer.unmount());
@@ -642,7 +661,8 @@ describe('ProviderGroupsDrawer & single-transaction group binding', () => {
       expect.objectContaining({
         preview_id: 'prev-fresh-2',
         'group-routing': expect.objectContaining({ 'unbound-policy': 'deny' }),
-      })
+      }),
+      expect.any(AbortSignal)
     );
 
     act(() => renderer.unmount());
@@ -859,8 +879,9 @@ describe('ProviderGroupsDrawer & single-transaction group binding', () => {
     await commitProviderGroupBindings({
       managerServiceBase: 'https://panel.example/api/v2/cpamp',
       managementKey: 'admin-secret',
-      policy: samplePolicy,
+      policy: { ...samplePolicy, connection_epoch: 4, connection_epoch_str: '4' },
       staticId: 'p_new_static',
+      expectedBindingRev: 'rev-new-1',
       providerName: 'New Site',
       selectedGroupIds: ['coding-backup'],
     });
@@ -870,11 +891,15 @@ describe('ProviderGroupsDrawer & single-transaction group binding', () => {
       'admin-secret',
       expect.objectContaining({
         etag: '"etag-3"',
+        expected_server_id: 'srv-1',
+        expected_boot_id: 'boot-1',
+        expected_connection_epoch: 4,
         expected_applied_rev: 3,
         provider_bindings: [
           {
             kind: 'provider',
             static_id: 'p_new_static',
+            expected_binding_rev: 'rev-new-1',
             name: 'New Site',
           },
         ],
@@ -889,7 +914,135 @@ describe('ProviderGroupsDrawer & single-transaction group binding', () => {
             ],
           }),
         ]),
-      })
+      }),
+      undefined
     );
+  });
+
+  it('Stage 5 (V05): fails closed with ZERO preview/PUT requests when connection_epoch, server_id, or boot_id is missing, and aborts in-flight PUT on unmount', async () => {
+    const missingPreconditionCases: Array<{
+      name: string;
+      policy: GroupPolicyResponse;
+    }> = [
+      {
+        name: 'missing connection_epoch',
+        policy: {
+          ...samplePolicy,
+          connection_epoch: undefined,
+          connection_epoch_str: undefined,
+        },
+      },
+      {
+        name: 'missing server_id',
+        policy: {
+          ...samplePolicy,
+          server_id: '',
+        },
+      },
+      {
+        name: 'missing boot_id',
+        policy: {
+          ...samplePolicy,
+          boot_id: '',
+        },
+      },
+    ];
+
+    for (const testCase of missingPreconditionCases) {
+      vi.clearAllMocks();
+      mocks.getGroupPolicy.mockResolvedValueOnce(testCase.policy);
+      mocks.getRoutingTargets.mockResolvedValueOnce({
+        status: 'ok',
+        server_id: testCase.policy.server_id,
+        boot_id: testCase.policy.boot_id,
+        applied_rev: 3,
+        targets: sampleTargets,
+      });
+
+      let renderer!: ReactTestRenderer;
+      await act(async () => {
+        renderer = create(
+          <ProviderGroupsDrawer
+            open
+            onClose={vi.fn()}
+            managerServiceAvailable
+            managerServiceBase="https://panel.example/api/v2/cpamp"
+            writable
+          />
+        );
+      });
+      await flush();
+
+      await act(async () => {
+        await renderer.root.findByProps({ 'data-testid': 'groups-preview-btn' }).props.onClick();
+      });
+      await act(async () => {
+        await renderer.root.findByProps({ 'data-testid': 'groups-save-btn' }).props.onClick();
+      });
+
+      expect(mocks.previewGroupPolicy, testCase.name).not.toHaveBeenCalled();
+      expect(mocks.saveGroupPolicy, testCase.name).not.toHaveBeenCalled();
+      expect(
+        renderer.root.findAllByProps({ 'data-testid': 'groups-conflict-banner' }),
+        testCase.name
+      ).toHaveLength(1);
+
+      act(() => renderer.unmount());
+    }
+
+    // Abort in-flight save on unmount
+    vi.clearAllMocks();
+    mocks.getGroupPolicy.mockResolvedValueOnce(samplePolicy);
+    mocks.getRoutingTargets.mockResolvedValueOnce({
+      status: 'ok',
+      server_id: 'srv-1',
+      boot_id: 'boot-1',
+      connection_epoch: 4,
+      connection_epoch_str: '4',
+      applied_rev: 3,
+      targets: sampleTargets,
+    });
+    let capturedSignal: AbortSignal | undefined;
+    let resolveSave!: (val: GroupPolicyResponse) => void;
+    mocks.saveGroupPolicy.mockImplementationOnce(
+      (_base: string, _key: string, _payload: unknown, signal?: AbortSignal) => {
+        capturedSignal = signal;
+        return new Promise<GroupPolicyResponse>((res) => {
+          resolveSave = res;
+        });
+      }
+    );
+
+    const onSaved = vi.fn();
+    let unmountRenderer!: ReactTestRenderer;
+    await act(async () => {
+      unmountRenderer = create(
+        <ProviderGroupsDrawer
+          open
+          onClose={vi.fn()}
+          managerServiceAvailable
+          managerServiceBase="https://panel.example/api/v2/cpamp"
+          writable
+          onSaved={onSaved}
+        />
+      );
+    });
+    await flush();
+
+    const savePromise = unmountRenderer.root
+      .findByProps({ 'data-testid': 'groups-save-btn' })
+      .props.onClick();
+    await flush();
+    expect(capturedSignal).toBeDefined();
+    expect(capturedSignal?.aborted).toBe(false);
+
+    act(() => unmountRenderer.unmount());
+    expect(capturedSignal?.aborted).toBe(true);
+
+    resolveSave({ ...samplePolicy, etag: '"etag-4"', applied_rev: 4 });
+    await act(async () => {
+      await savePromise;
+    });
+    expect(onSaved).not.toHaveBeenCalled();
   });
 });

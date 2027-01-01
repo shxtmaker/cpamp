@@ -6,6 +6,7 @@ package cpaext
 import (
 	"context"
 	"net/http"
+	"strconv"
 )
 
 // GatewayMode identifies the active Manager-to-CPA topology posture.
@@ -37,6 +38,9 @@ const (
 	// are not yet created during the 60s post-upgrade Trial Hold window.
 	TrialHoldUninitializedStatus = "trial_hold_uninitialized"
 
+	// MaxJSSafeInteger is IEEE-754 double precision Number.MAX_SAFE_INTEGER (2^53 - 1).
+	MaxJSSafeInteger uint64 = (1 << 53) - 1
+
 	// Capability keys mirrored from CLIProxyAPI /v8/management/extensions/capabilities.
 	CapGroupRoutingV1      = "group_routing_v1"
 	CapGroupBindingGuardV1 = "group_binding_guard_v1"
@@ -48,6 +52,16 @@ const (
 	CapKeyHeadersV1        = "key_headers_v1"
 	CapOAuthExtensionsV1   = "oauth_extensions_v1"
 )
+
+// FormatJSSafeUint64 returns a lossless base-10 string for v and a JSON-safe
+// numeric pointer only when v <= MaxJSSafeInteger (preserving 0 explicitly).
+func FormatJSSafeUint64(v uint64) (*uint64, string) {
+	str := strconv.FormatUint(v, 10)
+	if v > MaxJSSafeInteger {
+		return nil, str
+	}
+	return Uint64Ptr(v), str
+}
 
 // AuthoritySnapshot captures one consistent point-in-time gateway authority state.
 type AuthoritySnapshot struct {

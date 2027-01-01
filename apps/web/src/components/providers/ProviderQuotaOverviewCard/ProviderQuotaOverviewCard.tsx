@@ -12,7 +12,11 @@ import {
 import { extensionsApi } from '@/services/api/extensions';
 import { useAuthStore as useDirectAuthStore } from '@/stores/useAuthStore';
 import type { ProviderQuotaSnapshot } from '@/types';
-import { resolveProviderQuotaTargetId } from '../hooks/useProviderQuotas';
+import { useMonotonicScopeGeneration } from '@/utils/connectionScopeGeneration';
+import {
+  resolveProviderQuotaTargetId,
+  resolveProviderRowCredentialIdentity,
+} from '../hooks/useProviderQuotas';
 import type { ProviderRow } from '../ProviderTable/rowData';
 import { ProviderQuotaConfigModal } from './ProviderQuotaConfigModal';
 import {
@@ -33,9 +37,14 @@ export interface ProviderQuotaOverviewCardProps {
   managerServiceAvailable: boolean;
   managerServiceBase: string;
   initialSnapshot?: ProviderQuotaSnapshot | null;
+  connectionEpoch?: number | string;
+  bindingRev?: string;
   writable?: boolean;
   trialHold?: boolean;
-  onSnapshotUpdated?: (rowKey: string, snapshot: ProviderQuotaSnapshot) => void;
+  onRefreshStart?: (rowKey: string) => number | void;
+  onConfigSaved?: (rowKey: string) => void;
+  onSnapshotUpdated?: (rowKey: string, snapshot: ProviderQuotaSnapshot, token?: number) => void;
+  onRefreshFailed?: (rowKey: string, errorMessage: string, token?: number) => void;
 }
 
 export function ProviderQuotaOverviewCard({
@@ -43,18 +52,39 @@ export function ProviderQuotaOverviewCard({
   managerServiceAvailable,
   managerServiceBase,
   initialSnapshot = null,
+  connectionEpoch,
+  bindingRev,
   writable = false,
   trialHold = false,
+  onRefreshStart,
+  onConfigSaved,
   onSnapshotUpdated,
+  onRefreshFailed,
 }: ProviderQuotaOverviewCardProps) {
   const { t } = useTranslation();
+  const apiBase = useDirectAuthStore((state) => state?.apiBase ?? '');
   const managementKey = useDirectAuthStore((state) => state.managementKey);
 
   const targetId = useMemo(() => resolveProviderQuotaTargetId(row), [row]);
-  const scopeKey = `${managerServiceBase}\u001f${managementKey}\u001f${row.key}\u001f${targetId}`;
+  const credentialIdentity = useMemo(
+    () => resolveProviderRowCredentialIdentity(row, bindingRev),
+    [bindingRev, row]
+  );
+  const { scopeGeneration, scopeToken, generationRef, isCurrent } = useMonotonicScopeGeneration(
+    [
+      managerServiceAvailable,
+      managerServiceBase,
+      apiBase,
+      connectionEpoch ?? '',
+      row.key,
+      targetId,
+      credentialIdentity,
+    ],
+    managementKey
+  );
 
   const [overrideState, setOverrideState] = useState<{
-    scopeKey: string;
+    scopeToken: string;
     forInitialSnapshot: ProviderQuotaSnapshot | null;
     snapshot: ProviderQuotaSnapshot | null;
     loaded: boolean;
@@ -62,7 +92,7 @@ export function ProviderQuotaOverviewCard({
     refreshError: string;
     trialHoldUninitialized: boolean;
   }>({
-    scopeKey: '',
+    scopeToken: '',
     forInitialSnapshot: null,
     snapshot: null,
     loaded: false,
@@ -72,8 +102,8 @@ export function ProviderQuotaOverviewCard({
   });
 
   const [configModalOpen, setConfigModalOpen] = useState(false);
-  const [keysExpandedState, setKeysExpandedState] = useState<{ scopeKey: string; open: boolean }>({
-    scopeKey: '',
+  const [keysExpandedState, setKeysExpandedState] = useState<{ scopeToken: string; open: boolean }>({
+    scopeToken: '',
     open: false,
   });
   const [throttleUntilMs, setThrottleUntilMs] = useState(0);
@@ -81,11 +111,17 @@ export function ProviderQuotaOverviewCard({
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const requestSeqRef = useRef(0);
-  const activeScopeRef = useRef(scopeKey);
 
-  useEffect(() => {
-    activeScopeRef.current = scopeKey;
-  }, [scopeKey]);
+  const initialSnapshotMatchesRow = useMemo(() => {
+    if (!initialSnapshot) return false;
+    if (initialSnapshot.target_id !== targetId) return false;
+    const snapRev = String(initialSnapshot.binding_rev ?? '').trim();
+    const expectedRev = String(bindingRev ?? '').trim();
+    if (expectedRev && snapRev && snapRev !== expectedRev) return false;
+    return true;
+  }, [bindingRev, initialSnapshot, targetId]);
+
+  const effectiveInitialSnapshot = initialSnapshotMatchesRow ? initialSnapshot : null;
 
   const needsInitialQuery =
     managerServiceAvailable &&
@@ -93,17 +129,18 @@ export function ProviderQuotaOverviewCard({
     Boolean(managementKey) &&
     Boolean(targetId) &&
     !trialHold &&
-    !(initialSnapshot && initialSnapshot.target_id === targetId);
+    !initialSnapshotMatchesRow;
 
-  // 当 Manager 可用且尚未传入初始快照时按需查询一次当前提供商快照。
+  // Query current provider snapshot on demand when Manager is available and no matching initial snapshot exists.
   useEffect(() => {
     if (!needsInitialQuery) {
       return;
     }
 
+    const capturedGen = scopeGeneration;
     const reqSeq = (requestSeqRef.current += 1);
-    const reqScope = scopeKey;
-    const reqInitial = initialSnapshot;
+    const reqScopeToken = scopeToken;
+    const reqInitial = effectiveInitialSnapshot;
     abortControllerRef.current?.abort();
     const controller = new AbortController();
     abortControllerRef.current = controller;
@@ -119,13 +156,13 @@ export function ProviderQuotaOverviewCard({
         if (
           controller.signal.aborted ||
           requestSeqRef.current !== reqSeq ||
-          activeScopeRef.current !== reqScope
+          !isCurrent(capturedGen)
         ) {
           return;
         }
         if (res.status === 'trial_hold_uninitialized') {
           setOverrideState({
-            scopeKey: reqScope,
+            scopeToken: reqScopeToken,
             forInitialSnapshot: reqInitial,
             snapshot: null,
             loaded: true,
@@ -137,8 +174,16 @@ export function ProviderQuotaOverviewCard({
         }
         const matched =
           res.items.find((item) => item.target_id === targetId) ?? res.items[0] ?? null;
+        if (matched && matched.target_id !== targetId) {
+          return;
+        }
+        const matchedRev = String(matched?.binding_rev ?? '').trim();
+        const expectedRev = String(bindingRev ?? '').trim();
+        if (matched && expectedRev && matchedRev && matchedRev !== expectedRev) {
+          return;
+        }
         setOverrideState({
-          scopeKey: reqScope,
+          scopeToken: reqScopeToken,
           forInitialSnapshot: reqInitial,
           snapshot: matched,
           loaded: true,
@@ -154,15 +199,15 @@ export function ProviderQuotaOverviewCard({
         if (
           controller.signal.aborted ||
           requestSeqRef.current !== reqSeq ||
-          activeScopeRef.current !== reqScope
+          !isCurrent(capturedGen)
         ) {
           return;
         }
         setOverrideState((prev) => ({
-          scopeKey: reqScope,
+          scopeToken: reqScopeToken,
           forInitialSnapshot: reqInitial,
           snapshot:
-            prev.scopeKey === reqScope && prev.forInitialSnapshot === reqInitial
+            prev.scopeToken === reqScopeToken && prev.forInitialSnapshot === reqInitial
               ? prev.snapshot
               : reqInitial,
           loaded: true,
@@ -176,17 +221,20 @@ export function ProviderQuotaOverviewCard({
       controller.abort();
     };
   }, [
-    initialSnapshot,
+    bindingRev,
+    effectiveInitialSnapshot,
+    isCurrent,
     managementKey,
     managerServiceBase,
     needsInitialQuery,
     onSnapshotUpdated,
     row.key,
-    scopeKey,
+    scopeGeneration,
+    scopeToken,
     targetId,
   ]);
 
-  // 手动刷新 5 秒节流倒计时。
+  // Manual refresh 5-second throttle countdown.
   useEffect(() => {
     if (throttleUntilMs <= Date.now()) return;
     const timer = globalThis.setInterval(() => {
@@ -201,7 +249,8 @@ export function ProviderQuotaOverviewCard({
 
   const throttleRemainingSec = Math.max(0, Math.ceil((throttleUntilMs - nowMs) / 1000));
   const hasScopedOverride =
-    overrideState.scopeKey === scopeKey && overrideState.forInitialSnapshot === initialSnapshot;
+    overrideState.scopeToken === scopeToken &&
+    overrideState.forInitialSnapshot === effectiveInitialSnapshot;
   const isRefreshing = hasScopedOverride && overrideState.refreshing;
 
   const handleManualRefresh = useCallback(async () => {
@@ -212,19 +261,21 @@ export function ProviderQuotaOverviewCard({
     setNowMs(currentNow);
     setThrottleUntilMs(currentNow + MANUAL_REFRESH_THROTTLE_MS);
 
+    const capturedGen = generationRef.current;
     const reqSeq = (requestSeqRef.current += 1);
-    const reqScope = scopeKey;
-    const reqInitial = initialSnapshot;
+    const reqScopeToken = scopeToken;
+    const reqInitial = effectiveInitialSnapshot;
+    const rowSeqToken = onRefreshStart?.(row.key);
     abortControllerRef.current?.abort();
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
-    // 手动刷新期间保留上一份快照，不闪烁为空态。
+    // Retain the same-identity previous snapshot while refreshing so metrics do not flicker.
     setOverrideState((prev) => ({
-      scopeKey: reqScope,
+      scopeToken: reqScopeToken,
       forInitialSnapshot: reqInitial,
       snapshot:
-        prev.scopeKey === reqScope && prev.forInitialSnapshot === reqInitial
+        prev.scopeToken === reqScopeToken && prev.forInitialSnapshot === reqInitial
           ? prev.snapshot
           : reqInitial,
       loaded: true,
@@ -243,13 +294,21 @@ export function ProviderQuotaOverviewCard({
       if (
         controller.signal.aborted ||
         requestSeqRef.current !== reqSeq ||
-        activeScopeRef.current !== reqScope
+        !isCurrent(capturedGen)
       ) {
+        return;
+      }
+      if (fresh.target_id && fresh.target_id !== targetId) {
+        return;
+      }
+      const freshRev = String(fresh.binding_rev ?? '').trim();
+      const expectedRev = String(bindingRev ?? '').trim();
+      if (expectedRev && freshRev && freshRev !== expectedRev) {
         return;
       }
       setNowMs(Date.now());
       setOverrideState({
-        scopeKey: reqScope,
+        scopeToken: reqScopeToken,
         forInitialSnapshot: reqInitial,
         snapshot: fresh,
         loaded: true,
@@ -257,22 +316,22 @@ export function ProviderQuotaOverviewCard({
         refreshError: fresh.status === 'error' ? fresh.error_message || '' : '',
         trialHoldUninitialized: fresh.status === 'trial_hold_uninitialized',
       });
-      onSnapshotUpdated?.(row.key, fresh);
+      onSnapshotUpdated?.(row.key, fresh, typeof rowSeqToken === 'number' ? rowSeqToken : undefined);
     } catch (err: unknown) {
       if (
         controller.signal.aborted ||
         requestSeqRef.current !== reqSeq ||
-        activeScopeRef.current !== reqScope
+        !isCurrent(capturedGen)
       ) {
         return;
       }
       const errMsg = err instanceof Error ? err.message : String(err ?? '');
-      // 刷新失败时保留上次成功快照并展示过期错误提示。
+      // Preserve historical value ONLY for the exact same scope/identity with its timestamp (V07).
       setOverrideState((prev) => ({
-        scopeKey: reqScope,
+        scopeToken: reqScopeToken,
         forInitialSnapshot: reqInitial,
         snapshot:
-          prev.scopeKey === reqScope && prev.forInitialSnapshot === reqInitial
+          prev.scopeToken === reqScopeToken && prev.forInitialSnapshot === reqInitial
             ? prev.snapshot
             : reqInitial,
         loaded: true,
@@ -280,29 +339,35 @@ export function ProviderQuotaOverviewCard({
         refreshError: errMsg,
         trialHoldUninitialized: false,
       }));
+      onRefreshFailed?.(row.key, errMsg, typeof rowSeqToken === 'number' ? rowSeqToken : undefined);
     }
   }, [
-    initialSnapshot,
+    bindingRev,
+    effectiveInitialSnapshot,
+    generationRef,
+    isCurrent,
     isRefreshing,
     managementKey,
     managerServiceAvailable,
     managerServiceBase,
+    onRefreshFailed,
+    onRefreshStart,
     onSnapshotUpdated,
     row.key,
-    scopeKey,
+    scopeToken,
     targetId,
     throttleUntilMs,
   ]);
 
-  // Panel Lite 模式下严格隐藏且零后台请求。
+  // Panel Lite模式下严格隐藏且零后台请求。
   if (!managerServiceAvailable) {
     return null;
   }
 
-  const currentSnapshot = hasScopedOverride ? overrideState.snapshot : initialSnapshot;
+  const currentSnapshot = hasScopedOverride ? overrideState.snapshot : effectiveInitialSnapshot;
   const refreshError = hasScopedOverride ? overrideState.refreshError : '';
   const isLoading = needsInitialQuery && (!hasScopedOverride || !overrideState.loaded);
-  const keysExpanded = keysExpandedState.scopeKey === scopeKey && keysExpandedState.open;
+  const keysExpanded = keysExpandedState.scopeToken === scopeToken && keysExpandedState.open;
   const isTrialHold =
     trialHold ||
     (hasScopedOverride && overrideState.trialHoldUninitialized) ||
@@ -680,8 +745,8 @@ export function ProviderQuotaOverviewCard({
                   size="xs"
                   onClick={() =>
                     setKeysExpandedState((prev) => ({
-                      scopeKey,
-                      open: prev.scopeKey === scopeKey ? !prev.open : true,
+                      scopeToken,
+                      open: prev.scopeToken === scopeToken ? !prev.open : true,
                     }))
                   }
                   aria-expanded={keysExpanded}
@@ -732,6 +797,7 @@ export function ProviderQuotaOverviewCard({
         providerLabel={row.label}
         writable={writable && !isTrialHold}
         onSaved={() => {
+          onConfigSaved?.(row.key);
           void handleManualRefresh();
         }}
       />

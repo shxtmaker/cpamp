@@ -15,6 +15,7 @@ export interface ProviderGroupBindingFieldProps {
   pendingRetryNotice?: string;
   isConflict?: boolean;
   onReloadLatestGroups?: () => void;
+  onRecheckStatus?: () => void;
   reloading?: boolean;
 }
 
@@ -28,6 +29,7 @@ export function ProviderGroupBindingField({
   pendingRetryNotice,
   isConflict = false,
   onReloadLatestGroups,
+  onRecheckStatus,
   reloading = false,
 }: ProviderGroupBindingFieldProps) {
   const { t } = useTranslation();
@@ -68,19 +70,34 @@ export function ProviderGroupBindingField({
           data-testid="provider-group-binding-retry-notice"
         >
           <span>{pendingRetryNotice}</span>
-          {onReloadLatestGroups && (
+          {(onReloadLatestGroups || onRecheckStatus) && (
             <div className={styles.noticeActions}>
-              <Button
-                type="button"
-                variant="secondary"
-                size="xs"
-                loading={reloading}
-                disabled={disabled || reloading}
-                onClick={onReloadLatestGroups}
-                data-testid="provider-group-binding-reload-btn"
-              >
-                {t('ai_providers.reload_latest_groups', { defaultValue: '加载最新分组' })}
-              </Button>
+              {onRecheckStatus && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="xs"
+                  loading={reloading}
+                  disabled={disabled || reloading}
+                  onClick={onRecheckStatus}
+                  data-testid="provider-group-binding-recheck-btn"
+                >
+                  {t('ai_providers.recheck_provider_save', { defaultValue: '重新核对' })}
+                </Button>
+              )}
+              {onReloadLatestGroups && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="xs"
+                  loading={reloading}
+                  disabled={disabled || reloading}
+                  onClick={onReloadLatestGroups}
+                  data-testid="provider-group-binding-reload-btn"
+                >
+                  {t('ai_providers.reload_latest_groups', { defaultValue: '加载最新分组' })}
+                </Button>
+              )}
             </div>
           )}
         </div>

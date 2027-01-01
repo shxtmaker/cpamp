@@ -63,11 +63,19 @@ export interface ProviderOverviewTabProps {
   globalDisableCooling?: boolean;
   managerServiceAvailable?: boolean;
   managerServiceBase?: string;
+  extensionConnectionEpoch?: number | string;
   quotaSnapshot?: ProviderQuotaSnapshot | null;
   degradationSummary?: CodexTargetDegradationSummary | null;
   extensionWritable?: boolean;
   extensionTrialHold?: boolean;
-  onQuotaSnapshotUpdated?: (rowKey: string, snapshot: ProviderQuotaSnapshot) => void;
+  onQuotaRefreshStart?: (rowKey: string) => number | void;
+  onQuotaConfigSaved?: (rowKey: string) => void;
+  onQuotaSnapshotUpdated?: (
+    rowKey: string,
+    snapshot: ProviderQuotaSnapshot,
+    token?: number
+  ) => void;
+  onQuotaRefreshFailed?: (rowKey: string, errorMessage: string, token?: number) => void;
   onProbeDegradation?: (row: ProviderRow) => void;
   onOpenDegradationReport?: (row: ProviderRow, summary: CodexTargetDegradationSummary) => void;
   onSwitchTab: (tab: ProviderDrawerTab) => void;
@@ -88,11 +96,15 @@ export function ProviderOverviewTab({
   globalDisableCooling,
   managerServiceAvailable = false,
   managerServiceBase = '',
+  extensionConnectionEpoch,
   quotaSnapshot = null,
   degradationSummary = null,
   extensionWritable = false,
   extensionTrialHold = false,
+  onQuotaRefreshStart,
+  onQuotaConfigSaved,
   onQuotaSnapshotUpdated,
+  onQuotaRefreshFailed,
   onProbeDegradation,
   onOpenDegradationReport,
   onSwitchTab,
@@ -422,10 +434,14 @@ export function ProviderOverviewTab({
           row={row}
           managerServiceAvailable={managerServiceAvailable}
           managerServiceBase={managerServiceBase}
+          connectionEpoch={extensionConnectionEpoch}
           initialSnapshot={quotaSnapshot}
           writable={extensionWritable}
           trialHold={extensionTrialHold}
+          onRefreshStart={onQuotaRefreshStart}
+          onConfigSaved={onQuotaConfigSaved}
           onSnapshotUpdated={onQuotaSnapshotUpdated}
+          onRefreshFailed={onQuotaRefreshFailed}
         />
       )}
 

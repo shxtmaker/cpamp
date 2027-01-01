@@ -56,15 +56,37 @@ const mocks = vi.hoisted(() => ({
   readBackClaudeConfigAfterSave: vi.fn(),
   extensionsApi: {
     getGroupPolicy: vi.fn(),
+    getRoutingTargets: vi.fn(),
     saveGroupPolicy: vi.fn(),
+    getDirectCpaGroupPolicy: vi.fn(),
+    getDirectCpaRoutingTargets: vi.fn(),
+    saveDirectCpaGroupPolicy: vi.fn(),
   },
   extensionCaps: {
+    runtimeMode: 'full_web' as 'full_web' | 'panel_lite',
     managerServiceAvailable: true,
     managerServiceBase: 'https://panel.example/api/v2/cpamp',
     hasGroupRoutingV1: true,
+    hasGroupBindingGuardV1: true,
     hasKeyHeadersV1: false,
     writable: true,
+    canWriteGroupPolicy: true,
     trialHold: false,
+    serverId: 'srv-1',
+    bootId: 'boot-1',
+    connectionEpoch: 4,
+    connectionEpochStr: '4',
+    response: {
+      status: 'ok',
+      supported: true,
+      writable: true,
+      server_id: 'srv-1',
+      boot_id: 'boot-1',
+      connection_epoch: 4,
+      connection_epoch_str: '4',
+      capabilities: ['group_routing_v1', 'group_binding_guard_v1'],
+      allowed_actions: ['group_write'],
+    },
   },
 }));
 
@@ -178,39 +200,126 @@ import { useClaudeEditDraftStore } from '@/stores/useClaudeEditDraftStore';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const makePolicy = (overrides?: Partial<GroupPolicyResponse>): GroupPolicyResponse => ({
-  status: 'ok',
+const makePolicy = (overrides?: Partial<GroupPolicyResponse>): GroupPolicyResponse => {
+  const appliedRev = overrides?.applied_rev ?? 10;
+  const connectionEpoch = overrides?.connection_epoch ?? 4;
+  return {
+    status: 'ok',
+    server_id: 'srv-1',
+    boot_id: 'boot-1',
+    connection_epoch: connectionEpoch,
+    connection_epoch_str: overrides?.connection_epoch_str ?? String(connectionEpoch),
+    applied_rev: appliedRev,
+    applied_rev_str: overrides?.applied_rev_str ?? String(appliedRev),
+    etag: '"etag-10"',
+    'provider-groups': [
+      {
+        id: 'primary',
+        name: 'Primary',
+        enabled: true,
+        strategy: 'round-robin',
+        'fallback-groups': ['backup'],
+        members: [
+          { kind: 'provider', id: 'p_north', weight: 1, enabled: true },
+          { kind: 'key', id: 'p_north', weight: 1, enabled: true },
+        ],
+      },
+      {
+        id: 'backup',
+        name: 'Backup',
+        enabled: true,
+        strategy: 'round-robin',
+        'fallback-groups': [],
+        members: [{ kind: 'provider', id: 'p_other', weight: 1, enabled: true }],
+      },
+    ],
+    'group-routing': {
+      enabled: true,
+      'max-attempts': 3,
+      'reserve-backup-attempt': true,
+      'allow-group-prefix': true,
+      'default-group': 'primary',
+      'unbound-policy': 'default',
+    },
+    ...overrides,
+  };
+};
+
+const makeTargets = (
+  extraTargets: Array<{
+    target_kind: 'provider' | 'key';
+    target_id: string;
+    static_id: string;
+    provider: string;
+    display_name?: string;
+    binding_rev?: string;
+  }> = []
+) => ({
+  status: 'ok' as const,
   server_id: 'srv-1',
   boot_id: 'boot-1',
+  connection_epoch: 4,
+  connection_epoch_str: '4',
   applied_rev: 10,
-  etag: '"etag-10"',
-  'provider-groups': [
+  targets: [
     {
-      id: 'primary',
-      name: 'Primary',
-      enabled: true,
-      strategy: 'round-robin',
-      'fallback-groups': ['backup'],
-      members: [{ kind: 'provider', id: 'p_north', weight: 1, enabled: true }],
+      target_id: 'p_north',
+      static_id: 'p_north',
+      target_kind: 'provider' as const,
+      provider: 'openai-compatibility',
+      display_name: 'North',
+      binding_rev: 'rev-openai-north',
+      disabled: false,
+      available: true,
     },
     {
-      id: 'backup',
-      name: 'Backup',
-      enabled: true,
-      strategy: 'round-robin',
-      'fallback-groups': [],
-      members: [{ kind: 'provider', id: 'p_other', weight: 1, enabled: true }],
+      target_id: 'p_north',
+      static_id: 'p_north',
+      target_kind: 'key' as const,
+      provider: 'claude',
+      display_name: 'North',
+      binding_rev: 'rev-claude-north',
+      disabled: false,
+      available: true,
     },
+    {
+      target_id: 'p_north',
+      static_id: 'p_north',
+      target_kind: 'key' as const,
+      provider: 'gemini',
+      display_name: 'North',
+      binding_rev: 'rev-gemini-north',
+      disabled: false,
+      available: true,
+    },
+    {
+      target_id: 'p_north',
+      static_id: 'p_north',
+      target_kind: 'key' as const,
+      provider: 'codex',
+      display_name: 'North',
+      binding_rev: 'rev-codex-north',
+      disabled: false,
+      available: true,
+    },
+    {
+      target_id: 'p_north',
+      static_id: 'p_north',
+      target_kind: 'key' as const,
+      provider: 'vertex',
+      display_name: 'North',
+      binding_rev: 'rev-vertex-north',
+      disabled: false,
+      available: true,
+    },
+    ...extraTargets.map((item) => ({
+      display_name: item.display_name ?? item.static_id,
+      binding_rev: item.binding_rev ?? `rev-${item.static_id}`,
+      disabled: false,
+      available: true,
+      ...item,
+    })),
   ],
-  'group-routing': {
-    enabled: true,
-    'max-attempts': 3,
-    'reserve-backup-attempt': true,
-    'allow-group-prefix': true,
-    'default-group': 'primary',
-    'unbound-policy': 'default',
-  },
-  ...overrides,
 });
 
 const flush = async () => {
@@ -271,6 +380,7 @@ describe('F06 providerGroupBinding delta merge & concurrent conflict detection',
         initialPolicy['provider-groups'][1],
       ],
     });
+    mocks.extensionsApi.getRoutingTargets.mockResolvedValue(makeTargets());
     mocks.extensionsApi.getGroupPolicy.mockResolvedValueOnce(freshPolicy);
     mocks.extensionsApi.saveGroupPolicy.mockResolvedValueOnce({
       ...freshPolicy,
@@ -288,6 +398,7 @@ describe('F06 providerGroupBinding delta merge & concurrent conflict detection',
       initialGroupIds: ['primary'],
       selectedGroupIds: ['backup'],
       staticId: 'p_north',
+      expectedBindingRev: 'rev-openai-north',
       providerName: 'North',
     });
 
@@ -296,6 +407,9 @@ describe('F06 providerGroupBinding delta merge & concurrent conflict detection',
       'admin-secret',
       expect.objectContaining({
         etag: '"etag-11-after-step1"',
+        expected_server_id: 'srv-1',
+        expected_boot_id: 'boot-1',
+        expected_connection_epoch: 4,
         expected_applied_rev: 11,
         'provider-groups': [
           expect.objectContaining({
@@ -312,7 +426,8 @@ describe('F06 providerGroupBinding delta merge & concurrent conflict detection',
             ],
           }),
         ],
-      })
+      }),
+      undefined
     );
   });
 
@@ -365,6 +480,7 @@ describe('F06 providerGroupBinding delta merge & concurrent conflict detection',
 
     // 3. Missing strong ETag must be rejected (never drop If-Match)
     const missingEtagPolicy = makePolicy({ etag: '', applied_rev: 11 });
+    mocks.extensionsApi.getRoutingTargets.mockResolvedValueOnce(makeTargets());
     mocks.extensionsApi.getGroupPolicy.mockResolvedValueOnce(missingEtagPolicy);
     await expect(
       commitProviderGroupBindingsWithRebase({
@@ -374,6 +490,7 @@ describe('F06 providerGroupBinding delta merge & concurrent conflict detection',
         initialGroupIds: ['primary'],
         selectedGroupIds: ['backup'],
         staticId: 'p_north',
+        expectedBindingRev: 'rev-openai-north',
       })
     ).rejects.toBeInstanceOf(ProviderGroupBindingConflictError);
     expect(mocks.extensionsApi.saveGroupPolicy).not.toHaveBeenCalled();
@@ -400,7 +517,7 @@ describe('F06 five-page staged provider + group save orchestrator', () => {
   const mountedRenderers: ReactTestRenderer[] = [];
 
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
     vi.stubGlobal('window', { addEventListener: vi.fn(), removeEventListener: vi.fn() });
     useOpenAIEditDraftStore.setState({ drafts: {}, refCounts: {} });
     useClaudeEditDraftStore.setState({ drafts: {}, refCounts: {} });
@@ -414,12 +531,30 @@ describe('F06 five-page staged provider + group save orchestrator', () => {
     mocks.activeOutletMode = 'openai';
     mocks.outletContext.current = null;
     mocks.extensionCaps = {
+      runtimeMode: 'full_web',
       managerServiceAvailable: true,
       managerServiceBase: 'https://panel.example/api/v2/cpamp',
       hasGroupRoutingV1: true,
+      hasGroupBindingGuardV1: true,
       hasKeyHeadersV1: false,
       writable: true,
+      canWriteGroupPolicy: true,
       trialHold: false,
+      serverId: 'srv-1',
+      bootId: 'boot-1',
+      connectionEpoch: 4,
+      connectionEpochStr: '4',
+      response: {
+        status: 'ok',
+        supported: true,
+        writable: true,
+        server_id: 'srv-1',
+        boot_id: 'boot-1',
+        connection_epoch: 4,
+        connection_epoch_str: '4',
+        capabilities: ['group_routing_v1', 'group_binding_guard_v1'],
+        allowed_actions: ['group_write'],
+      },
     };
 
     const existingOpenAI: OpenAIProviderConfig = {
@@ -481,6 +616,7 @@ describe('F06 five-page staged provider + group save orchestrator', () => {
       if (section === 'vertex-api-key') return mocks.config.vertexApiKeys;
       return mocks.config.openaiCompatibility;
     });
+    mocks.extensionsApi.getRoutingTargets.mockResolvedValue(makeTargets());
     mocks.extensionsApi.getGroupPolicy.mockResolvedValue(makePolicy());
     mocks.extensionsApi.saveGroupPolicy.mockResolvedValue(
       makePolicy({ etag: '"etag-saved"', applied_rev: 12 })
@@ -538,6 +674,22 @@ describe('F06 five-page staged provider + group save orchestrator', () => {
     mocks.providersApi.getOpenAIProviders.mockImplementation(async () =>
       createdPayload ? [createdPayload] : []
     );
+    mocks.extensionsApi.getRoutingTargets.mockImplementation(async () =>
+      makeTargets(
+        createdPayload?.id
+          ? [
+              {
+                target_kind: 'provider',
+                target_id: createdPayload.id,
+                static_id: createdPayload.id,
+                provider: 'openai-compatibility',
+                display_name: createdPayload.name,
+                binding_rev: 'rev-newnorth-1',
+              },
+            ]
+          : []
+      )
+    );
 
     const renderer = await mount(createElement(AiProvidersOpenAIEditLayout));
 
@@ -575,11 +727,15 @@ describe('F06 five-page staged provider + group save orchestrator', () => {
       'admin-secret',
       expect.objectContaining({
         etag: '"etag-after-create"',
+        expected_server_id: 'srv-1',
+        expected_boot_id: 'boot-1',
+        expected_connection_epoch: 4,
         expected_applied_rev: 11,
         provider_bindings: [
           expect.objectContaining({
             kind: 'provider',
             static_id: createdPayload!.id,
+            expected_binding_rev: 'rev-newnorth-1',
             name: 'NewNorth',
           }),
         ],
@@ -589,7 +745,8 @@ describe('F06 five-page staged provider + group save orchestrator', () => {
             members: [expect.objectContaining({ kind: 'provider', id: createdPayload!.id })],
           }),
         ]),
-      })
+      }),
+      expect.any(AbortSignal)
     );
     expect(mocks.navigate).toHaveBeenCalledWith('/ai-providers', { replace: true });
   });
@@ -629,9 +786,15 @@ describe('F06 five-page staged provider + group save orchestrator', () => {
       'admin-secret',
       expect.objectContaining({
         etag: '"etag-11-url-changed"',
+        expected_server_id: 'srv-1',
+        expected_boot_id: 'boot-1',
+        expected_connection_epoch: 4,
         expected_applied_rev: 11,
         'provider-groups': [
-          expect.objectContaining({ id: 'primary', members: [] }),
+          expect.objectContaining({
+            id: 'primary',
+            members: [{ kind: 'key', id: 'p_north', weight: 1, enabled: true }],
+          }),
           expect.objectContaining({
             id: 'backup',
             members: [
@@ -640,7 +803,8 @@ describe('F06 five-page staged provider + group save orchestrator', () => {
             ],
           }),
         ],
-      })
+      }),
+      expect.any(AbortSignal)
     );
   });
 
@@ -665,8 +829,12 @@ describe('F06 five-page staged provider + group save orchestrator', () => {
       'admin-secret',
       expect.objectContaining({
         etag: '"etag-10"',
+        expected_server_id: 'srv-1',
+        expected_boot_id: 'boot-1',
+        expected_connection_epoch: 4,
         expected_applied_rev: 10,
-      })
+      }),
+      expect.any(AbortSignal)
     );
     expect(mocks.navigate).toHaveBeenCalledWith('/ai-providers', { replace: true });
   });
@@ -756,7 +924,8 @@ describe('F06 five-page staged provider + group save orchestrator', () => {
       expect.objectContaining({
         etag: '"etag-12-concurrent"',
         expected_applied_rev: 12,
-      })
+      }),
+      expect.any(AbortSignal)
     );
     expect(mocks.navigate).toHaveBeenCalledWith('/ai-providers', { replace: true });
   });
@@ -779,6 +948,7 @@ describe('F06 five-page staged provider + group save orchestrator', () => {
     mocks.extensionsApi.getGroupPolicy
       .mockResolvedValueOnce(emptyGroupsPolicy('"etag-10"', 10))
       .mockResolvedValueOnce(emptyGroupsPolicy('"etag-11"', 11))
+      .mockResolvedValueOnce(emptyGroupsPolicy('"etag-11"', 11))
       .mockResolvedValueOnce(emptyGroupsPolicy('"etag-12"', 12));
 
     let createdPayload: OpenAIProviderConfig | undefined;
@@ -787,6 +957,22 @@ describe('F06 five-page staged provider + group save orchestrator', () => {
     });
     mocks.providersApi.getOpenAIProviders.mockImplementation(async () =>
       createdPayload ? [createdPayload] : []
+    );
+    mocks.extensionsApi.getRoutingTargets.mockImplementation(async () =>
+      makeTargets(
+        createdPayload?.id
+          ? [
+              {
+                target_kind: 'provider',
+                target_id: createdPayload.id,
+                static_id: createdPayload.id,
+                provider: 'openai-compatibility',
+                display_name: createdPayload.name,
+                binding_rev: 'rev-retrysite-1',
+              },
+            ]
+          : []
+      )
     );
 
     mocks.extensionsApi.saveGroupPolicy
@@ -844,10 +1030,12 @@ describe('F06 five-page staged provider + group save orchestrator', () => {
           expect.objectContaining({
             kind: 'provider',
             static_id: createdPayload!.id,
+            expected_binding_rev: 'rev-retrysite-1',
             name: 'RetrySite',
           }),
         ],
-      })
+      }),
+      expect.any(AbortSignal)
     );
     expect(mocks.navigate).toHaveBeenCalledWith('/ai-providers', { replace: true });
   });
@@ -987,7 +1175,17 @@ describe('F06 five-page staged provider + group save orchestrator', () => {
       expect(mocks.extensionsApi.saveGroupPolicy).toHaveBeenCalledWith(
         'https://panel.example/api/v2/cpamp',
         'admin-secret',
-        expect.objectContaining({ etag: '"etag-10"', expected_applied_rev: 10 })
+        expect.objectContaining({
+          etag: '"etag-10"',
+          expected_applied_rev: 10,
+          provider_bindings: [
+            expect.objectContaining({
+              kind: 'key',
+              static_id: 'p_north',
+            }),
+          ],
+        }),
+        expect.any(AbortSignal)
       );
 
       await act(async () => {
@@ -999,8 +1197,10 @@ describe('F06 five-page staged provider + group save orchestrator', () => {
       vi.clearAllMocks();
       useClaudeEditDraftStore.setState({ drafts: {}, refCounts: {} });
       setupMode?.();
+      mocks.extensionsApi.getRoutingTargets.mockResolvedValue(makeTargets());
       mocks.extensionsApi.getGroupPolicy
         .mockResolvedValueOnce(makePolicy({ etag: '"etag-20"', applied_rev: 20 }))
+        .mockResolvedValueOnce(makePolicy({ etag: '"etag-21-fresh"', applied_rev: 21 }))
         .mockResolvedValueOnce(makePolicy({ etag: '"etag-21-fresh"', applied_rev: 21 }))
         .mockResolvedValueOnce(makePolicy({ etag: '"etag-22-retry"', applied_rev: 22 }));
       mocks.extensionsApi.saveGroupPolicy
@@ -1024,7 +1224,17 @@ describe('F06 five-page staged provider + group save orchestrator', () => {
       expect(mocks.extensionsApi.saveGroupPolicy).toHaveBeenCalledWith(
         'https://panel.example/api/v2/cpamp',
         'admin-secret',
-        expect.objectContaining({ etag: '"etag-21-fresh"', expected_applied_rev: 21 })
+        expect.objectContaining({
+          etag: '"etag-21-fresh"',
+          expected_applied_rev: 21,
+          provider_bindings: [
+            expect.objectContaining({
+              kind: 'key',
+              static_id: 'p_north',
+            }),
+          ],
+        }),
+        expect.any(AbortSignal)
       );
       expect(mocks.navigate).not.toHaveBeenCalled();
       expect(findGroupCheckbox(rendererB.root, 'Backup').props.checked).toBe(true);
@@ -1045,7 +1255,8 @@ describe('F06 five-page staged provider + group save orchestrator', () => {
       expect(mocks.extensionsApi.saveGroupPolicy).toHaveBeenLastCalledWith(
         'https://panel.example/api/v2/cpamp',
         'admin-secret',
-        expect.objectContaining({ etag: '"etag-22-retry"', expected_applied_rev: 22 })
+        expect.objectContaining({ etag: '"etag-22-retry"', expected_applied_rev: 22 }),
+        expect.any(AbortSignal)
       );
       expect(mocks.navigate).toHaveBeenCalledWith('/ai-providers', { replace: true });
     }

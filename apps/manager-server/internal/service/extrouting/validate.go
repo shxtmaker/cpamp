@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"sort"
 	"strings"
 
@@ -36,34 +37,327 @@ type ValidationResult struct {
 }
 
 type targetCatalog struct {
-	known          bool
-	byKindAndKey   map[string]cpaext.RoutingTargetDTO
-	byTargetID     map[string]cpaext.RoutingTargetDTO
-	pendingBinding map[string]cpaext.ProviderBindingUpsertDTO
+	known             bool
+	targets           []cpaext.RoutingTargetDTO
+	byKindAndKey      map[string][]int
+	byTargetID        map[string]int
+	pendingBinding    map[string]cpaext.ProviderBindingUpsertDTO
+	resolvedBinding   map[string]PreviewResolvedBinding
+	resolvedTargetIdx map[string]int
 }
 
-func buildTargetCatalog(targets []cpaext.RoutingTargetDTO, known bool, bindings []cpaext.ProviderBindingUpsertDTO) targetCatalog {
+func buildTargetCatalog(
+	targets []cpaext.RoutingTargetDTO,
+	known bool,
+	bindings []cpaext.ProviderBindingUpsertDTO,
+	resolved []PreviewResolvedBinding,
+) targetCatalog {
 	cat := targetCatalog{
-		known:          known,
-		byKindAndKey:   make(map[string]cpaext.RoutingTargetDTO, len(targets)*2),
-		byTargetID:     make(map[string]cpaext.RoutingTargetDTO, len(targets)),
-		pendingBinding: make(map[string]cpaext.ProviderBindingUpsertDTO, len(bindings)),
+		known:             known,
+		targets:           targets,
+		byKindAndKey:      make(map[string][]int, len(targets)*2),
+		byTargetID:        make(map[string]int, len(targets)),
+		pendingBinding:    make(map[string]cpaext.ProviderBindingUpsertDTO, len(bindings)),
+		resolvedBinding:   make(map[string]PreviewResolvedBinding, len(resolved)),
+		resolvedTargetIdx: make(map[string]int, len(resolved)),
 	}
-	for _, t := range targets {
-		cat.byTargetID[t.TargetID] = t
-		cat.byKindAndKey[memberLookupKey(t.TargetKind, t.TargetID)] = t
+	appendUniqueIdx := func(key string, idx int) {
+		for _, existing := range cat.byKindAndKey[key] {
+			if existing == idx {
+				return
+			}
+		}
+		cat.byKindAndKey[key] = append(cat.byKindAndKey[key], idx)
+	}
+	for i, t := range targets {
+		cat.byTargetID[t.TargetKind+"\x00"+t.TargetID] = i
+		appendUniqueIdx(memberLookupKey(t.TargetKind, t.TargetID), i)
 		if t.StaticID != "" {
-			cat.byKindAndKey[memberLookupKey(t.TargetKind, t.StaticID)] = t
+			appendUniqueIdx(memberLookupKey(t.TargetKind, t.StaticID), i)
+		}
+		if t.AuthIndex != "" && (t.TargetKind == targetKindAuth || t.TargetKind == targetKindKey) {
+			appendUniqueIdx(memberLookupKey(t.TargetKind, t.AuthIndex), i)
 		}
 	}
 	for _, b := range bindings {
-		kind := strings.TrimSpace(b.Kind)
+		kind := strings.ToLower(strings.TrimSpace(b.Kind))
 		id := strings.TrimSpace(b.StaticID)
 		if kind != "" && id != "" {
 			cat.pendingBinding[memberLookupKey(kind, id)] = b
 		}
 	}
+	for _, rb := range resolved {
+		mk := memberLookupKey(rb.Kind, rb.StaticID)
+		cat.resolvedBinding[mk] = rb
+		if idx, ok := cat.byTargetID[rb.Kind+"\x00"+rb.TargetID]; ok {
+			cat.resolvedTargetIdx[mk] = idx
+		}
+	}
 	return cat
+}
+
+func isValidBindingKind(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case targetKindProvider, targetKindKey:
+		return true
+	default:
+		return false
+	}
+}
+
+// ResolveAndVerifyProviderBindings strictly resolves every provider_bindings
+// element against live CPA targets without name fallback, enforcing unique
+// target resolution, valid kind (provider|key), and expected_binding_rev.
+func ResolveAndVerifyProviderBindings(
+	bindings []cpaext.ProviderBindingUpsertDTO,
+	targets []cpaext.RoutingTargetDTO,
+	requireExpectedRev bool,
+) ([]PreviewResolvedBinding, *ServiceError) {
+	if len(bindings) == 0 {
+		return nil, nil
+	}
+
+	providerByTargetID := make(map[string]cpaext.RoutingTargetDTO)
+	for _, t := range targets {
+		if strings.ToLower(strings.TrimSpace(t.TargetKind)) == targetKindProvider {
+			providerByTargetID[t.TargetID] = t
+			if t.StaticID != "" {
+				providerByTargetID[t.StaticID] = t
+			}
+		}
+	}
+
+	seenBindingKey := make(map[string]int, len(bindings))
+	seenResolvedIdx := make(map[int]int, len(bindings))
+	resolved := make([]PreviewResolvedBinding, 0, len(bindings))
+
+	for idx, b := range bindings {
+		kind := strings.ToLower(strings.TrimSpace(b.Kind))
+		if !isValidBindingKind(kind) {
+			return nil, newServiceError(
+				ErrValidationFailed,
+				http.StatusUnprocessableEntity,
+				"invalid_provider_binding",
+				fmt.Sprintf("provider_bindings[%d].kind must be %q or %q, got %q", idx, targetKindProvider, targetKindKey, b.Kind),
+			)
+		}
+		staticID := strings.TrimSpace(b.StaticID)
+		if !isValidMemberID(staticID) {
+			return nil, newServiceError(
+				ErrValidationFailed,
+				http.StatusUnprocessableEntity,
+				"invalid_provider_binding",
+				fmt.Sprintf("provider_bindings[%d].static_id %q is invalid", idx, b.StaticID),
+			)
+		}
+		bk := memberLookupKey(kind, staticID)
+		if prevIdx, dup := seenBindingKey[bk]; dup {
+			return nil, newServiceError(
+				ErrAmbiguousTarget,
+				http.StatusConflict,
+				"ambiguous_target",
+				fmt.Sprintf("provider_bindings[%d]: duplicate binding (%s, %s) already declared at provider_bindings[%d]", idx, kind, staticID, prevIdx),
+			)
+		}
+		seenBindingKey[bk] = idx
+
+		expectedRev := strings.TrimSpace(b.ExpectedBindingRev)
+		if requireExpectedRev && expectedRev == "" {
+			field := fmt.Sprintf("provider_bindings[%d].expected_binding_rev", idx)
+			return nil, &ServiceError{
+				Cause:                ErrClientPreconditionRequired,
+				HTTPStatus:           http.StatusPreconditionRequired,
+				Code:                 "client_precondition_required",
+				Message:              fmt.Sprintf("missing required precondition %s; refresh and retry", field),
+				RefreshRequired:      true,
+				MissingPreconditions: []string{field},
+			}
+		}
+		if expectedRev != "" && strings.EqualFold(expectedRev, "default") {
+			return nil, newServiceError(
+				ErrBindingRevMismatch,
+				http.StatusConflict,
+				"binding_rev_mismatch",
+				fmt.Sprintf("provider_bindings[%d]: expected_binding_rev %q is not valid", idx, expectedRev),
+			)
+		}
+
+		name := strings.TrimSpace(b.Name)
+		authIdx := strings.TrimSpace(b.AuthIndex)
+		matchedIdx := -1
+
+		switch kind {
+		case targetKindProvider:
+			var idMatches []int
+			for ti, t := range targets {
+				if strings.ToLower(strings.TrimSpace(t.TargetKind)) != targetKindProvider {
+					continue
+				}
+				if (t.StaticID != "" && t.StaticID == staticID) || t.TargetID == staticID {
+					idMatches = append(idMatches, ti)
+				}
+			}
+			if len(idMatches) > 1 {
+				return nil, newServiceError(
+					ErrAmbiguousTarget,
+					http.StatusConflict,
+					"ambiguous_target",
+					fmt.Sprintf("provider_bindings[%d]: ambiguous provider static_id %q matches %d targets", idx, staticID, len(idMatches)),
+				)
+			}
+			if len(idMatches) == 0 {
+				return nil, newServiceError(
+					ErrBindingRevMismatch,
+					http.StatusConflict,
+					"binding_rev_mismatch",
+					fmt.Sprintf("provider_bindings[%d]: strict provider binding requires an existing unique static_id %q (name fallback disabled)", idx, staticID),
+				)
+			}
+			matchedIdx = idMatches[0]
+			matched := targets[matchedIdx]
+			if matched.StaticID != "" && matched.StaticID != staticID {
+				return nil, newServiceError(
+					ErrBindingRevMismatch,
+					http.StatusConflict,
+					"binding_rev_mismatch",
+					fmt.Sprintf("provider_bindings[%d]: matched provider is already bound to static_id %q", idx, matched.StaticID),
+				)
+			}
+			if name != "" && matched.DisplayName != "" && !strings.EqualFold(name, strings.TrimSpace(matched.DisplayName)) {
+				return nil, newServiceError(
+					ErrBindingRevMismatch,
+					http.StatusConflict,
+					"binding_rev_mismatch",
+					fmt.Sprintf("provider_bindings[%d]: static_id %q belongs to provider %q, conflicting with name %q", idx, staticID, matched.DisplayName, name),
+				)
+			}
+
+		case targetKindKey:
+			var idMatches []int
+			var authIdxMatches []int
+			for ti, t := range targets {
+				if strings.ToLower(strings.TrimSpace(t.TargetKind)) != targetKindKey {
+					continue
+				}
+				if (t.StaticID != "" && t.StaticID == staticID) || t.TargetID == staticID {
+					idMatches = append(idMatches, ti)
+				}
+				if authIdx != "" && t.AuthIndex != "" && t.AuthIndex == authIdx {
+					authIdxMatches = append(authIdxMatches, ti)
+				}
+			}
+			if len(idMatches) > 1 {
+				return nil, newServiceError(
+					ErrAmbiguousTarget,
+					http.StatusConflict,
+					"ambiguous_target",
+					fmt.Sprintf("provider_bindings[%d]: ambiguous key static_id %q matches %d targets", idx, staticID, len(idMatches)),
+				)
+			}
+			if len(authIdxMatches) > 1 {
+				return nil, newServiceError(
+					ErrAmbiguousTarget,
+					http.StatusConflict,
+					"ambiguous_target",
+					fmt.Sprintf("provider_bindings[%d]: ambiguous key auth_index %q matches %d targets", idx, authIdx, len(authIdxMatches)),
+				)
+			}
+			if authIdx != "" && len(authIdxMatches) == 0 {
+				return nil, newServiceError(
+					ErrBindingRevMismatch,
+					http.StatusConflict,
+					"binding_rev_mismatch",
+					fmt.Sprintf("provider_bindings[%d]: key auth_index %q not found in live target catalog", idx, authIdx),
+				)
+			}
+			exactSet := make(map[int]struct{}, len(idMatches)+len(authIdxMatches))
+			exactList := make([]int, 0, len(idMatches)+len(authIdxMatches))
+			for _, ti := range append(append([]int(nil), idMatches...), authIdxMatches...) {
+				if _, seen := exactSet[ti]; !seen {
+					exactSet[ti] = struct{}{}
+					exactList = append(exactList, ti)
+				}
+			}
+			if len(exactList) > 1 {
+				return nil, newServiceError(
+					ErrAmbiguousTarget,
+					http.StatusConflict,
+					"ambiguous_target",
+					fmt.Sprintf("provider_bindings[%d]: conflicting static_id %q and auth_index %q point to distinct key targets", idx, staticID, authIdx),
+				)
+			}
+			if len(exactList) == 0 {
+				return nil, newServiceError(
+					ErrBindingRevMismatch,
+					http.StatusConflict,
+					"binding_rev_mismatch",
+					fmt.Sprintf("provider_bindings[%d]: strict key binding requires exact static_id or auth_index match (name fallback disabled)", idx),
+				)
+			}
+			matchedIdx = exactList[0]
+			matched := targets[matchedIdx]
+			if matched.StaticID != "" && matched.StaticID != staticID {
+				return nil, newServiceError(
+					ErrBindingRevMismatch,
+					http.StatusConflict,
+					"binding_rev_mismatch",
+					fmt.Sprintf("provider_bindings[%d]: matched key is already bound to static_id %q, conflicting with %q", idx, matched.StaticID, staticID),
+				)
+			}
+			if name != "" && matched.ParentTargetID != "" {
+				if parent, ok := providerByTargetID[matched.ParentTargetID]; ok && parent.DisplayName != "" && !strings.EqualFold(name, strings.TrimSpace(parent.DisplayName)) {
+					return nil, newServiceError(
+						ErrBindingRevMismatch,
+						http.StatusConflict,
+						"binding_rev_mismatch",
+						fmt.Sprintf("provider_bindings[%d]: matched key belongs to provider %q, conflicting with name %q", idx, parent.DisplayName, name),
+					)
+				}
+			}
+		}
+
+		if prevIdx, dupTarget := seenResolvedIdx[matchedIdx]; dupTarget {
+			return nil, newServiceError(
+				ErrAmbiguousTarget,
+				http.StatusConflict,
+				"ambiguous_target",
+				fmt.Sprintf("provider_bindings[%d]: resolves to the same underlying target %q as provider_bindings[%d]", idx, targets[matchedIdx].TargetID, prevIdx),
+			)
+		}
+		seenResolvedIdx[matchedIdx] = idx
+
+		matched := targets[matchedIdx]
+		actualRev := strings.TrimSpace(matched.BindingRev)
+		if expectedRev != "" && (actualRev == "" || actualRev != expectedRev) {
+			return nil, &ServiceError{
+				Cause:             ErrBindingRevMismatch,
+				HTTPStatus:        http.StatusConflict,
+				Code:              "binding_rev_mismatch",
+				Message:           fmt.Sprintf("provider_bindings[%d]: expected_binding_rev does not match current binding_rev", idx),
+				CurrentBindingRev: actualRev,
+			}
+		}
+
+		resolved = append(resolved, PreviewResolvedBinding{
+			Kind:       kind,
+			StaticID:   staticID,
+			TargetID:   matched.TargetID,
+			BindingRev: actualRev,
+			AuthIndex:  authIdx,
+			Name:       name,
+		})
+	}
+
+	sort.Slice(resolved, func(i, j int) bool {
+		if resolved[i].Kind != resolved[j].Kind {
+			return resolved[i].Kind < resolved[j].Kind
+		}
+		if resolved[i].StaticID != resolved[j].StaticID {
+			return resolved[i].StaticID < resolved[j].StaticID
+		}
+		return resolved[i].TargetID < resolved[j].TargetID
+	})
+	return resolved, nil
 }
 
 func memberLookupKey(kind, id string) string {
@@ -84,6 +378,37 @@ func ValidateAndAnalyze(
 	sampleModel string,
 	sampleClientID string,
 ) ValidationResult {
+	return validateAndAnalyzeInternal(current, groups, routing, targets, targetsKnown, bindings, nil, sampleModel, sampleClientID)
+}
+
+// ValidateAndAnalyzeWithResolvedBindings performs full static validation using
+// already-verified unique provider_bindings resolutions (never trusting unbound
+// pending IDs without a verified live target).
+func ValidateAndAnalyzeWithResolvedBindings(
+	current *cpaext.GroupPolicyDTO,
+	groups []cpaext.ProviderGroupDTO,
+	routing cpaext.GroupRoutingDTO,
+	targets []cpaext.RoutingTargetDTO,
+	targetsKnown bool,
+	bindings []cpaext.ProviderBindingUpsertDTO,
+	resolved []PreviewResolvedBinding,
+	sampleModel string,
+	sampleClientID string,
+) ValidationResult {
+	return validateAndAnalyzeInternal(current, groups, routing, targets, targetsKnown, bindings, resolved, sampleModel, sampleClientID)
+}
+
+func validateAndAnalyzeInternal(
+	current *cpaext.GroupPolicyDTO,
+	groups []cpaext.ProviderGroupDTO,
+	routing cpaext.GroupRoutingDTO,
+	targets []cpaext.RoutingTargetDTO,
+	targetsKnown bool,
+	bindings []cpaext.ProviderBindingUpsertDTO,
+	resolvedBindings []PreviewResolvedBinding,
+	sampleModel string,
+	sampleClientID string,
+) ValidationResult {
 	res := ValidationResult{
 		Errors:   []string{},
 		Warnings: []string{},
@@ -98,10 +423,10 @@ func ValidateAndAnalyze(
 	// Validate optional single-transaction provider_bindings.
 	seenBindings := make(map[string]struct{}, len(bindings))
 	for idx, b := range bindings {
-		kind := strings.TrimSpace(b.Kind)
+		kind := strings.ToLower(strings.TrimSpace(b.Kind))
 		staticID := strings.TrimSpace(b.StaticID)
-		if !isValidTargetKind(kind) {
-			addErr("provider_bindings[%d]: unsupported target kind %q", idx, b.Kind)
+		if !isValidBindingKind(kind) {
+			addErr("provider_bindings[%d]: unsupported binding target kind %q (expected provider or key)", idx, b.Kind)
 			continue
 		}
 		if !isValidMemberID(staticID) {
@@ -116,7 +441,8 @@ func ValidateAndAnalyze(
 		seenBindings[bk] = struct{}{}
 	}
 
-	catalog := buildTargetCatalog(targets, targetsKnown, bindings)
+	useStrictResolved := resolvedBindings != nil
+	catalog := buildTargetCatalog(targets, targetsKnown, bindings, resolvedBindings)
 
 	// 1. Validate group IDs, duplicates, strategies, and members.
 	groupByID := make(map[string]cpaext.ProviderGroupDTO, len(groups))
@@ -171,7 +497,11 @@ func ValidateAndAnalyze(
 			}
 
 			if catalog.known {
-				if target, ok := catalog.byKindAndKey[mk]; ok {
+				matchedIdxs := catalog.byKindAndKey[mk]
+				if len(matchedIdxs) > 1 {
+					addErr("group %q: ambiguous member reference %s:%s matches %d targets", id, m.Kind, m.ID, len(matchedIdxs))
+				} else if len(matchedIdxs) == 1 {
+					target := catalog.targets[matchedIdxs[0]]
 					if prevRef, dupUnderlying := resolvedTargetIDs[target.TargetID]; dupUnderlying {
 						addErr("group %q: member %s:%s resolves to the same underlying target %q as %s", id, m.Kind, m.ID, target.TargetID, prevRef)
 					} else {
@@ -185,9 +515,28 @@ func ValidateAndAnalyze(
 					if memberEnabled && !target.Disabled && target.Available {
 						availableMembers++
 					}
-				} else if _, pending := catalog.pendingBinding[mk]; pending {
-					if memberEnabled {
+				} else if targetIdx, ok := catalog.resolvedTargetIdx[mk]; ok {
+					target := catalog.targets[targetIdx]
+					if prevRef, dupUnderlying := resolvedTargetIDs[target.TargetID]; dupUnderlying {
+						addErr("group %q: member %s:%s resolves to the same underlying target %q as %s", id, m.Kind, m.ID, target.TargetID, prevRef)
+					} else {
+						resolvedTargetIDs[target.TargetID] = m.Kind + ":" + m.ID
+					}
+					if target.TargetKind == targetKindProvider {
+						providerTargetIDs[target.TargetID] = struct{}{}
+					} else if target.TargetKind == targetKindKey {
+						keyTargets = append(keyTargets, target)
+					}
+					if memberEnabled && !target.Disabled && target.Available {
 						availableMembers++
+					}
+				} else if !useStrictResolved {
+					if _, pending := catalog.pendingBinding[mk]; pending {
+						if memberEnabled {
+							availableMembers++
+						}
+					} else {
+						addErr("group %q: dangling member reference %s:%s", id, m.Kind, m.ID)
 					}
 				} else {
 					addErr("group %q: dangling member reference %s:%s", id, m.Kind, m.ID)
@@ -822,6 +1171,211 @@ func CanonicalPolicyDigest(groups []cpaext.ProviderGroupDTO, routing cpaext.Grou
 		GroupRouting:   normRouting,
 	}
 	raw, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// ComputeNormalizedMemberDiff computes deterministic per-group added and removed
+// members annotated with their live target binding_rev.
+func ComputeNormalizedMemberDiff(
+	current *cpaext.GroupPolicyDTO,
+	nextGroups []cpaext.ProviderGroupDTO,
+	targets []cpaext.RoutingTargetDTO,
+	resolvedBindings []PreviewResolvedBinding,
+) []PreviewGroupMemberDiff {
+	catalog := buildTargetCatalog(targets, true, nil, resolvedBindings)
+	lookupRev := func(kind, id string) string {
+		mk := memberLookupKey(kind, id)
+		if idxs := catalog.byKindAndKey[mk]; len(idxs) == 1 {
+			return strings.TrimSpace(catalog.targets[idxs[0]].BindingRev)
+		}
+		if rb, ok := catalog.resolvedBinding[mk]; ok {
+			return strings.TrimSpace(rb.BindingRev)
+		}
+		return ""
+	}
+
+	curByGroup := make(map[string]map[string]PreviewMemberRef)
+	if current != nil {
+		for _, g := range current.ProviderGroups {
+			mset := make(map[string]PreviewMemberRef, len(g.Members))
+			for _, m := range g.Members {
+				kind := strings.ToLower(strings.TrimSpace(m.Kind))
+				id := strings.TrimSpace(m.ID)
+				mk := memberLookupKey(kind, id)
+				mset[mk] = PreviewMemberRef{Kind: kind, ID: id, BindingRev: lookupRev(kind, id)}
+			}
+			curByGroup[g.ID] = mset
+		}
+	}
+
+	nextByGroup := make(map[string]map[string]PreviewMemberRef, len(nextGroups))
+	for _, g := range nextGroups {
+		mset := make(map[string]PreviewMemberRef, len(g.Members))
+		for _, m := range g.Members {
+			kind := strings.ToLower(strings.TrimSpace(m.Kind))
+			id := strings.TrimSpace(m.ID)
+			mk := memberLookupKey(kind, id)
+			mset[mk] = PreviewMemberRef{Kind: kind, ID: id, BindingRev: lookupRev(kind, id)}
+		}
+		nextByGroup[g.ID] = mset
+	}
+
+	groupIDs := make([]string, 0, len(curByGroup)+len(nextByGroup))
+	seenGroup := make(map[string]struct{}, len(curByGroup)+len(nextByGroup))
+	for id := range curByGroup {
+		seenGroup[id] = struct{}{}
+		groupIDs = append(groupIDs, id)
+	}
+	for id := range nextByGroup {
+		if _, ok := seenGroup[id]; !ok {
+			seenGroup[id] = struct{}{}
+			groupIDs = append(groupIDs, id)
+		}
+	}
+	sort.Strings(groupIDs)
+
+	sortMembers := func(items []PreviewMemberRef) {
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].Kind != items[j].Kind {
+				return items[i].Kind < items[j].Kind
+			}
+			return items[i].ID < items[j].ID
+		})
+	}
+
+	diffs := make([]PreviewGroupMemberDiff, 0)
+	for _, gid := range groupIDs {
+		curSet := curByGroup[gid]
+		nextSet := nextByGroup[gid]
+		var added, removed []PreviewMemberRef
+		for mk, ref := range nextSet {
+			if _, existed := curSet[mk]; !existed {
+				added = append(added, ref)
+			}
+		}
+		for mk, ref := range curSet {
+			if _, exists := nextSet[mk]; !exists {
+				removed = append(removed, ref)
+			}
+		}
+		if len(added) == 0 && len(removed) == 0 {
+			continue
+		}
+		sortMembers(added)
+		sortMembers(removed)
+		diffs = append(diffs, PreviewGroupMemberDiff{
+			GroupID: gid,
+			Added:   added,
+			Removed: removed,
+		})
+	}
+	return diffs
+}
+
+type referencedTargetRev struct {
+	Kind       string `json:"kind"`
+	ID         string `json:"id"`
+	TargetID   string `json:"target_id"`
+	BindingRev string `json:"binding_rev"`
+}
+
+func collectReferencedTargetRevs(
+	groups []cpaext.ProviderGroupDTO,
+	targets []cpaext.RoutingTargetDTO,
+	resolvedBindings []PreviewResolvedBinding,
+) []referencedTargetRev {
+	catalog := buildTargetCatalog(targets, true, nil, resolvedBindings)
+	seen := make(map[string]referencedTargetRev)
+	for _, g := range groups {
+		for _, m := range g.Members {
+			kind := strings.ToLower(strings.TrimSpace(m.Kind))
+			id := strings.TrimSpace(m.ID)
+			mk := memberLookupKey(kind, id)
+			if _, exists := seen[mk]; exists {
+				continue
+			}
+			if idxs := catalog.byKindAndKey[mk]; len(idxs) == 1 {
+				t := catalog.targets[idxs[0]]
+				seen[mk] = referencedTargetRev{
+					Kind:       kind,
+					ID:         id,
+					TargetID:   t.TargetID,
+					BindingRev: strings.TrimSpace(t.BindingRev),
+				}
+			} else if rb, ok := catalog.resolvedBinding[mk]; ok {
+				seen[mk] = referencedTargetRev{
+					Kind:       kind,
+					ID:         id,
+					TargetID:   rb.TargetID,
+					BindingRev: strings.TrimSpace(rb.BindingRev),
+				}
+			}
+		}
+	}
+	out := make([]referencedTargetRev, 0, len(seen))
+	for _, item := range seen {
+		out = append(out, item)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Kind != out[j].Kind {
+			return out[i].Kind < out[j].Kind
+		}
+		if out[i].ID != out[j].ID {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].TargetID < out[j].TargetID
+	})
+	return out
+}
+
+// CanonicalPreviewDigest computes a deterministic SHA-256 hex digest binding
+// the policy document, resolved provider_bindings, live target binding_revs,
+// normalized member diff, and base policy revision/ETag to prevent post-preview
+// target or binding swaps.
+func CanonicalPreviewDigest(
+	groups []cpaext.ProviderGroupDTO,
+	routing cpaext.GroupRoutingDTO,
+	resolvedBindings []PreviewResolvedBinding,
+	memberDiff []PreviewGroupMemberDiff,
+	targets []cpaext.RoutingTargetDTO,
+	baseAppliedRev uint64,
+	baseETag string,
+) (string, error) {
+	policyDigest, err := CanonicalPolicyDigest(groups, routing)
+	if err != nil {
+		return "", err
+	}
+	bindingsCopy := append([]PreviewResolvedBinding(nil), resolvedBindings...)
+	sort.Slice(bindingsCopy, func(i, j int) bool {
+		if bindingsCopy[i].Kind != bindingsCopy[j].Kind {
+			return bindingsCopy[i].Kind < bindingsCopy[j].Kind
+		}
+		if bindingsCopy[i].StaticID != bindingsCopy[j].StaticID {
+			return bindingsCopy[i].StaticID < bindingsCopy[j].StaticID
+		}
+		return bindingsCopy[i].TargetID < bindingsCopy[j].TargetID
+	})
+	targetRevs := collectReferencedTargetRevs(groups, targets, bindingsCopy)
+	envelope := struct {
+		PolicyDigest   string                   `json:"policy_digest"`
+		Bindings       []PreviewResolvedBinding `json:"bindings"`
+		TargetRevs     []referencedTargetRev    `json:"target_revs"`
+		MemberDiff     []PreviewGroupMemberDiff `json:"member_diff"`
+		BaseAppliedRev uint64                   `json:"base_applied_rev"`
+		BaseETag       string                   `json:"base_etag"`
+	}{
+		PolicyDigest:   policyDigest,
+		Bindings:       bindingsCopy,
+		TargetRevs:     targetRevs,
+		MemberDiff:     memberDiff,
+		BaseAppliedRev: baseAppliedRev,
+		BaseETag:       strings.Trim(strings.TrimSpace(baseETag), `"`),
+	}
+	raw, err := json.Marshal(envelope)
 	if err != nil {
 		return "", err
 	}

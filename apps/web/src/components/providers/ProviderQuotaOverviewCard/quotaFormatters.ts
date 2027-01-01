@@ -354,7 +354,32 @@ export function resolveLeaseBadgeInfo(
   const lease = snapshot?.lease_badge;
   if (!lease) return null;
 
-  if (lease.suppressed) {
+  if (lease.binding_matched === false || lease.status === 'binding_mismatch') {
+    return {
+      label: t('ai_providers.lease_binding_mismatch_badge', { defaultValue: '绑定不匹配' }),
+      tone: 'warning',
+      title: lease.current_binding_rev
+        ? t('ai_providers.lease_binding_mismatch_hint', {
+            rev: lease.current_binding_rev,
+            defaultValue: `目标绑定已变更（当前版本：${lease.current_binding_rev}），未生效`,
+          })
+        : t('ai_providers.lease_binding_mismatch_default_hint', {
+            defaultValue: '目标绑定版本不匹配，租约未生效',
+          }),
+    };
+  }
+
+  if (lease.status === 'unverified' || lease.binding_matched === null) {
+    return {
+      label: t('ai_providers.lease_unverified_badge', { defaultValue: '待核实' }),
+      tone: 'info',
+      title: t('ai_providers.lease_unverified_hint', {
+        defaultValue: '远端绑定状态尚未核实，不代表已切流',
+      }),
+    };
+  }
+
+  if (lease.suppressed || lease.status === 'suppressed') {
     return {
       label: t('ai_providers.lease_suppressed_badge', { defaultValue: '已抑制' }),
       tone: 'info',

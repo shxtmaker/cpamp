@@ -388,4 +388,79 @@ describe('ProviderQuotaOverviewCard', () => {
 
     act(() => renderer.unmount());
   });
+
+  it('Stage 5 tri-state lease badge renders distinct active, suppressed, binding_mismatch, and unverified states', () => {
+    const row = buildSampleRow();
+    const cases: Array<{
+      name: string;
+      lease_badge: ProviderQuotaSnapshot['lease_badge'];
+      expectedText: string;
+    }> = [
+      {
+        name: 'active',
+        lease_badge: {
+          action: 'cooldown',
+          source: 'deepseek',
+          reason: 'quota_exhausted',
+          status: 'active',
+          binding_matched: true,
+        },
+        expectedText: '额度冷却',
+      },
+      {
+        name: 'suppressed',
+        lease_badge: {
+          action: 'cooldown',
+          source: 'deepseek',
+          reason: 'quota_exhausted',
+          suppressed: true,
+          suppressed_reason: 'no_alternative',
+          status: 'suppressed',
+          binding_matched: true,
+        },
+        expectedText: '已抑制',
+      },
+      {
+        name: 'binding_mismatch',
+        lease_badge: {
+          action: 'cooldown',
+          source: 'deepseek',
+          reason: 'quota_exhausted',
+          status: 'binding_mismatch',
+          binding_matched: false,
+          current_binding_rev: 'rev-live-2',
+        },
+        expectedText: '绑定不匹配',
+      },
+      {
+        name: 'unverified',
+        lease_badge: {
+          action: 'deprioritize',
+          source: 'deepseek',
+          reason: 'quota_low',
+          status: 'unverified',
+          binding_matched: null,
+        },
+        expectedText: '待核实',
+      },
+    ];
+
+    for (const c of cases) {
+      let renderer!: ReactTestRenderer;
+      act(() => {
+        renderer = create(
+          <ProviderQuotaOverviewCard
+            row={row}
+            managerServiceAvailable
+            managerServiceBase="https://panel.example/api/v2/cpamp"
+            initialSnapshot={buildSnapshot({ lease_badge: c.lease_badge })}
+            writable
+          />
+        );
+      });
+      const leaseBadge = renderer.root.findByProps({ 'data-testid': 'quota-lease-badge' });
+      expect(extractText(leaseBadge), c.name).toContain(c.expectedText);
+      act(() => renderer.unmount());
+    }
+  });
 });

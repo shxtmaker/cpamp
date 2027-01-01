@@ -7,8 +7,11 @@ import { useExtensionCapabilities } from '@/components/providers/hooks/useExtens
 import { ProviderGroupBindingField } from './ProviderGroupBindingField';
 import { useProviderGroupBinding } from './providerGroupBinding';
 import {
+  formatPendingStagedSaveNotice,
   formatProviderSavedGroupBindingFailedNotice,
-  resolveSavedProviderIndex,
+  formatProviderSavedGroupPendingVerifyNotice,
+  formatProviderStep1PendingVerifyNotice,
+  formatStagedSaveButtonLabel,
   useStagedProviderSave,
 } from './providerStagedSave';
 import { providersApi } from '@/services/api';
@@ -86,6 +89,7 @@ export type OpenAIEditOutletContext = {
   supportsKeyHeaders?: boolean;
   groupBindingSlot?: ReactNode;
   pendingGroupRetry?: boolean;
+  saveButtonLabel?: string;
 };
 
 const buildEmptyForm = (): OpenAIFormState => ({
@@ -209,13 +213,15 @@ export function AiProvidersOpenAIEditLayout() {
   const fetchConfig = useConfigStore((state) => state.fetchConfig);
   const updateConfigValue = useConfigStore((state) => state.updateConfigValue);
   const tRef = useRef(t);
-  tRef.current = t;
+  useEffect(() => {
+    tRef.current = t;
+  }, [t]);
 
   const [providers, setProviders] = useState<OpenAIProviderConfig[]>(
     () => config?.openaiCompatibility ?? []
   );
-  const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
+  const [loadedFetchConfig, setLoadedFetchConfig] = useState<typeof fetchConfig | null>(null);
+  const loading = loadedFetchConfig !== fetchConfig;
 
   const draftKey = useMemo(() => {
     return buildProviderDraftKey('openai', editIndex, invalidIndexParam, params.index);
@@ -298,18 +304,31 @@ export function AiProvidersOpenAIEditLayout() {
   }, [editIndex, providers]);
 
   const extensionCaps = useExtensionCapabilities();
-  const stagedSave = useStagedProviderSave(`${draftKey}\u001f${extensionCaps.managerServiceBase}`);
-  const groupBindingEnabled =
-    extensionCaps.managerServiceAvailable &&
-    extensionCaps.hasGroupRoutingV1 &&
-    !extensionCaps.trialHold;
+  const groupBindingEnabled = extensionCaps.hasGroupRoutingV1 && !extensionCaps.trialHold;
+  const canWriteGroupBinding = extensionCaps.canWriteGroupPolicy;
+  const stagedSave = useStagedProviderSave(
+    `${draftKey}\u001f${extensionCaps.runtimeMode}\u001f${extensionCaps.managerServiceBase}`,
+    {
+      permissionKey: `${canWriteGroupBinding}:${extensionCaps.connectionEpochStr ?? extensionCaps.connectionEpoch ?? ''}:${extensionCaps.serverId}:${extensionCaps.bootId}`,
+    }
+  );
+  const saving = stagedSave.saving;
   const groupBinding = useProviderGroupBinding({
     enabled: groupBindingEnabled,
+    runtimeMode: extensionCaps.runtimeMode,
     managerServiceBase: extensionCaps.managerServiceBase,
+    capabilities: extensionCaps.response,
+    connectionEpoch: extensionCaps.connectionEpoch,
+    connectionEpochStr: extensionCaps.connectionEpochStr,
+    canWrite: canWriteGroupBinding,
+    providerKind: 'openai',
     staticId: initialData?.id,
     fallbackName: initialData?.name,
     sessionKey: draftKey,
-    preserveDraft: stagedSave.lockedState !== null || stagedSave.hasPendingGroupRetry,
+    preserveDraft:
+      stagedSave.lockedState !== null ||
+      stagedSave.hasPendingGroupRetry ||
+      stagedSave.hasPendingVerification,
   });
 
   const invalidIndex = editIndex !== null && !initialData;
@@ -335,7 +354,6 @@ export function AiProvidersOpenAIEditLayout() {
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
 
     providersApi
       .getOpenAIProviders()
@@ -359,7 +377,7 @@ export function AiProvidersOpenAIEditLayout() {
       })
       .finally(() => {
         if (cancelled) return;
-        setLoading(false);
+        setLoadedFetchConfig(() => fetchConfig);
       });
 
     return () => {
@@ -519,7 +537,9 @@ export function AiProvidersOpenAIEditLayout() {
       isApiKeyEntriesDirty ||
       isModelsDirty);
   const isDirty = isProviderDirty || groupBinding.isDirty;
-  const isRetryingGroupOnly = stagedSave.hasPendingGroupRetry && !isProviderDirty;
+  const isRetryingGroupOnly =
+    stagedSave.phase === 'step1_pending_verify' ||
+    (stagedSave.hasPendingGroupRetry && !isProviderDirty);
   const editorRootPath = useMemo(() => {
     if (hasIndexParam) {
       return `/ai-providers/openai/${params.index ?? ''}`;
@@ -578,12 +598,11 @@ export function AiProvidersOpenAIEditLayout() {
       if (hasInvalidThinkingLevels(form.modelEntries)) return;
     }
 
-    setSaving(true);
     try {
       const canCommitGroupBinding = Boolean(
-        groupBindingEnabled && extensionCaps.writable && groupBinding.policy
+        groupBindingEnabled && canWriteGroupBinding && groupBinding.policy
       );
-      const result = await stagedSave.runStagedSave({
+      const result = await stagedSave.runStagedSave<OpenAIProviderConfig>({
         providerKind: 'openai',
         routeEditIndex: editIndex,
         isProviderDirty,
@@ -593,98 +612,119 @@ export function AiProvidersOpenAIEditLayout() {
         providerName: name,
         authIndex: initialData?.authIndex,
         groupBinding,
-        saveProviderStep: async ({ effectiveEditIndex: stepEditIndex, staticId }) => {
-          const targetProvider = stepEditIndex !== null ? providers[stepEditIndex] : initialData;
-          const payload: OpenAIProviderConfig = {
-            ...(targetProvider?.v8Source ? { v8Source: targetProvider.v8Source } : {}),
-            ...(staticId ? { id: staticId } : {}),
-            name,
-            prefix: form.prefix?.trim() || undefined,
-            baseUrl,
-            headers: buildHeaderObject(form.headers),
-            apiKeyEntries: form.apiKeyEntries
-              .filter((entry) => hasOpenAIKeyEntryConfiguration(entry))
-              .map((entry) =>
-                preservePersistedOpenAIKeyEntry(entry, {
-                  ...(entry.id ? { id: entry.id } : {}),
-                  apiKey: entry.apiKey.trim(),
-                  weight: normalizeCredentialWeight(entry.weight),
-                  proxyUrl: entry.proxyUrl?.trim() || undefined,
-                  authIndex: normalizeAuthIndex(entry.authIndex) ?? undefined,
-                  headers: entry.headers,
-                })
-              ),
-          };
-          if (form.priority !== undefined && Number.isFinite(form.priority)) {
-            payload.priority = Math.trunc(form.priority);
-          }
-          payload.disableCooling = coolingPolicyToOverride(form.disableCooling);
-          if (targetProvider?.disabled !== undefined) {
-            payload.disabled = targetProvider.disabled;
-          }
-          const resolvedTestModel = testModel.trim();
-          if (resolvedTestModel) payload.testModel = resolvedTestModel;
-          const models = entriesToModels(form.modelEntries);
-          if (models.length) payload.models = models;
-          const committedPayload = toCommittedOpenAIProviderSnapshot(payload);
+        providerStep: {
+          writeProvider: async ({
+            effectiveEditIndex: stepEditIndex,
+            staticId,
+            isLegacyIdentityBackfill,
+          }) => {
+            const targetProvider = stepEditIndex !== null ? providers[stepEditIndex] : initialData;
+            if (isLegacyIdentityBackfill && stepEditIndex !== null && targetProvider) {
+              const backfillPayload: OpenAIProviderConfig = {
+                ...targetProvider,
+                id: staticId,
+              };
+              await providersApi.updateOpenAIProvider(
+                targetProvider.name,
+                stepEditIndex,
+                backfillPayload
+              );
+              return;
+            }
+            const payload: OpenAIProviderConfig = {
+              ...(targetProvider?.v8Source ? { v8Source: targetProvider.v8Source } : {}),
+              ...(staticId ? { id: staticId } : {}),
+              name,
+              prefix: form.prefix?.trim() || undefined,
+              baseUrl,
+              headers: buildHeaderObject(form.headers),
+              apiKeyEntries: form.apiKeyEntries
+                .filter((entry) => hasOpenAIKeyEntryConfiguration(entry))
+                .map((entry) =>
+                  preservePersistedOpenAIKeyEntry(entry, {
+                    ...(entry.id ? { id: entry.id } : {}),
+                    apiKey: entry.apiKey.trim(),
+                    weight: normalizeCredentialWeight(entry.weight),
+                    proxyUrl: entry.proxyUrl?.trim() || undefined,
+                    authIndex: normalizeAuthIndex(entry.authIndex) ?? undefined,
+                    headers: entry.headers,
+                  })
+                ),
+            };
+            if (form.priority !== undefined && Number.isFinite(form.priority)) {
+              payload.priority = Math.trunc(form.priority);
+            }
+            payload.disableCooling = coolingPolicyToOverride(form.disableCooling);
+            if (targetProvider?.disabled !== undefined) {
+              payload.disabled = targetProvider.disabled;
+            }
+            const resolvedTestModel = testModel.trim();
+            if (resolvedTestModel) payload.testModel = resolvedTestModel;
+            const models = entriesToModels(form.modelEntries);
+            if (models.length) payload.models = models;
 
-          const nextList =
-            stepEditIndex !== null
-              ? providers.map((item, idx) => (idx === stepEditIndex ? committedPayload : item))
-              : [...providers, committedPayload];
-
-          if (stepEditIndex !== null) {
-            await providersApi.updateOpenAIProvider(
-              providers[stepEditIndex].name,
-              stepEditIndex,
-              payload
-            );
-          } else {
-            await providersApi.createOpenAIProvider(payload);
-          }
-
-          let syncedProviders = nextList;
-          try {
-            syncedProviders = (await providersApi.getOpenAIProviders()).map(
+            if (stepEditIndex !== null) {
+              await providersApi.updateOpenAIProvider(
+                providers[stepEditIndex].name,
+                stepEditIndex,
+                payload
+              );
+            } else {
+              await providersApi.createOpenAIProvider(payload);
+            }
+          },
+          onWriteCommitted: () => {
+            const committedForm = {
+              ...form,
+              modelEntries: form.modelEntries.map(toCommittedModelThinkingSnapshot),
+            };
+            setForm(committedForm);
+            setDraftBaseline(draftKey, buildOpenAIBaseline(committedForm, testModel));
+          },
+          readBackProviders: async () => {
+            const list = (await providersApi.getOpenAIProviders()).map(
               toCommittedOpenAIProviderSnapshot
             );
-          } catch {
-            // 保存成功后刷新失败时，回退到本地计算结果，避免页面数据为空或回退
-          }
-
-          const savedEditIndex = resolveSavedProviderIndex(syncedProviders, {
-            previousEditIndex: stepEditIndex,
-            staticId,
-            matchFallback: (item) => item.name === name && item.baseUrl === baseUrl,
-          });
-          setProviders(syncedProviders);
-          updateConfigValue('openai-compatibility', syncedProviders);
-          const committedForm = {
-            ...form,
-            modelEntries: form.modelEntries.map(toCommittedModelThinkingSnapshot),
-          };
-          setForm(committedForm);
-          setDraftBaseline(draftKey, buildOpenAIBaseline(committedForm, testModel));
-
-          const syncedTarget =
-            savedEditIndex !== null ? syncedProviders[savedEditIndex] : undefined;
-          return {
-            savedEditIndex,
-            staticId: syncedTarget?.id ?? staticId,
-            providerName: name,
-            authIndex: syncedTarget?.authIndex ?? targetProvider?.authIndex,
-            notification: {
-              message:
-                stepEditIndex !== null
-                  ? t('notification.openai_provider_updated')
-                  : t('notification.openai_provider_added'),
-              type: 'success',
-            },
-          };
+            return { items: list };
+          },
+          applySyncedList: ({ readBack }) => {
+            const syncedProviders = [...readBack.items];
+            setProviders(syncedProviders);
+            updateConfigValue('openai-compatibility', syncedProviders);
+            const committedForm = {
+              ...form,
+              modelEntries: form.modelEntries.map(toCommittedModelThinkingSnapshot),
+            };
+            setForm(committedForm);
+            setDraftBaseline(draftKey, buildOpenAIBaseline(committedForm, testModel));
+          },
+          buildNotification: ({ effectiveEditIndex: stepEditIndex }) => ({
+            message:
+              stepEditIndex !== null
+                ? t('notification.openai_provider_updated')
+                : t('notification.openai_provider_added'),
+            type: 'success',
+          }),
         },
       });
 
       if (result.outcome === 'aborted') {
+        return;
+      }
+
+      if (result.outcome === 'step1_pending_verify') {
+        showNotification(
+          formatProviderStep1PendingVerifyNotice(t, result.reason),
+          'warning'
+        );
+        return;
+      }
+
+      if (result.outcome === 'step1_saved_group_pending') {
+        showNotification(
+          formatProviderSavedGroupPendingVerifyNotice(t, result.reason),
+          'warning'
+        );
         return;
       }
 
@@ -716,14 +756,12 @@ export function AiProvidersOpenAIEditLayout() {
       handleBack();
     } catch (err: unknown) {
       showNotification(`${t('notification.update_failed')}: ${getErrorMessage(err)}`, 'error');
-    } finally {
-      setSaving(false);
     }
   }, [
     allowNextNavigation,
+    canWriteGroupBinding,
     draftKey,
     editIndex,
-    extensionCaps.writable,
     form,
     groupBinding,
     groupBindingEnabled,
@@ -741,9 +779,8 @@ export function AiProvidersOpenAIEditLayout() {
     updateConfigValue,
   ]);
 
-  const pendingRetryNotice = stagedSave.pendingGroupRetry
-    ? formatProviderSavedGroupBindingFailedNotice(t, stagedSave.pendingGroupRetry.reason)
-    : undefined;
+  const pendingRetryNotice = formatPendingStagedSaveNotice(t, stagedSave.pendingGroupRetry);
+  const saveButtonLabel = formatStagedSaveButtonLabel(t, stagedSave.phase, isProviderDirty);
 
   const groupBindingSlot = (
     <ProviderGroupBindingField
@@ -752,10 +789,15 @@ export function AiProvidersOpenAIEditLayout() {
       selectedGroupIds={groupBinding.selectedGroupIds}
       onChange={groupBinding.setSelectedGroupIds}
       loading={groupBinding.loading}
-      disabled={saving || disableControls || !extensionCaps.writable}
+      disabled={saving || disableControls || !canWriteGroupBinding}
       pendingRetryNotice={pendingRetryNotice}
       isConflict={stagedSave.pendingGroupRetry?.isConflict}
-      onReloadLatestGroups={stagedSave.pendingGroupRetry ? () => void handleReloadLatestGroups() : undefined}
+      onRecheckStatus={
+        stagedSave.hasPendingVerification ? () => void handleSave() : undefined
+      }
+      onReloadLatestGroups={
+        stagedSave.pendingGroupRetry ? () => void handleReloadLatestGroups() : undefined
+      }
       reloading={groupBinding.reloading}
     />
   );
@@ -792,6 +834,7 @@ export function AiProvidersOpenAIEditLayout() {
           supportsKeyHeaders: extensionCaps.hasKeyHeadersV1,
           groupBindingSlot,
           pendingGroupRetry: isRetryingGroupOnly,
+          saveButtonLabel,
         } satisfies OpenAIEditOutletContext
       }
       />
