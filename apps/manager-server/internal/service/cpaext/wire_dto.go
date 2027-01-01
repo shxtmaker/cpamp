@@ -11,6 +11,7 @@ const (
 
 // WriterClaimRequestDTO 对应 CPA POST /v8/management/extensions/writer/claim 请求。
 type WriterClaimRequestDTO struct {
+	OperationID         string `json:"operation_id,omitempty"`
 	WriterID            string `json:"writer_id"`
 	TTLSeconds          int    `json:"ttl_seconds,omitempty"`
 	ExpectedWriterEpoch uint64 `json:"expected_writer_epoch,omitempty"`
@@ -18,6 +19,7 @@ type WriterClaimRequestDTO struct {
 
 // WriterClaimResponseDTO 对应 CPA POST /v8/management/extensions/writer/claim 响应。
 type WriterClaimResponseDTO struct {
+	OperationID  string `json:"operation_id,omitempty"`
 	ServerID     string `json:"server_id"`
 	BootID       string `json:"boot_id"`
 	WriterID     string `json:"writer_id"`
@@ -29,6 +31,7 @@ type WriterClaimResponseDTO struct {
 
 // WriterFenceRequestDTO 对应 CPA POST /v8/management/extensions/writer/fence 请求。
 type WriterFenceRequestDTO struct {
+	OperationID    string `json:"operation_id,omitempty"`
 	WriterID       string `json:"writer_id,omitempty"`
 	MinWriterEpoch uint64 `json:"min_writer_epoch,omitempty"`
 	Source         string `json:"source,omitempty"`
@@ -40,6 +43,7 @@ type WriterFenceRequestDTO struct {
 
 // WriterFenceResponseDTO 对应 CPA POST /v8/management/extensions/writer/fence 响应。
 type WriterFenceResponseDTO struct {
+	OperationID    string `json:"operation_id,omitempty"`
 	ServerID       string `json:"server_id"`
 	BootID         string `json:"boot_id"`
 	FencedEpoch    uint64 `json:"fenced_epoch"`
@@ -49,6 +53,7 @@ type WriterFenceResponseDTO struct {
 
 // RuntimeOverridePutRequestDTO 对应 CPA PUT /v8/management/routing/runtime-overrides/:slot_id 请求。
 type RuntimeOverridePutRequestDTO struct {
+	OperationID          string `json:"operation_id,omitempty"`
 	TargetKind           string `json:"target_kind"`
 	TargetID             string `json:"target_id"`
 	BindingRev           string `json:"binding_rev"`

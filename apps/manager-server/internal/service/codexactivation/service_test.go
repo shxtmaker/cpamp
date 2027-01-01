@@ -69,7 +69,7 @@ func newDefaultFakeAuthority(handler func(ctx context.Context, req cpaext.Manage
 				ServerID:          "srv-codex-1",
 				IdentityPersisted: true,
 				BootID:            "boot-1",
-				Capabilities:      []string{cpaext.CapQuotaReadV1, cpaext.CapDiagnosticRunV1},
+				Capabilities:      []string{cpaext.CapQuotaReadV1, cpaext.CapDiagnosticRunV1, cpaext.CapDiagnosticBindingV1},
 			},
 		},
 		handler: handler,

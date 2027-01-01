@@ -659,7 +659,7 @@ func (s *Service) TriggerManual(ctx context.Context, req codexcontract.Activatio
 	// 必须先通过统一写前门禁（observe 模式或未启用 probe_auto 时零远端触发）。
 	if _, guardErr := cpaext.GuardWrite(ctx, s.authority, cpaext.WriteGuardSpec{
 		Action:                  cpaext.ActionProbeAuto,
-		RequiredCapabilities:    []string{cpaext.CapDiagnosticRunV1},
+		RequiredCapabilities:    []string{cpaext.CapDiagnosticRunV1, cpaext.CapDiagnosticBindingV1, cpaext.CapQuotaReadV1},
 		InstallationID:          snap.InstallationID,
 		ConnectionID:            snap.ConnectionID,
 		ExpectedServerID:        snap.ServerID,
@@ -671,20 +671,29 @@ func (s *Service) TriggerManual(ctx context.Context, req codexcontract.Activatio
 	}
 	var selected []cpaext.RoutingTargetDTO
 	if len(filterSet) > 0 {
+		// Enforce unique live target identity check BEFORE consuming budget.
+		countByID := make(map[string]int, len(targets))
+		for _, t := range targets {
+			countByID[t.TargetID]++
+		}
 		for _, id := range req.AccountIDs {
 			trimmed := strings.TrimSpace(id)
 			if trimmed == "" {
 				continue
 			}
+			if countByID[trimmed] > 1 {
+				return codexcontract.ActivationTriggerResponse{}, &httpStatusError{
+					status: http.StatusConflict,
+					msg:    "codexactivation: ambiguous target " + trimmed,
+				}
+			}
 			if t, ok := targetMap[trimmed]; ok {
 				selected = append(selected, t)
 			} else {
-				selected = append(selected, cpaext.RoutingTargetDTO{
-					TargetID:   trimmed,
-					TargetKind: "auth",
-					Provider:   "codex",
-					Available:  true,
-				})
+				return codexcontract.ActivationTriggerResponse{}, &httpStatusError{
+					status: http.StatusConflict,
+					msg:    "codexactivation: target not found in live routing catalog " + trimmed,
+				}
 			}
 		}
 	} else {
@@ -786,7 +795,9 @@ func (s *Service) RunSchedulerTick(ctx context.Context) {
 	if err != nil || !snap.Writable || !snap.Supported || snap.ServerID == "" {
 		return
 	}
-	if !snap.Capabilities.HasCapability(cpaext.CapDiagnosticRunV1) || !snap.Capabilities.HasCapability(cpaext.CapQuotaReadV1) {
+	if !snap.Capabilities.HasCapability(cpaext.CapDiagnosticRunV1) ||
+		!snap.Capabilities.HasCapability(cpaext.CapDiagnosticBindingV1) ||
+		!snap.Capabilities.HasCapability(cpaext.CapQuotaReadV1) {
 		return
 	}
 
@@ -911,11 +922,21 @@ func (s *Service) evaluateAndActivateAccount(
 		return entry
 	}
 
-	// 2. 账号禁用或冷却保护。
+	// 2. 账号禁用、冷却保护或缺失绑定版本保护（消耗预算前强校验）。
 	if target.Disabled || !target.Available {
 		entry := baseLog(codexcontract.WindowStateSkipped, codexcontract.ActivationStatusSkipped, "account_disabled_or_cooling")
 		_ = s.store.InsertActivationSkipLog(ctx, entry)
 		_ = s.store.UpdateAccountConfirmedAnchor(ctx, snap.ServerID, accountID, codexcontract.WindowStateSkipped, 0, nowMS)
+		return entry
+	}
+	if !snap.Capabilities.HasCapability(cpaext.CapDiagnosticRunV1) || !snap.Capabilities.HasCapability(cpaext.CapDiagnosticBindingV1) {
+		entry := baseLog(codexcontract.WindowStateSkipped, codexcontract.ActivationStatusSkipped, "capability_missing")
+		_ = s.store.InsertActivationSkipLog(ctx, entry)
+		return entry
+	}
+	if strings.TrimSpace(target.BindingRev) == "" {
+		entry := baseLog(codexcontract.WindowStateSkipped, codexcontract.ActivationStatusSkipped, "binding_rev_missing")
+		_ = s.store.InsertActivationSkipLog(ctx, entry)
 		return entry
 	}
 
@@ -1161,7 +1182,7 @@ func (s *Service) evaluateAndActivateAccount(
 	}
 
 	// 10. 事务已提交，持久化 task_step 后再发起受控 CPA diagnostic-runs 网络调用。
-	_ = s.store.UpsertTaskStep(ctx, codexcontract.TaskStepRecord{
+	activeStep := codexcontract.TaskStepRecord{
 		ServerID:        snap.ServerID,
 		RunID:           runID,
 		StepID:          stepID,
@@ -1173,7 +1194,8 @@ func (s *Service) evaluateAndActivateAccount(
 		Status:          cpaext.DiagnosticStatusRunning,
 		StartedAtMS:     claimNowMS,
 		UpdatedAtMS:     claimNowMS,
-	})
+	}
+	_ = s.store.UpsertTaskStep(ctx, activeStep)
 
 	diagReq := cpaext.DiagnosticRunRequestDTO{
 		RunID:           runID,
@@ -1189,35 +1211,41 @@ func (s *Service) evaluateAndActivateAccount(
 		YieldOnInFlight: true,
 	}
 
-	diagResp, ambiguous, dispatchErr := s.dispatchAndPollDiagnosticRun(ctx, snap, diagReq)
+	diagResp, ambiguous, dispatchErr := s.dispatchAndPollDiagnosticRun(ctx, snap, diagReq, func(pendingDTO cpaext.DiagnosticRunResponseDTO) {
+		// Persist remote diagnostic ID immediately on HTTP 202 before polling,
+		// so restart/timeout always queries the original remote ID (V24).
+		activeStep.Status = firstNonEmpty(pendingDTO.Status, cpaext.DiagnosticStatusPending)
+		activeStep.UpdatedAtMS = s.now().UTC().UnixMilli()
+		if b, mErr := json.Marshal(pendingDTO); mErr == nil {
+			activeStep.ResultJSON = string(b)
+		}
+		persistCtx, cancel := detachedPersistContext(ctx)
+		defer cancel()
+		_ = s.store.UpsertTaskStep(persistCtx, activeStep)
+	})
 	if dispatchErr != nil || ambiguous {
-		// 超时、网络异常或状态不明：一律标记 uncertain，保留原 run_id 供只读对账，绝不新发 run_id！
+		// 超时、网络异常或状态不明：一律标记 uncertain，保留原 run_id 及已收到的远端 ID 供只读对账，绝不新发 run_id！
 		errMsg := "ambiguous activation dispatch outcome"
 		if dispatchErr != nil {
-			errMsg = dispatchErr.Error()
+			errMsg = sanitizeActivationErrMessage(dispatchErr)
 		}
 		claimLog.Status = codexcontract.ActivationStatusUncertain
 		claimLog.ErrorCode = "dispatch_uncertain"
 		claimLog.ErrorMessage = errMsg
 		claimLog.UpdatedAtMS = s.now().UTC().UnixMilli()
+		activeStep.Status = codexcontract.ActivationStatusUncertain
+		activeStep.ErrorCode = "dispatch_uncertain"
+		activeStep.ErrorMessage = errMsg
+		activeStep.UpdatedAtMS = claimLog.UpdatedAtMS
+		if strings.TrimSpace(diagResp.ID) != "" {
+			if b, mErr := json.Marshal(diagResp); mErr == nil {
+				activeStep.ResultJSON = string(b)
+			}
+		}
 		persistCtx, cancel := detachedPersistContext(ctx)
 		defer cancel()
 		_ = s.store.UpdateActivationLog(persistCtx, claimLog)
-		_ = s.store.UpsertTaskStep(persistCtx, codexcontract.TaskStepRecord{
-			ServerID:        snap.ServerID,
-			RunID:           runID,
-			StepID:          stepID,
-			TaskKind:        "activation",
-			TargetKind:      "auth",
-			TargetID:        accountID,
-			BindingRev:      target.BindingRev,
-			TemplateVersion: cpaext.DiagnosticTemplateCodexActivationV1,
-			Status:          codexcontract.ActivationStatusUncertain,
-			ErrorCode:       "dispatch_uncertain",
-			ErrorMessage:    errMsg,
-			StartedAtMS:     claimNowMS,
-			UpdatedAtMS:     claimLog.UpdatedAtMS,
-		})
+		_ = s.store.UpsertTaskStep(persistCtx, activeStep)
 		return claimLog
 	}
 
@@ -1274,11 +1302,32 @@ func (s *Service) finalizeDiagnosticOutcome(
 		_ = s.store.UpdateAccountConfirmedAnchor(ctx, snap.ServerID, logEntry.AccountID, codexcontract.WindowStateActiveInProgress, 0, nowMS)
 		return logEntry
 
+	case cpaext.DiagnosticStatusConflict:
+		logEntry.Status = codexcontract.ActivationStatusFailed
+		logEntry.ErrorCode = firstNonEmpty(diagResp.ErrorCode, "binding_conflict")
+		logEntry.ErrorMessage = "diagnostic rejected due to binding or identity conflict"
+		_ = s.store.UpdateActivationLog(ctx, logEntry)
+		_ = s.store.UpsertTaskStep(ctx, stepRec)
+		return logEntry
+
 	case cpaext.DiagnosticStatusSucceeded:
+		if diagResp.BindingDrifted ||
+			(strings.TrimSpace(diagResp.ObservedBindingRev) != "" && strings.TrimSpace(target.BindingRev) != "" && strings.TrimSpace(diagResp.ObservedBindingRev) != strings.TrimSpace(target.BindingRev)) ||
+			(strings.TrimSpace(diagResp.BootID) != "" && strings.TrimSpace(snap.BootID) != "" && strings.TrimSpace(diagResp.BootID) != strings.TrimSpace(snap.BootID)) {
+			logEntry.Status = codexcontract.ActivationStatusFailed
+			logEntry.ErrorCode = "binding_drifted"
+			logEntry.ErrorMessage = "diagnostic observed drifted binding or boot identity"
+			stepRec.Status = cpaext.DiagnosticStatusConflict
+			stepRec.ErrorCode = "binding_drifted"
+			stepRec.ErrorMessage = logEntry.ErrorMessage
+			_ = s.store.UpdateActivationLog(ctx, logEntry)
+			_ = s.store.UpsertTaskStep(ctx, stepRec)
+			return logEntry
+		}
 		if diagResp.InnerHTTPStatus >= 400 {
 			logEntry.Status = codexcontract.ActivationStatusFailed
 			logEntry.ErrorCode = firstNonEmpty(diagResp.ErrorCode, fmt.Sprintf("inner_http_%d", diagResp.InnerHTTPStatus))
-			logEntry.ErrorMessage = diagResp.ErrorMessage
+			logEntry.ErrorMessage = sanitizeActivationDiagMessage(logEntry.ErrorCode, diagResp.ErrorMessage)
 			_ = s.store.UpdateActivationLog(ctx, logEntry)
 			_ = s.store.UpsertTaskStep(ctx, stepRec)
 			return logEntry
@@ -1527,32 +1576,40 @@ func (s *Service) reconcileUncertainLog(
 
 	if strings.TrimSpace(logEntry.RunID) != "" {
 		probeIDs := []string{logEntry.RunID}
+		stepBootMismatch := false
 		if hasExistingStep && strings.TrimSpace(existingStep.ResultJSON) != "" {
 			var prevDTO cpaext.DiagnosticRunResponseDTO
-			if json.Unmarshal([]byte(existingStep.ResultJSON), &prevDTO) == nil && strings.TrimSpace(prevDTO.ID) != "" && prevDTO.ID != logEntry.RunID {
-				probeIDs = append([]string{strings.TrimSpace(prevDTO.ID)}, probeIDs...)
+			if json.Unmarshal([]byte(existingStep.ResultJSON), &prevDTO) == nil {
+				if prevDTO.BootID != "" && snap.BootID != "" && prevDTO.BootID != snap.BootID {
+					stepBootMismatch = true
+				}
+				if strings.TrimSpace(prevDTO.ID) != "" && prevDTO.ID != logEntry.RunID {
+					probeIDs = append([]string{strings.TrimSpace(prevDTO.ID)}, probeIDs...)
+				}
 			}
 		}
-		if strings.TrimSpace(logEntry.StepID) != "" {
-			probeIDs = append(probeIDs, logEntry.RunID+":"+logEntry.StepID)
-		}
-		var (
-			diagResp   cpaext.DiagnosticRunResponseDTO
-			statusCode int
-			err        error
-		)
-		for _, id := range probeIDs {
-			diagResp, statusCode, err = s.getDiagnosticRun(ctx, snap, id)
-			if err == nil && statusCode >= 200 && statusCode < 300 {
-				st := strings.ToLower(strings.TrimSpace(diagResp.Status))
-				if st == cpaext.DiagnosticStatusPending || st == cpaext.DiagnosticStatusRunning {
+		if !stepBootMismatch {
+			if strings.TrimSpace(logEntry.StepID) != "" {
+				probeIDs = append(probeIDs, logEntry.RunID+":"+logEntry.StepID)
+			}
+			var (
+				diagResp   cpaext.DiagnosticRunResponseDTO
+				statusCode int
+				err        error
+			)
+			for _, id := range probeIDs {
+				diagResp, statusCode, err = s.getDiagnosticRun(ctx, snap, id)
+				if err == nil && statusCode >= 200 && statusCode < 300 {
+					st := strings.ToLower(strings.TrimSpace(diagResp.Status))
+					if st == cpaext.DiagnosticStatusPending || st == cpaext.DiagnosticStatusRunning {
+						return logEntry
+					}
+					return s.finalizeDiagnosticOutcome(ctx, snap, settings, logEntry, diagResp, target, policy, policy.PlanType, "")
+				}
+				if statusCode != http.StatusNotFound {
+					// Transient network error: keep uncertain for next read-only check.
 					return logEntry
 				}
-				return s.finalizeDiagnosticOutcome(ctx, snap, settings, logEntry, diagResp, target, policy, policy.PlanType, "")
-			}
-			if statusCode != http.StatusNotFound {
-				// Transient network error: keep uncertain for next read-only check.
-				return logEntry
 			}
 		}
 	}
@@ -1752,6 +1809,10 @@ func (s *Service) readCodexQuota(
 		return cpaext.QuotaReadResponseDTO{}, err
 	}
 	headers := make(http.Header)
+	headers.Set(cpaext.HeaderGuard, cpaext.HeaderGuardStrict)
+	if snap.ServerID != "" {
+		headers.Set(cpaext.HeaderServerID, snap.ServerID)
+	}
 	if snap.BootID != "" {
 		headers.Set(cpaext.HeaderBootID, snap.BootID)
 	}
@@ -1794,7 +1855,7 @@ func (s *Service) readCodexQuota(
 	}
 
 	if dto.InnerHTTPStatus >= 400 || dto.ErrorCode != "" || strings.EqualFold(dto.Status, "error") || strings.EqualFold(dto.Status, "failed") {
-		return dto, fmt.Errorf("codex quota-read failed (status=%q inner=%d code=%q msg=%q)", dto.Status, dto.InnerHTTPStatus, dto.ErrorCode, dto.ErrorMessage)
+		return dto, fmt.Errorf("codex quota-read failed (status=%q inner=%d code=%q)", dto.Status, dto.InnerHTTPStatus, dto.ErrorCode)
 	}
 	if isAsyncPendingStatus(dto.Status) {
 		return dto, errors.New("codex quota-read poll timed out")
@@ -1806,24 +1867,30 @@ func (s *Service) dispatchAndPollDiagnosticRun(
 	ctx context.Context,
 	snap cpaext.AuthoritySnapshot,
 	req cpaext.DiagnosticRunRequestDTO,
+	onPending func(cpaext.DiagnosticRunResponseDTO),
 ) (cpaext.DiagnosticRunResponseDTO, bool, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
 		return cpaext.DiagnosticRunResponseDTO{}, false, err
 	}
 	headers := make(http.Header)
+	headers.Set(cpaext.HeaderGuard, cpaext.HeaderGuardStrict)
+	if snap.ServerID != "" {
+		headers.Set(cpaext.HeaderServerID, snap.ServerID)
+	}
 	if snap.BootID != "" {
 		headers.Set(cpaext.HeaderBootID, snap.BootID)
 	}
 	resp, err := cpaext.DoGuardedWrite(ctx, s.authority, cpaext.WriteGuardSpec{
 		Action:                  cpaext.ActionProbeAuto,
-		RequiredCapabilities:    []string{cpaext.CapDiagnosticRunV1},
+		RequiredCapabilities:    []string{cpaext.CapDiagnosticRunV1, cpaext.CapDiagnosticBindingV1},
 		InstallationID:          snap.InstallationID,
 		ConnectionID:            snap.ConnectionID,
 		ExpectedServerID:        snap.ServerID,
 		ExpectedBootID:          snap.BootID,
 		ExpectedConnectionEpoch: cpaext.Uint64Ptr(snap.ConnectionEpoch),
 		RequirePersisted:        true,
+		StrictGuard:             true,
 	}, cpaext.ManagementRequest{
 		Method:  http.MethodPost,
 		Path:    cpaDiagnosticRunsPath,
@@ -1839,7 +1906,7 @@ func (s *Service) dispatchAndPollDiagnosticRun(
 				StepID:       req.StepID,
 				Status:       cpaext.DiagnosticStatusFailed,
 				ErrorCode:    "write_guard_blocked",
-				ErrorMessage: err.Error(),
+				ErrorMessage: sanitizeActivationErrMessage(err),
 			}, false, nil
 		}
 		return cpaext.DiagnosticRunResponseDTO{}, true, err
@@ -1850,6 +1917,7 @@ func (s *Service) dispatchAndPollDiagnosticRun(
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var errDTO cpaext.DiagnosticRunResponseDTO
 		if uErr := json.Unmarshal(resp.Body, &errDTO); uErr == nil && errDTO.Status != "" {
+			errDTO.ErrorMessage = sanitizeActivationDiagMessage(errDTO.ErrorCode, errDTO.ErrorMessage)
 			return errDTO, false, nil
 		}
 		return cpaext.DiagnosticRunResponseDTO{
@@ -1857,13 +1925,19 @@ func (s *Service) dispatchAndPollDiagnosticRun(
 			StepID:       req.StepID,
 			Status:       cpaext.DiagnosticStatusFailed,
 			ErrorCode:    fmt.Sprintf("http_%d", resp.StatusCode),
-			ErrorMessage: strings.TrimSpace(string(resp.Body)),
+			ErrorMessage: fmt.Sprintf("diagnostic-runs HTTP %d", resp.StatusCode),
 		}, false, nil
 	}
 
 	var dto cpaext.DiagnosticRunResponseDTO
 	if err := json.Unmarshal(resp.Body, &dto); err != nil {
 		return cpaext.DiagnosticRunResponseDTO{}, true, fmt.Errorf("decode diagnostic-runs: %w", err)
+	}
+	if resp.StatusCode == http.StatusAccepted && dto.Status == "" {
+		dto.Status = cpaext.DiagnosticStatusPending
+	}
+	if isAsyncPendingStatus(dto.Status) && onPending != nil {
+		onPending(dto)
 	}
 
 	pollID := firstNonEmpty(dto.ID, dto.RunID, req.RunID)
@@ -1889,6 +1963,10 @@ func (s *Service) dispatchAndPollDiagnosticRun(
 
 func (s *Service) getDiagnosticRun(ctx context.Context, snap cpaext.AuthoritySnapshot, runOrDiagID string) (cpaext.DiagnosticRunResponseDTO, int, error) {
 	headers := make(http.Header)
+	headers.Set(cpaext.HeaderGuard, cpaext.HeaderGuardStrict)
+	if snap.ServerID != "" {
+		headers.Set(cpaext.HeaderServerID, snap.ServerID)
+	}
 	if snap.BootID != "" {
 		headers.Set(cpaext.HeaderBootID, snap.BootID)
 	}
@@ -1908,6 +1986,31 @@ func (s *Service) getDiagnosticRun(ctx context.Context, snap cpaext.AuthoritySna
 		return cpaext.DiagnosticRunResponseDTO{}, resp.StatusCode, err
 	}
 	return dto, resp.StatusCode, nil
+}
+
+func sanitizeActivationErrMessage(err error) string {
+	if err == nil {
+		return ""
+	}
+	var msErr *cpaext.ManagementStatusError
+	if errors.As(err, &msErr) {
+		return fmt.Sprintf("cpa_http_%d", msErr.StatusCode)
+	}
+	msg := strings.TrimSpace(err.Error())
+	if len(msg) > 120 {
+		msg = msg[:120]
+	}
+	return msg
+}
+
+func sanitizeActivationDiagMessage(code, raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	if c := strings.TrimSpace(code); c != "" {
+		return c
+	}
+	return "diagnostic_error"
 }
 
 // --- Quota Metric 解析辅助 ---

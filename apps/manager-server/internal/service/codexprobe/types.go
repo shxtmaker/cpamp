@@ -83,6 +83,14 @@ var (
 	ErrWriteFrozen = errors.New("codexprobe: writes are frozen during trial hold")
 	// ErrWriteNotAllowed 表示网关权威当前处于只读态，拒绝写入或主动探针。
 	ErrWriteNotAllowed = errors.New("codexprobe: gateway authority write not allowed")
+	// ErrTargetNotFound 表示实时路由目录中找不到指定目标。
+	ErrTargetNotFound = errors.New("codexprobe: target not found in live routing catalog")
+	// ErrAmbiguousTarget 表示实时路由目录中匹配到多个目标。
+	ErrAmbiguousTarget = errors.New("codexprobe: ambiguous target in live routing catalog")
+	// ErrBindingDrift 表示目标 binding_rev 缺失、不匹配或在中途发生漂移。
+	ErrBindingDrift = errors.New("codexprobe: target binding_rev drift")
+	// ErrCapabilityMissing 表示 CPA 缺少必需的能力位（如 diagnostic_binding_v1 / lease_guard_v1）。
+	ErrCapabilityMissing = errors.New("codexprobe: required CPA capability missing")
 )
 
 // WriteNotAllowedError 携带权威拒绝写入的具体只读原因。
@@ -129,6 +137,8 @@ type Options struct {
 	SlotReader LeaseSlotReader
 	// NowFunc 自定义时钟（单测可注入确定性虚拟时钟）。
 	NowFunc func() time.Time
+	// Sleep 可选注入的等待函数（单测用于确定性零 sleep 轮询测试）。
+	Sleep func(ctx context.Context, d time.Duration) error
 	// CoverageSyncInterval 后台覆盖率窗口同步间隔，默认 60s。
 	CoverageSyncInterval time.Duration
 	// ScheduleTick 后台定时巡检检查间隔，默认 30s。
@@ -241,4 +251,49 @@ func ValidateTargetSpec(target *codexcontract.ProbeTargetSpec) error {
 		return fmt.Errorf("%w: target_id is required", ErrInvalidRequest)
 	}
 	return nil
+}
+
+// normalizeModelScope normalizes empty, "*", and case-insensitive "__all__" to "*".
+// Auth targets always use wildcard "*".
+func normalizeModelScope(targetKind, modelScope string) string {
+	if strings.EqualFold(strings.TrimSpace(targetKind), "auth") {
+		return "*"
+	}
+	trimmed := strings.TrimSpace(modelScope)
+	if trimmed == "" || trimmed == "*" || strings.EqualFold(trimmed, "__all__") {
+		return "*"
+	}
+	return trimmed
+}
+
+// canonicalSlotTupleMatches verifies exact equality on all 8 canonical slot tuple fields.
+func canonicalSlotTupleMatches(
+	wantServerID, wantTargetKind, wantTargetID, wantBindingRev, wantModelScope, wantSource, wantReason, wantConstraintID string,
+	gotServerID, gotTargetKind, gotTargetID, gotBindingRev, gotModelScope, gotSource, gotReason, gotConstraintID string,
+) bool {
+	if strings.TrimSpace(wantServerID) == "" || strings.TrimSpace(gotServerID) == "" || strings.TrimSpace(wantServerID) != strings.TrimSpace(gotServerID) {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(wantTargetKind), strings.TrimSpace(gotTargetKind)) {
+		return false
+	}
+	if strings.TrimSpace(wantTargetID) == "" || strings.TrimSpace(wantTargetID) != strings.TrimSpace(gotTargetID) {
+		return false
+	}
+	if strings.TrimSpace(wantBindingRev) == "" || strings.TrimSpace(wantBindingRev) != strings.TrimSpace(gotBindingRev) {
+		return false
+	}
+	if normalizeModelScope(wantTargetKind, wantModelScope) != normalizeModelScope(gotTargetKind, gotModelScope) {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(wantSource), strings.TrimSpace(gotSource)) {
+		return false
+	}
+	if strings.TrimSpace(wantReason) != strings.TrimSpace(gotReason) {
+		return false
+	}
+	if strings.TrimSpace(wantConstraintID) != strings.TrimSpace(gotConstraintID) {
+		return false
+	}
+	return true
 }

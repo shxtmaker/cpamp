@@ -76,30 +76,32 @@ type DiagnosticRunUsageDTO struct {
 
 // DiagnosticRunResponseDTO 对应 CPA POST/GET /v8/management/extensions/diagnostic-runs 响应。
 type DiagnosticRunResponseDTO struct {
-	ID              string                  `json:"id"`
-	RunID           string                  `json:"run_id"`
-	StepID          string                  `json:"step_id"`
-	ServerID        string                  `json:"server_id"`
-	BootID          string                  `json:"boot_id"`
-	Kind            string                  `json:"kind"`
-	TemplateVersion string                  `json:"template_version"`
-	TrafficKind     string                  `json:"traffic_kind"`
-	TargetKind      string                  `json:"target_kind"`
-	TargetID        string                  `json:"target_id"`
-	BindingRev      string                  `json:"binding_rev,omitempty"`
-	AuthID          string                  `json:"auth_id,omitempty"`
-	Model           string                  `json:"model,omitempty"`
-	Status          string                  `json:"status"`
-	YieldedReason   string                  `json:"yielded_reason,omitempty"`
-	InnerHTTPStatus int                     `json:"inner_http_status,omitempty"`
-	ErrorCode       string                  `json:"error_code,omitempty"`
-	ErrorMessage    string                  `json:"error_message,omitempty"`
-	ResponseText    string                  `json:"response_text,omitempty"`
-	LatencyMS       int64                   `json:"latency_ms,omitempty"`
-	Usage           *DiagnosticRunUsageDTO  `json:"usage,omitempty"`
-	Observation     *ResponseObservationDTO `json:"observation,omitempty"`
-	StartedAtUnixMS int64                   `json:"started_at_ms"`
-	FinishedAtMS    int64                   `json:"finished_at_ms,omitempty"`
+	ID                 string                  `json:"id"`
+	RunID              string                  `json:"run_id"`
+	StepID             string                  `json:"step_id"`
+	ServerID           string                  `json:"server_id"`
+	BootID             string                  `json:"boot_id"`
+	Kind               string                  `json:"kind"`
+	TemplateVersion    string                  `json:"template_version"`
+	TrafficKind        string                  `json:"traffic_kind"`
+	TargetKind         string                  `json:"target_kind"`
+	TargetID           string                  `json:"target_id"`
+	BindingRev         string                  `json:"binding_rev,omitempty"`
+	BindingDrifted     bool                    `json:"binding_drifted,omitempty"`
+	ObservedBindingRev string                  `json:"observed_binding_rev,omitempty"`
+	AuthID             string                  `json:"auth_id,omitempty"`
+	Model              string                  `json:"model,omitempty"`
+	Status             string                  `json:"status"`
+	YieldedReason      string                  `json:"yielded_reason,omitempty"`
+	InnerHTTPStatus    int                     `json:"inner_http_status,omitempty"`
+	ErrorCode          string                  `json:"error_code,omitempty"`
+	ErrorMessage       string                  `json:"error_message,omitempty"`
+	ResponseText       string                  `json:"response_text,omitempty"`
+	LatencyMS          int64                   `json:"latency_ms,omitempty"`
+	Usage              *DiagnosticRunUsageDTO  `json:"usage,omitempty"`
+	Observation        *ResponseObservationDTO `json:"observation,omitempty"`
+	StartedAtUnixMS    int64                   `json:"started_at_ms"`
+	FinishedAtMS       int64                   `json:"finished_at_ms,omitempty"`
 }
 
 // CoverageWindowDTO 对应 CPA GET /v8/management/extensions/coverage 单个已完成窗口。

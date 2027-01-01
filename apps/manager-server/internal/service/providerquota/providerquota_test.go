@@ -28,6 +28,9 @@ func openMigratedRepo(t *testing.T) *extquota.Repository {
 	if err := sqlite.MigrateExtCPAWave1(db); err != nil {
 		t.Fatalf("MigrateExtCPAWave1: %v", err)
 	}
+	if err := sqlite.MigrateExtCPAWave3(db); err != nil {
+		t.Fatalf("MigrateExtCPAWave3: %v", err)
+	}
 	return extquota.New(db)
 }
 

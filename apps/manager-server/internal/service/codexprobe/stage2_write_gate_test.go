@@ -34,7 +34,7 @@ func TestStage2_ObserveAndSelectiveProbeAndAutoRecoverWriteGates(t *testing.T) {
 				IdentityPersisted: true,
 				BootID:            "boot-prb",
 				ContractVersion:   "v1",
-				Capabilities:      []string{cpaext.CapDiagnosticRunV1, cpaext.CapRuntimeLeaseV1},
+				Capabilities:      []string{cpaext.CapDiagnosticRunV1, cpaext.CapDiagnosticBindingV1, cpaext.CapRuntimeLeaseV1, cpaext.CapLeaseGuardV1},
 			})
 		case r.URL.Path == cpaRoutingTargetsPath:
 			_ = json.NewEncoder(w).Encode(cpaext.RoutingTargetsDTO{

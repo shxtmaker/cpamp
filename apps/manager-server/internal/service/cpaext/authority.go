@@ -81,21 +81,65 @@ var (
 	ErrSQLiteTxActive = errors.New("cpaext: forbidden network or external gate call while holding SQLite transaction")
 )
 
-// ManagementStatusError 表示 CPA 外层管理通道返回了非预期的非 2xx 状态码。
-// 仅外层 401/403 解包为 cpa.ErrManagementRejected / cpa.ErrManagementClientForbidden；
-// 上游第三方业务 401/403 位于 200 JSON 体的 inner_http_status 字段中，绝不构造此拒绝错误。
+// ManagementStatusError represents a non-2xx outer CPA management response.
+// Only outer HTTP 401/403 unwrap to cpa.ErrManagementRejected /
+// cpa.ErrManagementClientForbidden; inner upstream 401/403 in HTTP 200 JSON bodies
+// never construct this error. Error details use the sanitized projection only
+// and never store or echo raw upstream response bodies.
 type ManagementStatusError struct {
-	Path       string
-	StatusCode int
-	Status     string
-	Body       string
+	Path              string
+	StatusCode        int
+	Status            string
+	Code              string
+	RequestID         string
+	Retryable         bool
+	RetryAfterSeconds int
+	Hint              string
+	Body              string
+}
+
+// NewManagementStatusError builds a sanitized ManagementStatusError from an
+// upstream response without storing the raw body.
+func NewManagementStatusError(path string, statusCode int, statusText string, headers http.Header, rawBody []byte) *ManagementStatusError {
+	proj := ProjectManagementError(statusCode, headers, rawBody, "", 0)
+	if strings.TrimSpace(statusText) == "" {
+		statusText = http.StatusText(statusCode)
+	}
+	return &ManagementStatusError{
+		Path:              path,
+		StatusCode:        statusCode,
+		Status:            statusText,
+		Code:              proj.Code,
+		RequestID:         proj.RequestID,
+		Retryable:         proj.Retryable,
+		RetryAfterSeconds: proj.RetryAfterSeconds,
+		Hint:              proj.Hint,
+		Body:              "",
+	}
+}
+
+// SanitizedProjection returns the structured, secret-free error projection.
+func (e *ManagementStatusError) SanitizedProjection() SanitizedError {
+	if e == nil {
+		return SanitizedError{Code: "upstream_error", Hint: StaticErrorHint(0, "upstream_error")}
+	}
+	code := firstNonEmptyString(e.Code, normalizeFallbackCode("", e.StatusCode))
+	return SanitizedError{
+		Status:            e.StatusCode,
+		Code:              code,
+		RequestID:         e.RequestID,
+		Retryable:         e.Retryable || IsRetryableHTTPStatus(e.StatusCode),
+		RetryAfterSeconds: e.RetryAfterSeconds,
+		Hint:              firstNonEmptyString(e.Hint, StaticErrorHint(e.StatusCode, code)),
+	}
 }
 
 func (e *ManagementStatusError) Error() string {
 	if e == nil {
 		return ""
 	}
-	return fmt.Sprintf("cpaext: management %s failed with HTTP %d (%s)", e.Path, e.StatusCode, e.Status)
+	proj := e.SanitizedProjection()
+	return fmt.Sprintf("cpaext: management %s failed with %s", e.Path, proj.Summary())
 }
 
 func (e *ManagementStatusError) Unwrap() error {
@@ -256,7 +300,8 @@ func (a *Authority) WritePolicy() WritePolicy {
 	return p.Normalized()
 }
 
-// LastConfirmedAtMS 返回最后一次确认 CPA 扩展能力与实例身份一致的 Unix 毫秒时间戳。
+// LastConfirmedAtMS returns the Unix ms timestamp of the last confirmed
+// capabilities and identity snapshot.
 func (a *Authority) LastConfirmedAtMS() int64 {
 	if a == nil {
 		return 0
@@ -265,6 +310,19 @@ func (a *Authority) LastConfirmedAtMS() int64 {
 	ts := a.lastConfirmedAtMS
 	a.mu.RUnlock()
 	return ts
+}
+
+// HasCachedCapability reports whether cap was advertised in the cached
+// capabilities snapshot for the specified connectionEpoch WITHOUT issuing any
+// HTTP request (preventing accidental probes to a switched gateway).
+func (a *Authority) HasCachedCapability(connectionEpoch uint64, cap string) bool {
+	if a == nil || cap == "" {
+		return false
+	}
+	a.mu.RLock()
+	ok := a.hasLastCaps && a.lastCapsEpoch == connectionEpoch && a.lastCaps.HasCapability(cap)
+	a.mu.RUnlock()
+	return ok
 }
 
 // NewStaticManagedAuthority 构造静态 ModeManaged 权威（默认失败关闭为 observe 写入策略）。
@@ -533,7 +591,7 @@ func (a *Authority) DoGuardedWrite(ctx context.Context, spec WriteGuardSpec, req
 		if mgmtKey == "" {
 			return ManagementResponse{}, ErrAuthorityNotConfigured
 		}
-		safeHeaders := SanitizeWriteHeaders(req.Headers, verifiedSnap.ServerID, verifiedSnap.BootID)
+		safeHeaders := SanitizeWriteHeadersWithGuard(req.Headers, verifiedSnap.ServerID, verifiedSnap.BootID, spec.StrictGuard)
 		resp, doErr := a.doHTTP(ctx, baseURL, mgmtKey, posture.ConnectionEpoch, method, cleanPath, safeHeaders, req.Body, false)
 		if doErr != nil {
 			return resp, doErr
@@ -607,7 +665,7 @@ func (a *Authority) DoGuardedWrite(ctx context.Context, spec WriteGuardSpec, req
 			if mgmtKey == "" {
 				return ErrAuthorityNotConfigured
 			}
-			safeHeaders := SanitizeWriteHeaders(req.Headers, verifiedSnap.ServerID, verifiedSnap.BootID)
+			safeHeaders := SanitizeWriteHeadersWithGuard(req.Headers, verifiedSnap.ServerID, verifiedSnap.BootID, spec.StrictGuard)
 			resp, doErr := a.doHTTP(requestCtx, baseURL, mgmtKey, liveEpoch, method, cleanPath, safeHeaders, req.Body, true)
 			out = resp
 			if doErr != nil {
@@ -851,14 +909,9 @@ func (a *Authority) doHTTP(
 		HasConnectionEpoch: true,
 	}
 
-	// 外层 CPA 管理鉴权 401/403 立即返回类型化拒绝错误，便于门禁与调用方识别冻结。
+	// Outer CPA management auth 401/403 returns a typed, sanitized error so the gate can freeze cleanly.
 	if res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden {
-		return resp, &ManagementStatusError{
-			Path:       cleanPath,
-			StatusCode: res.StatusCode,
-			Status:     res.Status,
-			Body:       truncateForError(limited),
-		}
+		return resp, NewManagementStatusError(cleanPath, res.StatusCode, res.Status, res.Header, limited)
 	}
 	return resp, nil
 }
@@ -882,12 +935,7 @@ func (a *Authority) capabilitiesWithMeta(ctx context.Context) (CapabilitiesDTO, 
 		return CapabilitiesDTO{}, false, resp, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return CapabilitiesDTO{}, false, resp, &ManagementStatusError{
-			Path:       CapabilitiesPath,
-			StatusCode: resp.StatusCode,
-			Status:     http.StatusText(resp.StatusCode),
-			Body:       truncateForError(resp.Body),
-		}
+		return CapabilitiesDTO{}, false, resp, NewManagementStatusError(CapabilitiesPath, resp.StatusCode, http.StatusText(resp.StatusCode), resp.Headers, resp.Body)
 	}
 
 	var dto CapabilitiesDTO
@@ -1178,13 +1226,4 @@ func validateManagementV8Path(rawPath string) (string, error) {
 		}
 	}
 	return parsed.RequestURI(), nil
-}
-
-func truncateForError(body []byte) string {
-	const limit = 256
-	trimmed := strings.TrimSpace(string(body))
-	if len(trimmed) <= limit {
-		return trimmed
-	}
-	return trimmed[:limit] + "..."
 }

@@ -73,6 +73,7 @@ func TestConsecutiveDebounceIncompleteResetHysteresisRevokeAndRenewal(t *testing
 		nextBalance    = "10.00"
 		nextComplete   = true
 		nextInnerCode  = http.StatusOK
+		frozenObsMS    int64
 		putCalls       []cpaext.RuntimeOverridePutRequestDTO
 		putBootHeaders []string
 		deleteCalls    []struct {
@@ -120,6 +121,10 @@ func TestConsecutiveDebounceIncompleteResetHysteresisRevokeAndRenewal(t *testing
 			bal := nextBalance
 			comp := nextComplete
 			code := nextInnerCode
+			obs := frozenObsMS
+			if obs == 0 {
+				obs = clk.Now().UnixMilli()
+			}
 			mu.Unlock()
 			rem := bal
 			_ = json.NewEncoder(w).Encode(cpaext.QuotaReadResponseDTO{
@@ -132,7 +137,7 @@ func TestConsecutiveDebounceIncompleteResetHysteresisRevokeAndRenewal(t *testing
 				TargetID:         "p-ds",
 				BindingRev:       "rev-1",
 				InnerHTTPStatus:  code,
-				ObservedAtUnixMS: clk.Now().UnixMilli(),
+				ObservedAtUnixMS: obs,
 				Complete:         comp,
 				Metrics: []cpaext.QuotaMetricDTO{
 					{Key: "balance.CNY", Kind: KindBalance, Pool: PoolShared, Currency: "CNY", Unit: "CNY", Remaining: &rem, Status: MetricStatusNormal},
@@ -263,28 +268,26 @@ func TestConsecutiveDebounceIncompleteResetHysteresisRevokeAndRenewal(t *testing
 		t.Fatalf("expected 1 PUT with rev=1, ttl<=900, boot header=boot-1; got calls=%+v headers=%+v", putCalls, putBootHeaders)
 	}
 	ttlIssued := putCalls[0].TTLSeconds
+	frozenObsMS = clk.Now().UnixMilli()
 	mu.Unlock()
 
-	// 推进到 TTL/2 之后但没有更新后的耗尽样本 -> RenewDueLeases 绝不盲目续期！
+	// Advance past TTL/2 without a fresher observed_at_ms -> ScanDueLeaseRenewals must NOT renew.
 	clk.Advance(time.Duration(ttlIssued/2+5) * time.Second)
 	authSnap, _ := auth.Snapshot(ctx)
-	renewed, err := svc.Outbox().RenewDueLeases(ctx, authSnap, svc.checkFreshEvidenceForRenew)
+	renewed, err := svc.ScanDueLeaseRenewals(ctx, authSnap)
 	if err != nil || renewed != 0 {
 		t.Fatalf("must NOT renew lease at TTL/2 without fresher evidence, got renewed=%d err=%v", renewed, err)
 	}
 
-	// 产生一个更新后的新鲜耗尽快照 -> RenewDueLeases 凭新证据续期（rev=2）！
-	clk.Advance(5 * time.Second)
-	recNow, _ := repo.GetQuotaSnapshot(ctx, "srv-1", "provider", "p-ds", "rev-1", SourceDeepSeek, "", "", "")
-	recNow.LastSuccessAtMS = clk.Now().UnixMilli()
-	recNow.UpdatedAtMS = clk.Now().UnixMilli()
-	_ = repo.UpsertQuotaSnapshot(ctx, recNow, false)
-
-	renewed, err = svc.Outbox().RenewDueLeases(ctx, authSnap, svc.checkFreshEvidenceForRenew)
+	// Unfreeze ObservedAtUnixMS so next RefreshTarget returns genuinely fresher evidence -> rev=2 renewal!
+	clk.Advance(10 * time.Second)
+	mu.Lock()
+	frozenObsMS = 0
+	mu.Unlock()
+	renewed, err = svc.ScanDueLeaseRenewals(ctx, authSnap)
 	if err != nil || renewed != 1 {
 		t.Fatalf("expected 1 renewal with fresh exhausted evidence at TTL/2, got renewed=%d err=%v", renewed, err)
 	}
-	_, _ = svc.Outbox().FlushOutbox(ctx, "srv-1", "boot-1")
 	mu.Lock()
 	if len(putCalls) != 2 || putCalls[1].Revision != 2 {
 		mu.Unlock()

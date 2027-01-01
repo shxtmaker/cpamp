@@ -7,23 +7,18 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/extquota"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaext"
 )
 
-// TestBaselineRepro_V09_FencePolicyRevRollback reproduces V09 (concurrent policy_rev
-// rollback when FenceAndDisable writes back a stale control epoch snapshot).
-// Faithful in-repo conversion of baseline/fence_test.go.
+// TestBaselineRepro_V09_FencePolicyRevRollback verifies V09 (concurrent policy_rev
+// never rolls back when FenceAndDisable executes via BeginPolicyChange + CompleteFence).
 func TestBaselineRepro_V09_FencePolicyRevRollback(t *testing.T) {
-	if os.Getenv("CPAMP_RUN_UNFIXED_BASELINE") != "1" {
-		t.Skip("V09 pending Stage 4 fix; set CPAMP_RUN_UNFIXED_BASELINE=1 to verify baseline defect reproduction")
-	}
-
 	for _, status := range []int{http.StatusOK, http.StatusServiceUnavailable} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			repo := openMigratedRepo(t)
@@ -34,6 +29,13 @@ func TestBaselineRepro_V09_FencePolicyRevRollback(t *testing.T) {
 			}
 			before, err := bump()
 			if err != nil {
+				t.Fatal(err)
+			}
+			if err := repo.UpsertControlEpoch(ctx, extquota.ControlEpoch{
+				InstallationID: "i", ConnectionID: "c", ServerID: "srv", BootID: "boot",
+				ConnectionEpoch: 1, PolicyRev: before, WriterEpoch: 1,
+				ReconcileStatus: extquota.ReconcileStatusActive, UpdatedAtMS: tick,
+			}); err != nil {
 				t.Fatal(err)
 			}
 			concurrent := make(chan uint64, 1)
@@ -81,14 +83,10 @@ func TestBaselineRepro_V09_FencePolicyRevRollback(t *testing.T) {
 	}
 }
 
-// TestBaselineRepro_V14_DuplicateSampleRenewal reproduces V14 (duplicate exhausted
-// sample with identical ObservedAtUnixMS still qualifies for lease renewal at TTL/2).
-// Faithful in-repo conversion of baseline/renew.ps1 using a deterministic fakeClock.
+// TestBaselineRepro_V14_DuplicateSampleRenewal verifies V14 (duplicate exhausted
+// sample with identical ObservedAtUnixMS never qualifies for lease renewal at TTL/2
+// through the unified ScanDueLeaseRenewals -> RefreshTarget pipeline).
 func TestBaselineRepro_V14_DuplicateSampleRenewal(t *testing.T) {
-	if os.Getenv("CPAMP_RUN_UNFIXED_BASELINE") != "1" {
-		t.Skip("V14 pending Stage 4 fix; set CPAMP_RUN_UNFIXED_BASELINE=1 to verify baseline defect reproduction")
-	}
-
 	clk := newFakeClock()
 	repo := openMigratedRepo(t)
 	vault, err := NewSecretVault(repo, []byte("0123456789abcdef0123456789abcdef"))
@@ -250,7 +248,7 @@ func TestBaselineRepro_V14_DuplicateSampleRenewal(t *testing.T) {
 	// Advance past TTL/2 without a fresher sample; renewal must not fire.
 	clk.Advance(time.Duration(ttlIssued/2+5) * time.Second)
 	authSnap, _ := auth.Snapshot(ctx)
-	renewed, err := svc.Outbox().RenewDueLeases(ctx, authSnap, svc.checkFreshEvidenceForRenew)
+	renewed, err := svc.ScanDueLeaseRenewals(ctx, authSnap)
 	if err != nil || renewed != 0 {
 		t.Fatalf("must NOT renew lease at TTL/2 without fresher evidence, got renewed=%d err=%v", renewed, err)
 	}
@@ -268,13 +266,19 @@ func TestBaselineRepro_V14_DuplicateSampleRenewal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	renewed, err = svc.Outbox().RenewDueLeases(ctx, authSnap, svc.checkFreshEvidenceForRenew)
+	renewed, err = svc.ScanDueLeaseRenewals(ctx, authSnap)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("observed=%d success=%d->%d sequence=%d->%d renewed=%d", frozenAt, before.LastSuccessAtMS, after.LastSuccessAtMS, before.ObservationSeq, after.ObservationSeq, renewed)
 	if renewed != 0 {
 		t.Error("duplicate observation qualified for renewal")
+	}
+	mu.Lock()
+	putCount := len(putCalls)
+	mu.Unlock()
+	if putCount != 1 {
+		t.Errorf("expected exactly 1 PUT (no renewal on duplicate sample), got %d", putCount)
 	}
 }
 

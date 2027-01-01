@@ -162,9 +162,10 @@ func TestStage2_V18_AllFourPostReadFailureScenariosZeroMutation(t *testing.T) {
 			if _, err := svc.RefreshTarget(ctx, RefreshRequest{TargetKind: "provider", TargetID: "p-v18", Source: SourceDeepSeek, BypassThrottle: true}); err != nil {
 				t.Fatalf("sample 1: %v", err)
 			}
-			wsBefore, err := repo.GetQuotaWindowState(ctx, "srv-v18", "provider", "p-v18", "rev-v1", SourceDeepSeek, "balance.CNY", "*")
-			if err != nil || wsBefore.ConsecutiveExhausted != 1 {
-				t.Fatalf("expected window count=1 before failure injection, got (%+v, %v)", wsBefore, err)
+			// Check Wave 3 evidence head (sole source of truth for streak/evidence).
+			headsBefore, err := repo.ListEvidenceHeads(ctx, "srv-v18", "boot-v18", "")
+			if err != nil || len(headsBefore) == 0 || headsBefore[0].Streak != 1 {
+				t.Fatalf("expected evidence head streak=1 before failure injection, got (%+v, %v)", headsBefore, err)
 			}
 
 			// 第 2 次有效耗尽样本期间注入采集后复核故障。
@@ -208,13 +209,13 @@ func TestStage2_V18_AllFourPostReadFailureScenariosZeroMutation(t *testing.T) {
 				t.Fatalf("post-read failure must enqueue 0 outbox items, got %d", len(pending))
 			}
 
-			// 断言 2：0 窗口推进（绝不推进到 2）。
-			wsAfter, _ := repo.GetQuotaWindowState(ctx, "srv-v18", "provider", "p-v18", "rev-v1", SourceDeepSeek, "balance.CNY", "*")
-			if wsAfter.ConsecutiveExhausted > 1 {
-				t.Fatalf("post-read failure must NOT advance window state beyond 1, got %+v", wsAfter)
+			// Assertion 2: 0 evidence head streak progression (never advances to 2).
+			headsAfter, _ := repo.ListEvidenceHeads(ctx, "srv-v18", "boot-v18", "")
+			if len(headsAfter) > 0 && headsAfter[0].Streak > 1 {
+				t.Fatalf("post-read failure must NOT advance evidence head streak beyond 1, got %+v", headsAfter)
 			}
-			if sc != "d_catalog_binding_drift" && wsAfter.ConsecutiveExhausted != 1 {
-				t.Fatalf("expected untouched window count=1 on %s, got %+v", sc, wsAfter)
+			if sc != "d_catalog_binding_drift" && (len(headsAfter) == 0 || headsAfter[0].Streak != 1) {
+				t.Fatalf("expected untouched evidence head streak=1 on %s, got %+v", sc, headsAfter)
 			}
 
 			// 断言 3：返回快照带有清晰的只读/未核实原因标注。
@@ -248,7 +249,7 @@ func TestStage2_V18_AllFourPostReadFailureScenariosZeroMutation(t *testing.T) {
 			case r.URL.Path == cpaext.CapabilitiesPath:
 				_ = json.NewEncoder(w).Encode(cpaext.CapabilitiesDTO{
 					ServerID: "srv-rec", IdentityPersisted: true, BootID: "boot-rec", ContractVersion: "v1",
-					Capabilities: []string{cpaext.CapQuotaReadV1, cpaext.CapRuntimeLeaseV1},
+					Capabilities: []string{cpaext.CapQuotaReadV1, cpaext.CapRuntimeLeaseV1, cpaext.CapLeaseGuardV1},
 				})
 			case r.URL.Path == cpaWriterClaimPath:
 				_ = json.NewEncoder(w).Encode(cpaext.WriterClaimResponseDTO{

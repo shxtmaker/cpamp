@@ -173,12 +173,13 @@ func (s *Service) Vault() *SecretVault { return s.vault }
 // Fetcher 返回内部 AdapterFetcher（便于测试桩注入）。
 func (s *Service) Fetcher() *AdapterFetcher { return s.fetcher }
 
-// Start 启动后台定时轮询与 Outbox 续撤 Worker；在 60s Trial Hold 或表未就绪时自动挂起不启动采集。
+// Start launches background polling, half-lease refresh scanning, and the single
+// instance-level outbox dispatcher. Suspended during Trial Hold or write freeze.
 func (s *Service) Start(ctx context.Context) {
 	if s == nil {
 		return
 	}
-	s.outbox.Start(ctx, s.checkFreshEvidenceForRenew)
+	s.outbox.Start(ctx, nil)
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -202,6 +203,9 @@ func (s *Service) Start(ctx context.Context) {
 					continue
 				}
 				s.runPollCycle(ctx)
+				if snap, sErr := s.snapshotAuthorityOrDefault(ctx); sErr == nil && snap.Writable {
+					_, _ = s.ScanDueLeaseRenewals(ctx, snap)
+				}
 			}
 		}
 	}()
@@ -528,16 +532,6 @@ func (s *Service) SaveConfigDetailed(ctx context.Context, cfg ProviderQuotaConfi
 		s.outbox.FenceScopeLocal(src, cfg.TargetKind, cfg.TargetID)
 	}
 
-	// Step 2: Bump policy_rev to invalidate in-flight refresh generations for replaced/disabled sources.
-	policyRev, err := s.repo.BumpPolicyRev(ctx,
-		firstNonEmptyStr(authSnap.InstallationID, "default"),
-		firstNonEmptyStr(authSnap.ConnectionID, "default"),
-		serverID, authSnap.BootID, authSnap.ConnectionEpoch, nowMS,
-	)
-	if err != nil {
-		return SaveConfigResult{}, err
-	}
-
 	thresholdJSON := "{}"
 	if cfg.Threshold != nil {
 		if b, mErr := json.Marshal(cfg.Threshold); mErr == nil {
@@ -590,83 +584,131 @@ func (s *Service) SaveConfigDetailed(ctx context.Context, cfg ProviderQuotaConfi
 		SecretRefID:     secretRefID,
 		CustomEndpoint:  cfg.CustomEndpoint,
 		ExtraConfigJSON: extraJSON,
-		PolicyRev:       policyRev,
 		UpdatedAtMS:     nowMS,
 	}
 
-	// Step 3: Atomically disable old config rows, upsert new config row, and cancel pending
-	// outbox PUTs for all fenced sources inside a single SQLite IMMEDIATE transaction.
-	disabledRecs, cancelledInTx, err := s.repo.SaveQuotaConfigAndDisableOthers(ctx, rec, disableKeys, sourcesToFence, nowMS)
-	if err != nil {
-		return SaveConfigResult{}, err
-	}
-
-	// Step 4: Unfence the new active source (only if enabled with auto action and not itself fenced).
-	if cfg.Enabled && cfg.AutoAction != AutoActionNone && IsPollableSource(cfg.Source) {
-		s.outbox.UnfenceScope(cfg.Source, cfg.TargetKind, cfg.TargetID)
-	}
-
-	// Step 5: Execute external CPA writer/fence for each disabled/replaced source.
-	// Even if CPA is unreachable (fence_pending=true), local fence and DB disablement remain enforced.
-	var fenceRes *FenceResult
-	fencePending := false
 	fenceReason := "quota_auto_action_disabled"
 	if cfg.PreviousSource != "" && cfg.PreviousSource != cfg.Source {
 		fenceReason = "quota_source_switched"
 	} else if cfg.Source == SourceDisabled {
 		fenceReason = "quota_source_disabled"
 	}
-	for i, src := range sourcesToFence {
-		res, _ := s.outbox.FenceAndDisable(ctx, authSnap, FenceRequest{
-			InstallationID: authSnap.InstallationID,
-			ConnectionID:   authSnap.ConnectionID,
-			Source:         src,
-			TargetKind:     cfg.TargetKind,
-			TargetID:       cfg.TargetID,
-			Reason:         fenceReason,
-		})
-		if i == 0 {
-			resCopy := res
-			resCopy.CancelledOutbox += cancelledInTx
-			fenceRes = &resCopy
-		} else if fenceRes != nil {
-			fenceRes.RevokedSlots += res.RevokedSlots
-			fenceRes.CancelledOutbox += res.CancelledOutbox
-			if res.FencedEpoch > fenceRes.FencedEpoch {
-				fenceRes.FencedEpoch = res.FencedEpoch
+
+	instID := firstNonEmptyStr(authSnap.InstallationID, "default")
+	connID := firstNonEmptyStr(authSnap.ConnectionID, "default")
+
+	var (
+		disabledRecs []extquota.QuotaConfigRecord
+		fenceRes     *FenceResult
+		fencePending bool
+	)
+	if w3Ready, _ := s.repo.Wave3SchemaReady(ctx); w3Ready {
+		// Step 2 (Wave 3): Determine positive fence_through if fencing is needed and local writer_epoch is 0.
+		var fenceOverride *uint64
+		if len(sourcesToFence) > 0 {
+			var knownEpoch uint64
+			if ep, epErr := s.repo.GetControlEpoch(ctx, instID, connID); epErr == nil {
+				knownEpoch = ep.WriterEpoch
 			}
-			if res.FencedAtMS > fenceRes.FencedAtMS {
-				fenceRes.FencedAtMS = res.FencedAtMS
-			}
-			if res.PendingReconcile {
-				fenceRes.PendingReconcile = true
-				fenceRes.Status = extquota.ReconcileStatusPendingReconcile
-				fenceRes.ReconcileStatus = extquota.ReconcileStatusPendingReconcile
-				if fenceRes.ErrorMessage == "" {
-					fenceRes.ErrorMessage = res.ErrorMessage
+			if knownEpoch == 0 && s.authority != nil && cpaext.IsGuardedWriteMode(s.authority) && authSnap.ServerID != "" {
+				if listResp, lErr := s.outbox.ReconcileRuntimeOverrides(ctx, authSnap); lErr == nil {
+					if listResp.WriterEpoch > knownEpoch {
+						knownEpoch = listResp.WriterEpoch
+					}
+					if listResp.FencedEpoch > knownEpoch {
+						knownEpoch = listResp.FencedEpoch
+					}
 				}
 			}
+			if knownEpoch > 0 {
+				v := knownEpoch
+				fenceOverride = &v
+			}
 		}
-		if res.PendingReconcile {
+
+		// Step 3 (T3): Single atomic IMMEDIATE tx increments control_rev ONCE,
+		// disables old rows, upserts new row, verifies multi-scope_key ownership,
+		// cancels pending PUTs, invalidates held claims, and records fence ops + audit.
+		beginRes, bErr := s.repo.BeginPolicyChange(ctx, extquota.BeginPolicyChangeRequest{
+			InstallationID:        instID,
+			ConnectionID:          connID,
+			ConnectionEpoch:       authSnap.ConnectionEpoch,
+			ServerID:              serverID,
+			BootID:                authSnap.BootID,
+			WriterID:              s.outbox.writerID,
+			UpsertConfig:          &rec,
+			DisableKeys:           disableKeys,
+			CandidateFenceSources: candidateFenceSources,
+			FenceTargetKind:       cfg.TargetKind,
+			FenceTargetID:         cfg.TargetID,
+			OpIDPrefix:            "cfgfence",
+			FenceThroughOverride:  fenceOverride,
+			Reason:                fenceReason,
+			ActorSession:          actorSession,
+			AuditCategory:         "quota_config",
+			AuditAction:           "upsert",
+			AuditDetailJSON:       fmt.Sprintf(`{"source":%q,"previous_source":%q,"enabled":%t,"auto_action":%q,"poll_interval_sec":%d}`, cfg.Source, cfg.PreviousSource, cfg.Enabled, cfg.AutoAction, cfg.PollIntervalSec),
+			NowMS:                 nowMS,
+		})
+		if bErr != nil {
+			return SaveConfigResult{}, bErr
+		}
+		rec.PolicyRev = beginRes.ControlRev
+		disabledRecs = beginRes.DisabledConfigs
+
+		// Step 4: Unfence the new active source only if enabled with auto action and not fenced by shared ownership.
+		if cfg.Enabled && cfg.AutoAction != AutoActionNone && IsPollableSource(cfg.Source) {
+			s.outbox.UnfenceScope(cfg.Source, cfg.TargetKind, cfg.TargetID)
+		}
+
+		// Step 5: Execute remote fences for persisted FenceOps outside SQLite tx.
+		if len(beginRes.FenceOps) > 0 {
+			execRes, _ := s.outbox.ExecuteFenceOps(ctx, authSnap, beginRes.FenceOps)
+			execRes.ControlRev = beginRes.ControlRev
+			execRes.CancelledOutbox = beginRes.CancelledOutbox
+			execRes.SkippedSharedScopes = beginRes.SkippedSharedScopes
+			fenceRes = &execRes
+			fencePending = execRes.PendingReconcile
+		}
+	} else {
+		// Pre-Wave3 schema compatibility path (legacy unit tests).
+		policyRev, err := s.repo.BumpPolicyRev(ctx, instID, connID, serverID, authSnap.BootID, authSnap.ConnectionEpoch, nowMS)
+		if err != nil {
+			return SaveConfigResult{}, err
+		}
+		rec.PolicyRev = policyRev
+		var cancelledInTx int64
+		disabledRecs, cancelledInTx, err = s.repo.SaveQuotaConfigAndDisableOthers(ctx, rec, disableKeys, sourcesToFence, nowMS)
+		if err != nil {
+			return SaveConfigResult{}, err
+		}
+		if cfg.Enabled && cfg.AutoAction != AutoActionNone && IsPollableSource(cfg.Source) {
+			s.outbox.UnfenceScope(cfg.Source, cfg.TargetKind, cfg.TargetID)
+		}
+		if len(sourcesToFence) > 0 {
+			fenceRes = &FenceResult{
+				Status:          "disabled",
+				ReconcileStatus: extquota.ReconcileStatusPendingReconcile,
+				CancelledOutbox: cancelledInTx,
+			}
 			fencePending = true
 		}
+		_ = s.repo.InsertAuditEvent(ctx, extquota.AuditEventRecord{
+			EventID:      fmt.Sprintf("cfg_%s_%d", cfg.TargetID, nowMS),
+			ServerID:     serverID,
+			Category:     "quota_config",
+			Action:       "upsert",
+			ActorSession: actorSession,
+			TargetID:     cfg.TargetID,
+			DetailJSON:   fmt.Sprintf(`{"source":%q,"previous_source":%q,"enabled":%t,"auto_action":%q,"poll_interval_sec":%d,"disabled_count":%d,"fence_pending":%t}`, cfg.Source, cfg.PreviousSource, cfg.Enabled, cfg.AutoAction, cfg.PollIntervalSec, len(disabledRecs), fencePending),
+			CreatedAtMS:  nowMS,
+		})
 	}
 
 	disabledDTOs := make([]ProviderQuotaConfig, 0, len(disabledRecs))
 	for _, dr := range disabledRecs {
 		disabledDTOs = append(disabledDTOs, s.hydrateConfigSecretMeta(ctx, dr))
 	}
-
-	_ = s.repo.InsertAuditEvent(ctx, extquota.AuditEventRecord{
-		EventID:      fmt.Sprintf("cfg_%s_%d", cfg.TargetID, nowMS),
-		ServerID:     serverID,
-		Category:     "quota_config",
-		Action:       "upsert",
-		ActorSession: actorSession,
-		TargetID:     cfg.TargetID,
-		DetailJSON:   fmt.Sprintf(`{"source":%q,"previous_source":%q,"enabled":%t,"auto_action":%q,"poll_interval_sec":%d,"disabled_count":%d,"fence_pending":%t}`, cfg.Source, cfg.PreviousSource, cfg.Enabled, cfg.AutoAction, cfg.PollIntervalSec, len(disabledDTOs), fencePending),
-		CreatedAtMS:  nowMS,
-	})
 
 	out := s.hydrateConfigSecretMeta(ctx, rec)
 	return SaveConfigResult{
@@ -1003,9 +1045,11 @@ func (s *Service) executeRefreshOnce(
 	prevRec, prevErr := s.repo.GetQuotaSnapshot(ctx, serverID, cfg.TargetKind, cfg.TargetID, bindingRev, cfg.Source, extquota.DefaultPoolKey, extquota.DefaultModelScope, extquota.DefaultWindowKey)
 	hasPrev := prevErr == nil
 
-	// Sampling failure or incomplete pagination: reset all per-window consecutive counters
-	// for this target/binding/source, keep last_success_json with stale=true, never issue leases.
+	// Sampling failure or incomplete pagination: reset all consecutive counters
+	// (in Wave 3 ext_cpa_evidence_heads, preserving consumed watermarks, and in legacy table if present),
+	// keep last_success_json with stale=true, and never issue leases.
 	if fetchErr != nil || !fetchRes.Complete {
+		s.resetEvidenceHeadsOnInterruption(ctx, instID, connID, beforeAuth.ConnectionEpoch, serverID, beforeAuth.BootID, bindingRev, cfg, effectivePolicyRevFrom(cfg, beforePolicyRev), nowMS)
 		_, _ = s.repo.ResetQuotaWindowStatesForTarget(ctx, serverID, cfg.TargetKind, cfg.TargetID, bindingRev, cfg.Source, nowMS)
 
 		errMsg := fetchRes.ErrorMessage
@@ -1099,20 +1143,11 @@ func (s *Service) executeRefreshOnce(
 		return snapDTO, nil
 	}
 
-	// Complete sample: evaluate truth table and track independent per-window consecutive
-	// counters and observation sequences in ext_cpa_provider_quota_window_states (never
-	// copying legacy summary consecutive_exhausted).
+	// Complete sample: evaluate truth table and track independent evidence heads
+	// in ext_cpa_evidence_heads (never using display summary snapshots for streaks or renewal).
 	nextObsSeq := prevRec.ObservationSeq + 1
 	verdicts := EvaluateTruthTable(cfg.Source, cfg.TargetKind, cfg.TargetID, fetchRes.Metrics, fetchRes.HardBlock, cfg.Threshold, nowMS)
 
-	prevWinList, _ := s.repo.ListQuotaWindowStates(ctx, serverID, cfg.TargetKind, cfg.TargetID, bindingRev, cfg.Source)
-	prevWinByKey := make(map[string]extquota.QuotaWindowStateRecord, len(prevWinList))
-	for _, ws := range prevWinList {
-		prevWinByKey[ws.ConstraintID+"|"+normalizeModelScope(ws.ModelScope)] = ws
-	}
-
-	// Index active lease slots by (effect_target_kind, effect_target_id, constraint_id, norm_model_scope)
-	// so recovery revokes ONLY the matching constraint + model_scope slot.
 	activeSlots, _ := s.repo.ListLeaseSlots(ctx, serverID, true)
 	activeByConstraint := make(map[string]extquota.LeaseSlotRecord, len(activeSlots))
 	for _, sl := range activeSlots {
@@ -1126,94 +1161,322 @@ func (s *Service) executeRefreshOnce(
 	if effectivePolicyRev == 0 {
 		effectivePolicyRev = beforePolicyRev
 	}
+	// Distinguish upstream observed_at_ms from local collected_at_ms; never fake timestamps.
 	sampleObservedAtMS := fetchRes.ObservedAtMS
-	if sampleObservedAtMS <= 0 {
-		sampleObservedAtMS = nowMS
+	sampleID := firstNonEmptyStr(fetchRes.JobID, fetchRes.SampleID)
+	futureSkew := sampleObservedAtMS > nowMS+30_000
+	unidentifiable := sampleObservedAtMS <= 0 && sampleID == ""
+
+	w3Ready, _ := s.repo.Wave3SchemaReady(ctx)
+	var prevWinByKey map[string]extquota.QuotaWindowStateRecord
+	if !w3Ready {
+		prevWinList, _ := s.repo.ListQuotaWindowStates(ctx, serverID, cfg.TargetKind, cfg.TargetID, bindingRev, cfg.Source)
+		prevWinByKey = make(map[string]extquota.QuotaWindowStateRecord, len(prevWinList))
+		for _, ws := range prevWinList {
+			prevWinByKey[ws.ConstraintID+"|"+normalizeModelScope(ws.ModelScope)] = ws
+		}
 	}
 
 	maxNextConsecutive := 0
-	canMutateLease := cfg.AutoAction != AutoActionNone && postReadVerified && postReadAuth.Writable && postReadAuth.IdentityPersisted && postReadAuth.ServerID != ""
+	canMutateLease := cfg.AutoAction != AutoActionNone && postReadVerified && postReadAuth.Writable && postReadAuth.IdentityPersisted && postReadAuth.ServerID != "" && !futureSkew && !unidentifiable
 	seenWinKeys := make(map[string]bool, len(verdicts))
+	scopeKey := firstNonEmptyStr(cfg.ScopeKey, extquota.DefaultScopeKey)
 
 	for _, verdict := range verdicts {
 		normScope := normalizeModelScope(verdict.ModelScope)
 		winKey := verdict.ConstraintID + "|" + normScope
 		seenWinKeys[winKey] = true
 
+		// Shared pool safety: when the affected target differs from the input target,
+		// also double-check live catalog binding_rev for the affected pool target.
+		effectBindingRev := bindingRev
+		poolCheckOK := true
+		if canMutateLease && verifyCatalogAfter && (verdict.EffectTargetKind != cfg.TargetKind || verdict.EffectTargetID != cfg.TargetID) {
+			poolRev, poolFound, poolSupported, poolErr := s.resolveTargetBindingRev(ctx, postReadAuth, verdict.EffectTargetKind, verdict.EffectTargetID, true)
+			if !poolSupported || poolErr != nil || !poolFound || isLegacyOrEmptyBindingRev(poolRev) {
+				poolCheckOK = false
+			} else {
+				effectBindingRev = poolRev
+			}
+		}
+
+		slotID := ComputeSlotID(serverID, verdict.EffectTargetKind, verdict.EffectTargetID, effectBindingRev, normScope, cfg.Source, verdict.Reason, verdict.ConstraintID)
+		slotLookupKey := verdict.EffectTargetKind + "|" + verdict.EffectTargetID + "|" + verdict.ConstraintID + "|" + normScope
+		activeSlot, hasActive := activeByConstraint[slotLookupKey]
+		if hasActive {
+			slotID = activeSlot.SlotID
+		}
+
+		if w3Ready {
+			headKey := extquota.EvidenceHeadKey{
+				InstallationID:  instID,
+				ConnectionID:    connID,
+				ConnectionEpoch: postReadAuth.ConnectionEpoch,
+				ServerID:        serverID,
+				BootID:          postReadAuth.BootID,
+				Source:          strings.ToLower(strings.TrimSpace(cfg.Source)),
+				TargetKind:      cfg.TargetKind,
+				TargetID:        cfg.TargetID,
+				BindingRev:      bindingRev,
+				ScopeKey:        scopeKey,
+				ConstraintID:    verdict.ConstraintID,
+				ModelScope:      normScope,
+				SlotID:          slotID,
+			}
+			head, hErr := s.repo.GetEvidenceHead(ctx, headKey)
+			hasHead := hErr == nil
+
+			var isNewDistinctSample bool
+			switch {
+			case futureSkew || unidentifiable:
+				isNewDistinctSample = false
+			case sampleObservedAtMS > 0:
+				isNewDistinctSample = !hasHead || head.ObservedMS <= 0 || sampleObservedAtMS > head.ObservedMS
+			default:
+				// Timestamp-less direct source: compare round-trip sample_id against last/consumed IDs.
+				isNewDistinctSample = sampleID != "" && (!hasHead || (sampleID != head.LastSampleID && sampleID != head.ConsumedSampleID))
+			}
+
+			// Do not regress head watermark on out-of-order older observations.
+			if sampleObservedAtMS > 0 && hasHead && sampleObservedAtMS < head.ObservedMS {
+				continue
+			}
+
+			prevConsecutive := 0
+			if hasHead {
+				prevConsecutive = head.Streak
+				if effectivePolicyRev > 0 && head.ConfigRev > 0 && head.ConfigRev != effectivePolicyRev {
+					prevConsecutive = 0
+				} else if isNewDistinctSample && isResetAtJumped(head.ResetAtMS, verdict.ResetAtMS, sampleObservedAtMS) {
+					prevConsecutive = 0
+				}
+			}
+
+			decision := EvaluateSampleTransition(verdict, prevConsecutive, hasActive, isNewDistinctSample, cfg.Threshold)
+			if decision.NextConsecutiveExhausted > maxNextConsecutive {
+				maxNextConsecutive = decision.NextConsecutiveExhausted
+			}
+
+			nextObservedMS := head.ObservedMS
+			nextLastSampleID := head.LastSampleID
+			if isNewDistinctSample {
+				if sampleObservedAtMS > nextObservedMS {
+					nextObservedMS = sampleObservedAtMS
+				}
+				if sampleID != "" {
+					nextLastSampleID = sampleID
+				}
+			}
+			nextResetAtMS := head.ResetAtMS
+			if verdict.ResetAtMS != nil && *verdict.ResetAtMS > 0 {
+				nextResetAtMS = *verdict.ResetAtMS
+			} else if isNewDistinctSample {
+				nextResetAtMS = 0
+			}
+
+			nextHead := extquota.EvidenceHeadRecord{
+				EvidenceHeadKey:  headKey,
+				ConfigRev:        effectivePolicyRev,
+				ObservedMS:       nextObservedMS,
+				ConsumedMS:       head.ConsumedMS,
+				LastSampleID:     nextLastSampleID,
+				ConsumedSampleID: head.ConsumedSampleID,
+				Streak:           decision.NextConsecutiveExhausted,
+				ResetAtMS:        nextResetAtMS,
+			}
+			evLog := &extquota.PolicyEvidenceRecord{
+				EvidenceID:   fmt.Sprintf("ev_%s_%s_%s_%d_%d", cfg.TargetID, verdict.ConstraintID, normScope, nextObsSeq, nowMS),
+				ServerID:     serverID,
+				TargetKind:   verdict.EffectTargetKind,
+				TargetID:     verdict.EffectTargetID,
+				BindingRev:   effectBindingRev,
+				Source:       cfg.Source,
+				ModelScope:   normScope,
+				ConstraintID: verdict.ConstraintID,
+				Verdict:      verdict.Verdict,
+				SampleCount:  decision.NextConsecutiveExhausted,
+				DetailJSON:   fmt.Sprintf(`{"reason":%q,"decision":%q,"sample_id":%q,"observed_at_ms":%d}`, verdict.Reason, decision.Decision, sampleID, sampleObservedAtMS),
+				ObservedAtMS: nowMS,
+			}
+
+			var (
+				commitReq extquota.CommitEvidenceAndEnqueueRequest
+				enqueued  bool
+			)
+			commitReq = extquota.CommitEvidenceAndEnqueueRequest{
+				ExpectedControlRev: nil,
+				Head:               nextHead,
+				EvidenceLog:        evLog,
+				NowMS:              nowMS,
+			}
+			if beforePolicyRev > 0 {
+				v := beforePolicyRev
+				commitReq.ExpectedControlRev = &v
+			}
+
+			if canMutateLease && poolCheckOK && isNewDistinctSample && !s.outbox.isScopeFenced(cfg.Source, decision.EffectTargetKind, decision.EffectTargetID) {
+				switch decision.Decision {
+				case DecisionLease:
+					if epoch, epErr := s.outbox.ensureWriterClaimForAction(ctx, postReadAuth, cpaext.ActionQuotaAuto); epErr == nil {
+						effDeadlineMS := ComputeEffectiveDeadlineFromEvidenceMS(cfg.PollIntervalSec, sampleObservedAtMS, 0, epoch.WriterExpiresAtMS, decision.ResetAtMS, nowMS)
+						if effDeadlineMS > nowMS {
+							ttlSec := int((effDeadlineMS - nowMS) / 1000)
+							if ttlSec > MaxLeaseTTLSeconds {
+								ttlSec = MaxLeaseTTLSeconds
+							}
+							if ttlSec >= 1 {
+								opID := s.outbox.nextOperationID("put")
+								leaseExpMS := nowMS + int64(ttlSec)*1000
+								if leaseExpMS > effDeadlineMS {
+									leaseExpMS = effDeadlineMS
+								}
+								putSlotID := ComputeSlotID(serverID, decision.EffectTargetKind, decision.EffectTargetID, effectBindingRev, normScope, cfg.Source, decision.Reason, decision.ConstraintID)
+								nextHead.SlotID = putSlotID
+								commitReq.Head = nextHead
+								commitReq.AdvanceConsumed = true
+								commitReq.EnqueueOp = extquota.OutboxOpPut
+								commitReq.Slot = &extquota.LeaseSlotRecord{
+									ServerID:         serverID,
+									SlotID:           putSlotID,
+									BootID:           epoch.BootID,
+									TargetKind:       decision.EffectTargetKind,
+									TargetID:         decision.EffectTargetID,
+									BindingRev:       effectBindingRev,
+									ModelScope:       normScope,
+									Source:           strings.ToLower(strings.TrimSpace(cfg.Source)),
+									Reason:           decision.Reason,
+									ConstraintID:     decision.ConstraintID,
+									Action:           cfg.AutoAction,
+									DesiredState:     extquota.LeaseStateActive,
+									WriterEpoch:      epoch.WriterEpoch,
+									PolicyRev:        effectivePolicyRev,
+									PolicyDeadlineMS: effDeadlineMS,
+									LeaseExpiresAtMS: leaseExpMS,
+									UpdatedAtMS:      nowMS,
+								}
+								commitReq.PayloadFn = func(rev uint64) (string, error) {
+									wire := cpaext.RuntimeOverridePutRequestDTO{
+										OperationID:          opID,
+										TargetKind:           decision.EffectTargetKind,
+										TargetID:             decision.EffectTargetID,
+										BindingRev:           effectBindingRev,
+										ModelScope:           normScope,
+										Source:               strings.ToLower(strings.TrimSpace(cfg.Source)),
+										Reason:               decision.Reason,
+										ConstraintID:         decision.ConstraintID,
+										Action:               cfg.AutoAction,
+										WriterEpoch:          epoch.WriterEpoch,
+										Revision:             rev,
+										TTLSeconds:           ttlSec,
+										PolicyDeadlineUnixMS: effDeadlineMS,
+										RequireAlternative:   requiresAlternativeForAction(cfg.AutoAction),
+									}
+									b, mErr := json.Marshal(wire)
+									return string(b), mErr
+								}
+								commitReq.Guard = &extquota.DeliveryGuardRecord{
+									InstallationID:  instID,
+									ConnectionID:    connID,
+									ConnectionEpoch: postReadAuth.ConnectionEpoch,
+									ControlRev:      beforePolicyRev,
+									PolicyKind:      extquota.GuardPolicyKindQuota,
+									PolicyRev:       effectivePolicyRev,
+									ScopeKey:        scopeKey,
+									InputKind:       cfg.TargetKind,
+									InputID:         cfg.TargetID,
+									InputBindingRev: bindingRev,
+								}
+								enqueued = true
+							}
+						}
+					}
+
+				case DecisionRevoke:
+					if hasActive {
+						if epoch, epErr := s.outbox.ensureWriterClaimForAction(ctx, postReadAuth, cpaext.ActionAutoRecover); epErr == nil {
+							opID := s.outbox.nextOperationID("del")
+							expRev := activeSlot.MaxRevision
+							commitReq.AdvanceConsumed = true
+							commitReq.EnqueueOp = extquota.OutboxOpDelete
+							commitReq.Slot = &extquota.LeaseSlotRecord{
+								ServerID:         serverID,
+								SlotID:           activeSlot.SlotID,
+								BootID:           epoch.BootID,
+								TargetKind:       activeSlot.TargetKind,
+								TargetID:         activeSlot.TargetID,
+								BindingRev:       activeSlot.BindingRev,
+								ModelScope:       activeSlot.ModelScope,
+								Source:           activeSlot.Source,
+								Reason:           activeSlot.Reason,
+								ConstraintID:     activeSlot.ConstraintID,
+								Action:           activeSlot.Action,
+								DesiredState:     extquota.LeaseStateRevoked,
+								WriterEpoch:      epoch.WriterEpoch,
+								PolicyRev:        effectivePolicyRev,
+								LeaseExpiresAtMS: 0,
+								UpdatedAtMS:      nowMS,
+							}
+							commitReq.PayloadFn = func(rev uint64) (string, error) {
+								meta := map[string]any{
+									"operation_id":           opID,
+									"writer_epoch":           epoch.WriterEpoch,
+									"revision":               rev,
+									"boot_id":                epoch.BootID,
+									"expected_slot_revision": expRev,
+								}
+								b, mErr := json.Marshal(meta)
+								return string(b), mErr
+							}
+							commitReq.Guard = &extquota.DeliveryGuardRecord{
+								InstallationID:  instID,
+								ConnectionID:    connID,
+								ConnectionEpoch: postReadAuth.ConnectionEpoch,
+								ControlRev:      beforePolicyRev,
+								PolicyKind:      extquota.GuardPolicyKindQuota,
+								PolicyRev:       effectivePolicyRev,
+								ScopeKey:        scopeKey,
+								ExpectedSlotRev: &expRev,
+								InputKind:       cfg.TargetKind,
+								InputID:         cfg.TargetID,
+								InputBindingRev: bindingRev,
+							}
+							enqueued = true
+						}
+					}
+				}
+			}
+
+			// Single atomic tx commits evidence head advance + revision + outbox + delivery guard (V15).
+			commitRes, cErr := s.repo.CommitEvidenceAndEnqueue(ctx, commitReq)
+			if cErr == nil && enqueued && commitRes.Outbox != nil {
+				s.outbox.rememberOutboxEpoch(*commitRes.Outbox, instID, connID, postReadAuth.ConnectionEpoch)
+				_, _ = s.outbox.WaitForCommand(ctx, commandKeyFromRecord(*commitRes.Outbox))
+			}
+			continue
+		}
+
+		// Pre-Wave3 legacy compatibility path.
 		winState, hasWinState := prevWinByKey[winKey]
 		isNewDistinctSample := !hasWinState || winState.LastObservedAtMS <= 0 || sampleObservedAtMS > winState.LastObservedAtMS
-
 		prevConsecutive := 0
 		if hasWinState {
 			prevConsecutive = winState.ConsecutiveExhausted
-			// Reset ONLY this constraint on policy_rev change or window reset_at jump.
 			if effectivePolicyRev > 0 && winState.PolicyRev > 0 && winState.PolicyRev != effectivePolicyRev {
 				prevConsecutive = 0
 			} else if isNewDistinctSample && isResetAtJumped(winState.LastResetAtMS, verdict.ResetAtMS, sampleObservedAtMS) {
 				prevConsecutive = 0
 			}
 		}
-
-		slotLookupKey := verdict.EffectTargetKind + "|" + verdict.EffectTargetID + "|" + verdict.ConstraintID + "|" + normScope
-		activeSlot, hasActive := activeByConstraint[slotLookupKey]
 		decision := EvaluateSampleTransition(verdict, prevConsecutive, hasActive, isNewDistinctSample, cfg.Threshold)
 		if decision.NextConsecutiveExhausted > maxNextConsecutive {
 			maxNextConsecutive = decision.NextConsecutiveExhausted
 		}
-
-		nextWinObsSeq := winState.ObservationSeq
-		nextLastObservedMS := winState.LastObservedAtMS
-		if isNewDistinctSample {
-			nextWinObsSeq++
-			nextLastObservedMS = sampleObservedAtMS
-		}
-		nextResetAtMS := winState.LastResetAtMS
-		if verdict.ResetAtMS != nil && *verdict.ResetAtMS > 0 {
-			nextResetAtMS = *verdict.ResetAtMS
-		} else if isNewDistinctSample {
-			nextResetAtMS = 0
-		}
-
-		_ = s.repo.UpsertQuotaWindowState(ctx, extquota.QuotaWindowStateRecord{
-			ServerID:             serverID,
-			TargetKind:           cfg.TargetKind,
-			TargetID:             cfg.TargetID,
-			BindingRev:           bindingRev,
-			Source:               cfg.Source,
-			ConstraintID:         verdict.ConstraintID,
-			ModelScope:           normScope,
-			ConsecutiveExhausted: decision.NextConsecutiveExhausted,
-			ObservationSeq:       nextWinObsSeq,
-			LastObservedAtMS:     nextLastObservedMS,
-			LastVerdict:          verdict.Verdict,
-			LastResetAtMS:        nextResetAtMS,
-			PolicyRev:            effectivePolicyRev,
-			UpdatedAtMS:          nowMS,
-		})
-
-		// Record per-constraint policy evaluation evidence.
-		_ = s.repo.InsertPolicyEvidence(ctx, extquota.PolicyEvidenceRecord{
-			EvidenceID:   fmt.Sprintf("ev_%s_%s_%s_%d_%d", cfg.TargetID, verdict.ConstraintID, normScope, nextWinObsSeq, nowMS),
-			ServerID:     serverID,
-			TargetKind:   verdict.EffectTargetKind,
-			TargetID:     verdict.EffectTargetID,
-			BindingRev:   bindingRev,
-			Source:       cfg.Source,
-			ModelScope:   normScope,
-			ConstraintID: verdict.ConstraintID,
-			Verdict:      verdict.Verdict,
-			SampleCount:  decision.NextConsecutiveExhausted,
-			DetailJSON:   fmt.Sprintf(`{"reason":%q,"decision":%q}`, verdict.Reason, decision.Decision),
-			ObservedAtMS: nowMS,
-		})
-
-		if !canMutateLease {
+		if !canMutateLease || !poolCheckOK {
 			continue
 		}
-
 		switch decision.Decision {
 		case DecisionLease:
-			_, _, enqErr := s.outbox.EnqueuePut(ctx, postReadAuth, LeasePutInput{
+			_, boxOut, enqErr := s.outbox.EnqueuePut(ctx, postReadAuth, LeasePutInput{
 				InstallationID:     instID,
 				ConnectionID:       connID,
 				ServerID:           serverID,
@@ -1222,49 +1485,57 @@ func (s *Service) executeRefreshOnce(
 				PolicyRev:          effectivePolicyRev,
 				TargetKind:         decision.EffectTargetKind,
 				TargetID:           decision.EffectTargetID,
-				BindingRev:         bindingRev,
+				BindingRev:         effectBindingRev,
 				ModelScope:         normScope,
 				Source:             cfg.Source,
 				Reason:             decision.Reason,
 				ConstraintID:       decision.ConstraintID,
 				Action:             cfg.AutoAction,
 				PollIntervalSec:    cfg.PollIntervalSec,
+				ObservedAtMS:       sampleObservedAtMS,
+				SampleID:           sampleID,
 				ResetAtMS:          decision.ResetAtMS,
 				RequireAlternative: requiresAlternativeForAction(cfg.AutoAction),
 			})
 			if enqErr == nil {
-				_, _ = s.outbox.FlushOutbox(ctx, serverID, postReadAuth.BootID)
+				_, _ = s.outbox.WaitForCommand(ctx, commandKeyFromRecord(boxOut))
 			}
-
 		case DecisionRevoke:
 			if hasActive {
-				_, _, enqErr := s.outbox.EnqueueDelete(ctx, postReadAuth, LeaseDeleteInput{
-					InstallationID: instID,
-					ConnectionID:   connID,
-					ServerID:       serverID,
-					BootID:         postReadAuth.BootID,
-					SlotID:         activeSlot.SlotID,
-					TargetKind:     activeSlot.TargetKind,
-					TargetID:       activeSlot.TargetID,
-					BindingRev:     activeSlot.BindingRev,
-					ModelScope:     activeSlot.ModelScope,
-					Source:         activeSlot.Source,
-					Reason:         activeSlot.Reason,
-					ConstraintID:   activeSlot.ConstraintID,
-					Action:         activeSlot.Action,
-					PolicyRev:      effectivePolicyRev,
+				expRev := activeSlot.MaxRevision
+				_, boxOut, enqErr := s.outbox.EnqueueDelete(ctx, postReadAuth, LeaseDeleteInput{
+					InstallationID:          instID,
+					ConnectionID:            connID,
+					ServerID:                serverID,
+					BootID:                  postReadAuth.BootID,
+					SlotID:                  activeSlot.SlotID,
+					TargetKind:              activeSlot.TargetKind,
+					TargetID:                activeSlot.TargetID,
+					BindingRev:              activeSlot.BindingRev,
+					ModelScope:              activeSlot.ModelScope,
+					Source:                  activeSlot.Source,
+					Reason:                  activeSlot.Reason,
+					ConstraintID:            activeSlot.ConstraintID,
+					Action:                  activeSlot.Action,
+					PolicyRev:               effectivePolicyRev,
+					ExpectedSlotRevision:    expRev,
+					HasExpectedSlotRevision: expRev > 0,
 				})
 				if enqErr == nil {
-					_, _ = s.outbox.FlushOutbox(ctx, serverID, postReadAuth.BootID)
+					_, _ = s.outbox.WaitForCommand(ctx, commandKeyFromRecord(boxOut))
 				}
 			}
 		}
 	}
 
-	// Interrupt consecutive streak for any previously tracked window omitted from this complete sample.
-	for winKey, oldState := range prevWinByKey {
-		if !seenWinKeys[winKey] && oldState.ConsecutiveExhausted > 0 {
-			_ = s.repo.ResetQuotaWindowState(ctx, serverID, cfg.TargetKind, cfg.TargetID, bindingRev, cfg.Source, oldState.ConstraintID, oldState.ModelScope, nowMS)
+	// Interrupt consecutive streak for any previously tracked head/window omitted from this complete sample.
+	if w3Ready {
+		s.resetOmittedEvidenceHeads(ctx, instID, connID, postReadAuth.ConnectionEpoch, serverID, postReadAuth.BootID, bindingRev, cfg, effectivePolicyRev, seenWinKeys, nowMS)
+	} else {
+		for winKey, oldState := range prevWinByKey {
+			if !seenWinKeys[winKey] && oldState.ConsecutiveExhausted > 0 {
+				_ = s.repo.ResetQuotaWindowState(ctx, serverID, cfg.TargetKind, cfg.TargetID, bindingRev, cfg.Source, oldState.ConstraintID, oldState.ModelScope, nowMS)
+			}
 		}
 	}
 
@@ -1307,47 +1578,76 @@ func (s *Service) executeRefreshOnce(
 	return snapDTO, nil
 }
 
-// checkFreshEvidenceForRenew 为 LeaseOutboxWorker 的 TTL/2 续期检查提供实时新鲜证据核验。
-func (s *Service) checkFreshEvidenceForRenew(ctx context.Context, slot extquota.LeaseSlotRecord) (bool, int, *int64, error) {
-	snaps, err := s.repo.ListQuotaSnapshots(ctx, slot.ServerID, []extquota.TargetFilter{{
-		TargetKind: slot.TargetKind,
-		TargetID:   slot.TargetID,
-	}})
-	if err != nil {
-		return false, 0, nil, err
+// ScanDueLeaseRenewals replaces the deleted summary-based checkFreshEvidenceForRenew
+// path (F2/T4). For each active quota lease slot past TTL/2, it schedules a
+// throttled, 429/backoff-respecting RefreshTarget coalesced with normal polling.
+// Probe-driven codex_degradation slots are excluded so quota scans never renew them.
+func (s *Service) ScanDueLeaseRenewals(ctx context.Context, snap cpaext.AuthoritySnapshot) (int, error) {
+	if s == nil || s.repo == nil {
+		return 0, nil
 	}
-	var matched *extquota.QuotaSnapshotRecord
-	for i := range snaps {
-		sn := &snaps[i]
-		if sn.Source == slot.Source && sn.BindingRev == slot.BindingRev {
-			matched = sn
-			break
-		}
-	}
-	// 严格要求：必须存在比该租约上次更新时间更新的、未过期的完整成功快照，才允许续期！
-	if matched == nil || matched.Stale || matched.LastSuccessAtMS <= slot.UpdatedAtMS || matched.LastSuccessJSON == "" {
-		return false, 0, nil, nil
-	}
-
-	var dto ProviderQuotaSnapshot
-	if err := json.Unmarshal([]byte(matched.LastSuccessJSON), &dto); err != nil {
-		return false, 0, nil, err
-	}
-	pollSec := DefaultPollIntervalSec
-	var threshold *ThresholdConfig
-	if cfgRec, cErr := s.repo.GetQuotaConfig(ctx, slot.ServerID, slot.TargetKind, slot.TargetID, slot.Source, extquota.DefaultScopeKey); cErr == nil {
-		cfgDTO := configRecordToDTO(cfgRec)
-		pollSec = cfgDTO.PollIntervalSec
-		threshold = cfgDTO.Threshold
+	if !cpaext.IsGuardedWriteMode(s.authority) {
+		return 0, nil
 	}
 	nowMS := s.nowFunc().UTC().UnixMilli()
-	verdicts := EvaluateTruthTable(slot.Source, slot.TargetKind, slot.TargetID, dto.Metrics, false, threshold, nowMS)
-	for _, v := range verdicts {
-		if v.ConstraintID == slot.ConstraintID && normalizeModelScope(v.ModelScope) == normalizeModelScope(slot.ModelScope) {
-			return v.Verdict == VerdictExhausted, pollSec, v.ResetAtMS, nil
+	slots, err := s.repo.ListLeaseSlots(ctx, snap.ServerID, true)
+	if err != nil {
+		return 0, err
+	}
+	scheduled := 0
+	for _, slot := range slots {
+		if ctx.Err() != nil {
+			return scheduled, ctx.Err()
+		}
+		if slot.DesiredState != extquota.LeaseStateActive || slot.LeaseExpiresAtMS <= 0 {
+			continue
+		}
+		// Never let quota renewal scan renew probe-driven codex degradation slots.
+		if strings.EqualFold(strings.TrimSpace(slot.Source), "codex_degradation") {
+			continue
+		}
+		if slot.BootID != "" && snap.BootID != "" && slot.BootID != snap.BootID {
+			_, _ = s.repo.ExpireLeaseSlotIfCurrent(ctx, slot.ServerID, slot.SlotID, slot.BootID, slot.WriterEpoch, slot.MaxRevision, nowMS)
+			continue
+		}
+		if nowMS >= slot.LeaseExpiresAtMS {
+			_, _ = s.repo.ExpireLeaseSlotIfCurrent(ctx, slot.ServerID, slot.SlotID, slot.BootID, slot.WriterEpoch, slot.MaxRevision, nowMS)
+			continue
+		}
+		halfPointMS := slot.UpdatedAtMS + (slot.LeaseExpiresAtMS-slot.UpdatedAtMS)/2
+		if nowMS < halfPointMS {
+			continue
+		}
+		if s.outbox != nil && s.outbox.isScopeFenced(slot.Source, slot.TargetKind, slot.TargetID) {
+			continue
+		}
+		// Coalesce with normal polling / backoff / throttle budgets.
+		throttleKey := slot.ServerID + "|" + slot.TargetKind + "|" + slot.TargetID + "|" + slot.Source
+		if s.activeBackoffSeconds(throttleKey, nowMS) > 0 {
+			continue
+		}
+		sfKey := slot.ServerID + "|" + slot.TargetKind + "|" + slot.TargetID + "|" + slot.BindingRev + "|" + slot.Source + "|" + extquota.DefaultScopeKey
+		s.mu.Lock()
+		_, alreadyRunning := s.inFlight[sfKey]
+		s.mu.Unlock()
+		if alreadyRunning {
+			continue
+		}
+		beforeRev := slot.MaxRevision
+		if _, rErr := s.RefreshTarget(ctx, RefreshRequest{
+			TargetKind:     slot.TargetKind,
+			TargetID:       slot.TargetID,
+			BindingRev:     slot.BindingRev,
+			Source:         slot.Source,
+			BypassThrottle: false, // Respect manual/scanner throttle and 429 backoff.
+		}); rErr != nil {
+			continue
+		}
+		if updated, uErr := s.repo.GetLeaseSlot(ctx, slot.ServerID, slot.SlotID); uErr == nil && updated.MaxRevision > beforeRev && updated.DesiredState == extquota.LeaseStateActive {
+			scheduled++
 		}
 	}
-	return false, pollSec, nil, nil
+	return scheduled, nil
 }
 
 // ListLeases 只读列出本地持久化租约槽位与对账状态（表未建时返回 ErrTrialHoldUninitialized）。
@@ -1793,13 +2093,13 @@ func snapshotRecordToDTO(rec extquota.QuotaSnapshotRecord) ProviderQuotaSnapshot
 	if rec.LastAttemptStatus == SnapshotStatusBindingUnverified {
 		dto.Status = SnapshotStatusBindingUnverified
 		dto.ErrorCode = "binding_unverified"
-		dto.ErrorMessage = rec.LastAttemptError
+		dto.ErrorMessage = cpaext.SanitizeLegacyErrorText(rec.LastAttemptError)
 	} else if rec.Stale && rec.LastSuccessAtMS > 0 {
 		dto.Status = SnapshotStatusStale
-		dto.ErrorMessage = rec.LastAttemptError
+		dto.ErrorMessage = cpaext.SanitizeLegacyErrorText(rec.LastAttemptError)
 	} else if rec.LastAttemptStatus == SnapshotStatusError && rec.LastSuccessAtMS == 0 {
 		dto.Status = SnapshotStatusError
-		dto.ErrorMessage = rec.LastAttemptError
+		dto.ErrorMessage = cpaext.SanitizeLegacyErrorText(rec.LastAttemptError)
 	} else if dto.Status == "" {
 		dto.Status = firstNonEmptyStr(rec.LastAttemptStatus, SnapshotStatusOK)
 	}
@@ -1826,6 +2126,100 @@ func isResetAtJumped(prevResetAtMS int64, curResetAtMS *int64, sampleObservedAtM
 		}
 	}
 	return false
+}
+
+func effectivePolicyRevFrom(cfg ProviderQuotaConfig, beforePolicyRev uint64) uint64 {
+	if cfg.PolicyRev > 0 {
+		return cfg.PolicyRev
+	}
+	return beforePolicyRev
+}
+
+// resetEvidenceHeadsOnInterruption clears streak to 0 on all existing Wave 3
+// evidence heads for the target/binding/source/scope while preserving observed_ms,
+// consumed_ms, last_sample_id, and consumed_sample_id watermarks.
+func (s *Service) resetEvidenceHeadsOnInterruption(
+	ctx context.Context,
+	instID, connID string,
+	connEpoch uint64,
+	serverID, bootID, bindingRev string,
+	cfg ProviderQuotaConfig,
+	policyRev uint64,
+	nowMS int64,
+) {
+	if s == nil || s.repo == nil {
+		return
+	}
+	if w3Ready, err := s.repo.Wave3SchemaReady(ctx); err != nil || !w3Ready {
+		return
+	}
+	heads, err := s.repo.ListEvidenceHeads(ctx, serverID, bootID, "")
+	if err != nil {
+		return
+	}
+	normSrc := strings.ToLower(strings.TrimSpace(cfg.Source))
+	scopeKey := firstNonEmptyStr(cfg.ScopeKey, extquota.DefaultScopeKey)
+	for _, h := range heads {
+		if h.InstallationID != instID || h.ConnectionID != connID || h.ConnectionEpoch != connEpoch {
+			continue
+		}
+		if h.Source != normSrc || h.TargetKind != cfg.TargetKind || h.TargetID != cfg.TargetID || h.BindingRev != bindingRev || h.ScopeKey != scopeKey {
+			continue
+		}
+		if h.Streak == 0 {
+			continue
+		}
+		h.Streak = 0
+		if policyRev > 0 {
+			h.ConfigRev = policyRev
+		}
+		_, _ = s.repo.CommitEvidenceAndEnqueue(ctx, extquota.CommitEvidenceAndEnqueueRequest{
+			Head:  h,
+			NowMS: nowMS,
+		})
+	}
+}
+
+// resetOmittedEvidenceHeads clears streak to 0 on any Wave 3 evidence head for
+// the target/binding/source/scope that was omitted from a complete sample.
+func (s *Service) resetOmittedEvidenceHeads(
+	ctx context.Context,
+	instID, connID string,
+	connEpoch uint64,
+	serverID, bootID, bindingRev string,
+	cfg ProviderQuotaConfig,
+	policyRev uint64,
+	seenWinKeys map[string]bool,
+	nowMS int64,
+) {
+	if s == nil || s.repo == nil {
+		return
+	}
+	heads, err := s.repo.ListEvidenceHeads(ctx, serverID, bootID, "")
+	if err != nil {
+		return
+	}
+	normSrc := strings.ToLower(strings.TrimSpace(cfg.Source))
+	scopeKey := firstNonEmptyStr(cfg.ScopeKey, extquota.DefaultScopeKey)
+	for _, h := range heads {
+		if h.InstallationID != instID || h.ConnectionID != connID || h.ConnectionEpoch != connEpoch {
+			continue
+		}
+		if h.Source != normSrc || h.TargetKind != cfg.TargetKind || h.TargetID != cfg.TargetID || h.BindingRev != bindingRev || h.ScopeKey != scopeKey {
+			continue
+		}
+		if seenWinKeys[h.ConstraintID+"|"+normalizeModelScope(h.ModelScope)] || h.Streak == 0 {
+			continue
+		}
+		h.Streak = 0
+		if policyRev > 0 {
+			h.ConfigRev = policyRev
+		}
+		_, _ = s.repo.CommitEvidenceAndEnqueue(ctx, extquota.CommitEvidenceAndEnqueueRequest{
+			Head:  h,
+			NowMS: nowMS,
+		})
+	}
 }
 
 func configRecordToDTO(rec extquota.QuotaConfigRecord) ProviderQuotaConfig {

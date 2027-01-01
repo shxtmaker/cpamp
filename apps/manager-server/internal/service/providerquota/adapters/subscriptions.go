@@ -86,12 +86,12 @@ func (a *cpaSubscriptionAdapter) FetchSubscriptionQuota(
 		targetKind = "auth"
 	}
 	res := providerquota.FetchResult{
-		Source:       a.channelID,
-		TargetKind:   targetKind,
-		TargetID:     strings.TrimSpace(req.TargetID),
-		BindingRev:   strings.TrimSpace(req.BindingRev),
-		ObservedAtMS: nowMS,
-		CanSumKeys:   false,
+		Source:        a.channelID,
+		TargetKind:    targetKind,
+		TargetID:      strings.TrimSpace(req.TargetID),
+		BindingRev:    strings.TrimSpace(req.BindingRev),
+		CollectedAtMS: nowMS,
+		CanSumKeys:    false,
 	}
 	if a.authority == nil {
 		res.ErrorCode = "authority_unavailable"
@@ -172,10 +172,7 @@ func (a *cpaSubscriptionAdapter) FetchSubscriptionQuota(
 			(strings.EqualFold(dto.ErrorCode, "binding_rev_mismatch") || strings.EqualFold(dto.Status, "binding_rev_mismatch")) {
 			res.BindingRev = strings.TrimSpace(dto.BindingRev)
 			res.ErrorCode = "binding_rev_mismatch"
-			res.ErrorMessage = dto.ErrorMessage
-			if res.ErrorMessage == "" {
-				res.ErrorMessage = "target binding_rev mismatch"
-			}
+			res.ErrorMessage = cpaext.StaticErrorHint(http.StatusConflict, "binding_rev_mismatch")
 			return res, fmt.Errorf("%w: expected=%q got=%q", cpaext.ErrBindingRevMismatch, req.BindingRev, dto.BindingRev)
 		}
 	}
@@ -234,10 +231,7 @@ func (a *cpaSubscriptionAdapter) FetchSubscriptionQuota(
 	if strings.EqualFold(dto.Status, "binding_rev_mismatch") || strings.EqualFold(dto.ErrorCode, "binding_rev_mismatch") {
 		res.BindingRev = strings.TrimSpace(dto.BindingRev)
 		res.ErrorCode = "binding_rev_mismatch"
-		res.ErrorMessage = dto.ErrorMessage
-		if res.ErrorMessage == "" {
-			res.ErrorMessage = "target binding_rev mismatch"
-		}
+		res.ErrorMessage = cpaext.StaticErrorHint(http.StatusConflict, "binding_rev_mismatch")
 		return res, fmt.Errorf("%w: expected=%q got=%q", cpaext.ErrBindingRevMismatch, req.BindingRev, dto.BindingRev)
 	}
 	if strings.TrimSpace(req.BindingRev) != "" && strings.TrimSpace(dto.BindingRev) != "" && strings.TrimSpace(dto.BindingRev) != strings.TrimSpace(req.BindingRev) {
@@ -250,6 +244,8 @@ func (a *cpaSubscriptionAdapter) FetchSubscriptionQuota(
 		res.BindingRev = strings.TrimSpace(dto.BindingRev)
 	}
 
+	res.JobID = strings.TrimSpace(dto.JobID)
+	res.CollectedAtMS = a.nowFunc().UTC().UnixMilli()
 	if dto.ObservedAtUnixMS > 0 {
 		res.ObservedAtMS = dto.ObservedAtUnixMS
 	}
@@ -271,10 +267,10 @@ func (a *cpaSubscriptionAdapter) FetchSubscriptionQuota(
 	}
 	if dto.Status == "error" || dto.ErrorCode != "" {
 		res.ErrorCode = dto.ErrorCode
-		if res.ErrorCode == "" {
+		if res.ErrorCode == "" || !cpaext.IsCanonicalErrorCode(res.ErrorCode) {
 			res.ErrorCode = "upstream_quota_error"
 		}
-		res.ErrorMessage = dto.ErrorMessage
+		res.ErrorMessage = cpaext.SanitizeLegacyErrorText(dto.ErrorMessage)
 		if res.ErrorMessage == "" {
 			res.ErrorMessage = fmt.Sprintf("订阅渠道 %s 查账失败", a.channelID)
 		}

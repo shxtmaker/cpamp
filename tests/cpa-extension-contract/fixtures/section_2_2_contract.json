@@ -1,0 +1,87 @@
+{
+  "contract_version": "v1",
+  "required_capabilities": [
+    "runtime_lease_v1",
+    "diagnostic_run_v1",
+    "group_routing_v1",
+    "lease_guard_v1",
+    "diagnostic_binding_v1",
+    "group_binding_guard_v1"
+  ],
+  "strict_headers": {
+    "guard": "X-CPA-Guard",
+    "guard_value": "1",
+    "server_id": "X-CPA-SERVER-ID",
+    "boot_id": "X-CPA-Boot-ID",
+    "writer_epoch": "X-CPA-Writer-Epoch",
+    "slot_revision": "X-CPA-Slot-Revision",
+    "expected_slot_revision": "X-CPA-Expected-Slot-Revision"
+  },
+  "slot_normalization_cases": [
+    {
+      "target_kind": "auth",
+      "raw_model_scope": "gpt-6.3-astra",
+      "expected_model_scope": "*"
+    },
+    {
+      "target_kind": "provider",
+      "raw_model_scope": "",
+      "expected_model_scope": "*"
+    },
+    {
+      "target_kind": "provider",
+      "raw_model_scope": "__ALL__",
+      "expected_model_scope": "*"
+    },
+    {
+      "target_kind": "key",
+      "raw_model_scope": "__all__",
+      "expected_model_scope": "*"
+    },
+    {
+      "target_kind": "provider",
+      "raw_model_scope": "gpt-5.4",
+      "expected_model_scope": "gpt-5.4"
+    }
+  ],
+  "error_codes": {
+    "guard_required": "guard_required",
+    "server_id_mismatch": "server_id_mismatch",
+    "boot_id_mismatch": "boot_id_mismatch",
+    "binding_rev_mismatch": "binding_rev_mismatch",
+    "operation_id_conflict": "operation_id_conflict",
+    "ambiguous_target": "ambiguous_target"
+  },
+  "sample_requests": {
+    "claim": {
+      "operation_id": "op-claim-1",
+      "writer_id": "cpamp-contract-test",
+      "ttl_seconds": 300
+    },
+    "put_slot": {
+      "operation_id": "op-put-1",
+      "writer_id": "cpamp-contract-test",
+      "writer_epoch": 7,
+      "revision": 10,
+      "target_kind": "provider",
+      "target_id": "prov-a",
+      "binding_rev": "rev-1",
+      "model_scope": "gpt-5.4",
+      "source": "codex_degradation",
+      "reason": "gpt_degradation_confirmed",
+      "constraint_id": "gpt_quality_gate",
+      "action": "deprioritize",
+      "ttl_seconds": 300,
+      "require_alternative": true
+    },
+    "fence": {
+      "operation_id": "op-fence-1",
+      "writer_id": "cpamp-contract-test",
+      "min_writer_epoch": 7,
+      "source": "codex_degradation",
+      "target_kind": "provider",
+      "target_id": "prov-a",
+      "reason": "contract_fence_test"
+    }
+  }
+}

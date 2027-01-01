@@ -249,24 +249,25 @@ func (h *Handler) proxyControlledCall(
 		}
 		var statusErr *cpaext.ManagementStatusError
 		if errors.As(errDo, &statusErr) && statusErr.StatusCode >= 400 && statusErr.StatusCode < 600 {
-			if len(statusErr.Body) > 0 && json.Valid([]byte(statusErr.Body)) {
-				w.Header().Set("Content-Type", "application/json; charset=utf-8")
-				w.WriteHeader(statusErr.StatusCode)
-				_, _ = w.Write([]byte(statusErr.Body))
-				return
-			}
-			writeError(w, statusErr.StatusCode, "cpa_oauth_error", "CPA controlled OAuth endpoint rejected request")
+			writeSanitizedProjection(w, statusErr.StatusCode, statusErr.SanitizedProjection())
 			return
 		}
 		writeError(w, http.StatusBadGateway, "cpa_oauth_proxy_failed", "failed to reach CPA controlled OAuth endpoint")
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	statusCode := resp.StatusCode
 	if statusCode == 0 {
 		statusCode = http.StatusOK
 	}
+	// Sanitize non-2xx upstream OAuth error bodies into structured error projections;
+	// preserve required OAuth challenge fields on 2xx success responses.
+	if statusCode >= 400 {
+		proj := cpaext.ProjectManagementError(statusCode, resp.Headers, resp.Body, "cpa_oauth_error", 0)
+		writeSanitizedProjection(w, statusCode, proj)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(statusCode)
 	if len(resp.Body) > 0 {
 		_, _ = w.Write(resp.Body)
@@ -322,6 +323,13 @@ func resolveClientSession(r *http.Request) string {
 		return sess
 	}
 	return strings.TrimSpace(r.Header.Get(cpaext.HeaderClientSession))
+}
+
+func writeSanitizedProjection(w http.ResponseWriter, status int, proj cpaext.SanitizedError) {
+	if proj.RetryAfterSeconds > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(proj.RetryAfterSeconds))
+	}
+	writeJSON(w, status, proj.ToMap())
 }
 
 func writeError(w http.ResponseWriter, status int, code, message string) {

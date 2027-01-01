@@ -203,22 +203,22 @@ func (p WritePolicy) ComputeAllowedActions(
 		return allowed
 	}
 
-	if norm.AllowControlledDisable && caps.HasCapability(CapRuntimeLeaseV1) {
+	if norm.AllowControlledDisable && caps.HasCapability(CapRuntimeLeaseV1) && caps.HasCapability(CapLeaseGuardV1) {
 		allowed = append(allowed, string(ActionControlledDisable))
 	}
 	if caps.HasCapability(CapOAuthExtensionsV1) {
 		allowed = append(allowed, string(ActionOAuthWrite))
 	}
-	if norm.EnabledActions[ActionQuotaAuto] && caps.HasCapability(CapQuotaReadV1) && caps.HasCapability(CapRuntimeLeaseV1) {
+	if norm.EnabledActions[ActionQuotaAuto] && caps.HasCapability(CapQuotaReadV1) && caps.HasCapability(CapRuntimeLeaseV1) && caps.HasCapability(CapLeaseGuardV1) {
 		allowed = append(allowed, string(ActionQuotaAuto))
 	}
-	if norm.EnabledActions[ActionProbeAuto] && caps.HasCapability(CapDiagnosticRunV1) {
+	if norm.EnabledActions[ActionProbeAuto] && caps.HasCapability(CapDiagnosticRunV1) && caps.HasCapability(CapDiagnosticBindingV1) {
 		allowed = append(allowed, string(ActionProbeAuto))
 	}
-	if norm.EnabledActions[ActionAutoRecover] && caps.HasCapability(CapRuntimeLeaseV1) {
+	if norm.EnabledActions[ActionAutoRecover] && caps.HasCapability(CapRuntimeLeaseV1) && caps.HasCapability(CapLeaseGuardV1) {
 		allowed = append(allowed, string(ActionAutoRecover))
 	}
-	if norm.EnabledActions[ActionGroupWrite] && caps.HasCapability(CapGroupRoutingV1) {
+	if norm.EnabledActions[ActionGroupWrite] && caps.HasCapability(CapGroupRoutingV1) && caps.HasCapability(CapGroupBindingGuardV1) {
 		allowed = append(allowed, string(ActionGroupWrite))
 	}
 	sort.Strings(allowed)
@@ -261,8 +261,10 @@ type WriteGuardSpec struct {
 	// ExpectedPolicyRev / ActualPolicyRev 同时非 nil 时严格校验策略代次（区分 0 与未提供）。
 	ExpectedPolicyRev *uint64
 	ActualPolicyRev   *uint64
-	// RequirePersisted 为 true 时要求 CPA server_id 已持久化（identity_persisted=true）。
+	// RequirePersisted forces CPA server_id to be persisted (identity_persisted=true).
 	RequirePersisted bool
+	// StrictGuard attaches X-CPA-Guard: 1 after verifying headers and capabilities.
+	StrictGuard bool
 }
 
 // GuardedWriteAuthority 由生产 *Authority 实现，提供统一的严格写前校验与受保护写入入口。
@@ -274,16 +276,17 @@ type GuardedWriteAuthority interface {
 	DoGuardedWrite(ctx context.Context, spec WriteGuardSpec, req ManagementRequest) (ManagementResponse, error)
 }
 
-// SanitizeWriteHeaders 克隆调用方请求头并强制剔除 Authorization、Host、X-CPA-SERVER-ID 与
-// X-CPA-Boot-ID，随后仅用已核验权威快照写入 X-CPA-SERVER-ID 与 X-CPA-Boot-ID，
-// 防止浏览器或调用方伪造头覆盖安全标识。
+// SanitizeWriteHeaders clones caller headers and strips Authorization, Host,
+// X-CPA-SERVER-ID, X-CPA-Boot-ID, and X-CPA-Guard so untrusted callers cannot
+// spoof identity or guard flags. Verified server/boot IDs are then re-attached.
 func SanitizeWriteHeaders(src http.Header, verifiedServerID, verifiedBootID string) http.Header {
-	out := make(http.Header, len(src)+2)
+	out := make(http.Header, len(src)+3)
 	for k, vals := range src {
 		if strings.EqualFold(k, "Authorization") ||
 			strings.EqualFold(k, "Host") ||
 			strings.EqualFold(k, HeaderServerID) ||
-			strings.EqualFold(k, HeaderBootID) {
+			strings.EqualFold(k, HeaderBootID) ||
+			strings.EqualFold(k, HeaderGuard) {
 			continue
 		}
 		for _, v := range vals {
@@ -295,6 +298,16 @@ func SanitizeWriteHeaders(src http.Header, verifiedServerID, verifiedBootID stri
 	}
 	if bid := strings.TrimSpace(verifiedBootID); bid != "" {
 		out.Set(HeaderBootID, bid)
+	}
+	return out
+}
+
+// SanitizeWriteHeadersWithGuard applies SanitizeWriteHeaders and attaches
+// X-CPA-Guard: 1 when strictGuard is true.
+func SanitizeWriteHeadersWithGuard(src http.Header, verifiedServerID, verifiedBootID string, strictGuard bool) http.Header {
+	out := SanitizeWriteHeaders(src, verifiedServerID, verifiedBootID)
+	if strictGuard {
+		out.Set(HeaderGuard, HeaderGuardStrict)
 	}
 	return out
 }
@@ -356,7 +369,7 @@ func DoGuardedWrite(ctx context.Context, auth GatewayExtensionAuthority, spec Wr
 		return ManagementResponse{}, err
 	}
 	reqCopy := req
-	reqCopy.Headers = SanitizeWriteHeaders(req.Headers, firstNonEmptyString(snap.ServerID, spec.ExpectedServerID), firstNonEmptyString(snap.BootID, spec.ExpectedBootID))
+	reqCopy.Headers = SanitizeWriteHeadersWithGuard(req.Headers, firstNonEmptyString(snap.ServerID, spec.ExpectedServerID), firstNonEmptyString(snap.BootID, spec.ExpectedBootID), spec.StrictGuard)
 	return auth.Do(ctx, reqCopy)
 }
 

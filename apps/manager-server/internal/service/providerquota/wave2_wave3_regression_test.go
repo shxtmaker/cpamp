@@ -348,6 +348,13 @@ func TestF10_RealBindingRevResolutionDriftAndStartupDefaultCleanup(t *testing.T)
 		if err != nil {
 			t.Fatalf("seed delete: %v", err)
 		}
+		if err := repo.InsertDeliveryGuard(ctx, extquota.DeliveryGuardRecord{
+			ServerID: "srv-1", BootID: "boot-1", SlotID: "slot-del-default", WriterEpoch: 1, Revision: boxDel.Revision,
+			InstallationID: "inst-1", ConnectionID: "conn-1", ConnectionEpoch: 1,
+			PolicyKind: extquota.GuardPolicyKindCleanup, ScopeKey: extquota.DefaultScopeKey, GuardState: extquota.GuardStateReady,
+		}); err != nil {
+			t.Fatalf("seed delete guard: %v", err)
+		}
 
 		// Valid PUT with real binding_rev and future deadline must stay pending.
 		_, boxValid, err := repo.AdvanceLeaseSlotAndEnqueueOutbox(ctx, extquota.LeaseSlotRecord{
@@ -363,6 +370,13 @@ func TestF10_RealBindingRevResolutionDriftAndStartupDefaultCleanup(t *testing.T)
 		}, nowMS)
 		if err != nil {
 			t.Fatalf("seed valid put: %v", err)
+		}
+		if err := repo.InsertDeliveryGuard(ctx, extquota.DeliveryGuardRecord{
+			ServerID: "srv-1", BootID: "boot-1", SlotID: "slot-real", WriterEpoch: 1, Revision: boxValid.Revision,
+			InstallationID: "inst-1", ConnectionID: "conn-1", ConnectionEpoch: 1,
+			PolicyKind: extquota.GuardPolicyKindQuota, ScopeKey: extquota.DefaultScopeKey, GuardState: extquota.GuardStateReady,
+		}); err != nil {
+			t.Fatalf("seed valid put guard: %v", err)
 		}
 
 		var putSent, delSent atomic.Int32

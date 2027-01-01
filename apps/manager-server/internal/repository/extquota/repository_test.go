@@ -254,7 +254,37 @@ func TestRepositoryQuotaWindowStatesAndNoLegacyCopy(t *testing.T) {
 	}
 	middleware.ReleaseProcessTrialHold()
 
-	// First write creates the table cleanly without copying legacy summary consecutive_exhausted=2.
+	// Without legacy table DDL, UpsertQuotaWindowState must fail without lazily creating any table.
+	if err := repo.UpsertQuotaWindowState(ctx, QuotaWindowStateRecord{
+		ServerID: "srv-1", TargetKind: "provider", TargetID: "p-oc", BindingRev: "rev-1",
+		Source: "opencode", ConstraintID: "window.5h", ModelScope: "gpt-4",
+		ConsecutiveExhausted: 1, ObservationSeq: 1, LastObservedAtMS: 2000,
+		LastVerdict: "exhausted", LastResetAtMS: 9000, PolicyRev: 1, UpdatedAtMS: 2000,
+	}); !errors.Is(err, ErrLegacyWindowStateTableMissing) {
+		t.Fatalf("UpsertQuotaWindowState without legacy table = %v, want ErrLegacyWindowStateTableMissing", err)
+	}
+	// Simulate a pre-Wave-3 DB that already carries the legacy table for historical reads.
+	if _, err := db.Exec(`
+		CREATE TABLE ext_cpa_provider_quota_window_states (
+			server_id TEXT NOT NULL,
+			target_kind TEXT NOT NULL,
+			target_id TEXT NOT NULL,
+			binding_rev TEXT NOT NULL,
+			source TEXT NOT NULL,
+			constraint_id TEXT NOT NULL,
+			model_scope TEXT NOT NULL,
+			consecutive_exhausted INTEGER NOT NULL DEFAULT 0,
+			observation_seq INTEGER NOT NULL DEFAULT 0,
+			last_observed_at_ms INTEGER NOT NULL DEFAULT 0,
+			last_verdict TEXT NOT NULL DEFAULT '',
+			last_reset_at_ms INTEGER NOT NULL DEFAULT 0,
+			policy_rev INTEGER NOT NULL DEFAULT 0,
+			updated_at_ms INTEGER NOT NULL,
+			PRIMARY KEY (server_id, target_kind, target_id, binding_rev, source, constraint_id, model_scope)
+		);`); err != nil {
+		t.Fatalf("create simulated legacy table: %v", err)
+	}
+	repo.ResetSchemaReadyCache()
 	if err := repo.UpsertQuotaWindowState(ctx, QuotaWindowStateRecord{
 		ServerID: "srv-1", TargetKind: "provider", TargetID: "p-oc", BindingRev: "rev-1",
 		Source: "opencode", ConstraintID: "window.5h", ModelScope: "gpt-4",

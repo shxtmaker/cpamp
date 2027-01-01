@@ -1,0 +1,156 @@
+{
+  "description": "Sanitized CPA redisqueue.queuedUsageDetail JSON samples covering UpstreamTarget + AttemptID + BootID + BusinessSeq + ResponseObservation + TrafficKind isolation (V31).",
+  "business_with_observation": {
+    "timestamp": "2026-12-31T10:00:00Z",
+    "latency_ms": 420,
+    "ttft_ms": 110,
+    "source": "synthetic-plus@example.com",
+    "auth_index": "auth-idx-v31",
+    "client_ip": "127.0.0.1",
+    "resolved_client_ip": "127.0.0.1",
+    "x_forwarded_for": "",
+    "user_agent": "contract-test/1.0",
+    "tokens": {
+      "input_tokens": 120,
+      "output_tokens": 30,
+      "reasoning_tokens": 5,
+      "cached_tokens": 0,
+      "cache_read_tokens": 0,
+      "cache_read_tokens_present": true,
+      "cache_creation_tokens": 0,
+      "total_tokens": 155
+    },
+    "failed": false,
+    "generate": true,
+    "stream": true,
+    "fail": {
+      "status_code": 200
+    },
+    "upstream_endpoint": "https://api.example.com/v1/responses",
+    "upstream_origin": "https://api.example.com",
+    "upstream_transport": "http2",
+    "accounting_version": 2,
+    "provider": "codex",
+    "auth_id": "auth-codex-v31",
+    "executor_type": "codex",
+    "model": "gpt-6.3-astra",
+    "alias": "gpt-6.3-astra",
+    "endpoint": "POST /v1/responses",
+    "auth_type": "oauth",
+    "api_key": "",
+    "is_native_key": false,
+    "request_id": "req-v31-biz-1",
+    "execution_id": "exec-v31-biz-1",
+    "trace_id": "trace-v31-biz-1",
+    "reasoning_effort": "low",
+    "service_tier": "default",
+    "traffic_kind": "business",
+    "logical_request_id": "trace-v31-biz-1",
+    "attempt_id": "exec-v31-biz-1",
+    "boot_id": "boot-v31-1",
+    "business_seq": 7,
+    "response_observation": {
+      "schema_version": 1,
+      "transport": "sse",
+      "request_top_p_source": "default",
+      "response_top_p": 0.94,
+      "response_model": "gpt-6.3-astra-2026",
+      "service_tier": "default",
+      "cf_ray": "999999999-SJC",
+      "cf_ray_pop": "SJC",
+      "observed_at_ms": 1798711200000
+    }
+  },
+  "business_429_usage_limit": {
+    "timestamp": "2026-12-31T10:01:00Z",
+    "latency_ms": 150,
+    "source": "synthetic-plus@example.com",
+    "auth_index": "auth-idx-v31",
+    "tokens": {
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "total_tokens": 0
+    },
+    "failed": true,
+    "fail": {
+      "status_code": 429,
+      "body": "{\"error\":{\"type\":\"usage_limit_reached\",\"resets_in_seconds\":300}}"
+    },
+    "upstream_endpoint": "https://api.example.com/v1/responses",
+    "upstream_origin": "https://api.example.com",
+    "upstream_transport": "http2",
+    "provider": "codex",
+    "auth_id": "auth-codex-v31",
+    "model": "gpt-6.3-astra",
+    "endpoint": "POST /v1/responses",
+    "request_id": "req-v31-biz-429",
+    "traffic_kind": "business",
+    "logical_request_id": "trace-v31-biz-429",
+    "attempt_id": "exec-v31-biz-429",
+    "boot_id": "boot-v31-1",
+    "business_seq": 8
+  },
+  "activation_429_failure": {
+    "timestamp": "2026-12-31T10:02:00Z",
+    "latency_ms": 180,
+    "source": "synthetic-plus@example.com",
+    "auth_index": "auth-idx-v31",
+    "tokens": {
+      "input_tokens": 12,
+      "output_tokens": 0,
+      "total_tokens": 12
+    },
+    "failed": true,
+    "fail": {
+      "status_code": 429,
+      "body": "{\"error\":{\"type\":\"usage_limit_reached\",\"resets_in_seconds\":300}}"
+    },
+    "upstream_endpoint": "https://api.example.com/v1/responses",
+    "upstream_origin": "https://api.example.com",
+    "upstream_transport": "http2",
+    "provider": "codex",
+    "auth_id": "auth-codex-v31",
+    "model": "gpt-6.3-astra",
+    "endpoint": "POST /v1/responses",
+    "request_id": "req-v31-act-429",
+    "traffic_kind": "activation",
+    "logical_request_id": "run-act-v31",
+    "attempt_id": "exec-v31-act-429",
+    "boot_id": "boot-v31-1"
+  },
+  "probe_429_failure": {
+    "timestamp": "2026-12-31T10:03:00Z",
+    "latency_ms": 210,
+    "source": "synthetic-plus@example.com",
+    "auth_index": "auth-idx-v31",
+    "tokens": {
+      "input_tokens": 18,
+      "output_tokens": 4,
+      "total_tokens": 22
+    },
+    "failed": true,
+    "fail": {
+      "status_code": 429,
+      "body": "{\"error\":{\"type\":\"usage_limit_reached\",\"resets_in_seconds\":300}}"
+    },
+    "upstream_endpoint": "https://api.example.com/v1/responses",
+    "upstream_origin": "https://api.example.com",
+    "upstream_transport": "http2",
+    "provider": "codex",
+    "auth_id": "auth-codex-v31",
+    "model": "gpt-6.3-astra",
+    "endpoint": "POST /v1/responses",
+    "request_id": "req-v31-probe-429",
+    "traffic_kind": "probe",
+    "logical_request_id": "run-probe-v31",
+    "attempt_id": "exec-v31-probe-429",
+    "boot_id": "boot-v31-1",
+    "response_observation": {
+      "schema_version": 1,
+      "transport": "http",
+      "request_top_p_source": "default",
+      "response_top_p": 0.91,
+      "response_model": "gpt-6.3-astra"
+    }
+  }
+}

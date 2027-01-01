@@ -259,35 +259,13 @@ type AuditEventRecord struct {
 	CreatedAtMS  int64
 }
 
-// Repository wraps all Wave 1 ext_cpa_* table operations with Trial Hold guards.
+// Repository wraps all Wave 1 & Wave 3 ext_cpa_* table operations with Trial Hold guards.
 type Repository struct {
 	db                    *sql.DB
 	schemaReady           atomic.Bool
+	wave3SchemaReady      atomic.Bool
 	windowStateTableReady atomic.Bool
 }
-
-const createExtCPAProviderQuotaWindowStatesTable = `
-CREATE TABLE IF NOT EXISTS ext_cpa_provider_quota_window_states (
-	server_id TEXT NOT NULL,
-	target_kind TEXT NOT NULL,
-	target_id TEXT NOT NULL,
-	binding_rev TEXT NOT NULL,
-	source TEXT NOT NULL,
-	constraint_id TEXT NOT NULL,
-	model_scope TEXT NOT NULL,
-	consecutive_exhausted INTEGER NOT NULL DEFAULT 0,
-	observation_seq INTEGER NOT NULL DEFAULT 0,
-	last_observed_at_ms INTEGER NOT NULL DEFAULT 0,
-	last_verdict TEXT NOT NULL DEFAULT '',
-	last_reset_at_ms INTEGER NOT NULL DEFAULT 0,
-	policy_rev INTEGER NOT NULL DEFAULT 0,
-	updated_at_ms INTEGER NOT NULL,
-	PRIMARY KEY (server_id, target_kind, target_id, binding_rev, source, constraint_id, model_scope)
-);`
-
-const createExtCPAProviderQuotaWindowStatesIndex = `
-CREATE INDEX IF NOT EXISTS idx_ext_cpa_quota_window_states_target
-ON ext_cpa_provider_quota_window_states (server_id, target_kind, target_id, binding_rev, source);`
 
 // New creates an ext_cpa_* repository instance.
 func New(db *sql.DB) *Repository {
@@ -312,10 +290,30 @@ func (r *Repository) SchemaReady(ctx context.Context) (bool, error) {
 	return ready, nil
 }
 
-// ResetSchemaReadyCache clears cached schema readiness flags (for tests or reconnects).
+// Wave3SchemaReady checks whether all Wave 3 tables exist and match the frozen
+// version 3 checksum and column definitions, caching true in memory.
+func (r *Repository) Wave3SchemaReady(ctx context.Context) (bool, error) {
+	if r == nil || r.db == nil {
+		return false, nil
+	}
+	if r.wave3SchemaReady.Load() {
+		return true, nil
+	}
+	ready, err := sqlite.IsExtCPAWave3SchemaReady(ctx, r.db)
+	if err != nil {
+		return false, err
+	}
+	if ready {
+		r.wave3SchemaReady.Store(true)
+	}
+	return ready, nil
+}
+
+// ResetSchemaReadyCache clears cached schema readiness flags (for tests, unfreeze, or reconnects).
 func (r *Repository) ResetSchemaReadyCache() {
 	if r != nil {
 		r.schemaReady.Store(false)
+		r.wave3SchemaReady.Store(false)
 		r.windowStateTableReady.Store(false)
 	}
 }
@@ -335,30 +333,6 @@ func (r *Repository) hasWindowStateTable(ctx context.Context) (bool, error) {
 		return true, nil
 	}
 	return false, nil
-}
-
-// ensureWindowStateTable lazily creates ext_cpa_provider_quota_window_states on
-// first write outside Trial Hold without ever copying legacy summary counts.
-func (r *Repository) ensureWindowStateTable(ctx context.Context) error {
-	if err := r.guardWrite(ctx); err != nil {
-		return err
-	}
-	if r.windowStateTableReady.Load() {
-		return nil
-	}
-	if err := r.withImmediateTx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
-		if _, err := conn.ExecContext(txCtx, createExtCPAProviderQuotaWindowStatesTable); err != nil {
-			return err
-		}
-		if _, err := conn.ExecContext(txCtx, createExtCPAProviderQuotaWindowStatesIndex); err != nil {
-			return err
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
-	r.windowStateTableReady.Store(true)
-	return nil
 }
 
 func (r *Repository) guardRead(ctx context.Context) error {
@@ -1320,17 +1294,26 @@ func (r *Repository) ListQuotaWindowStates(
 	return out, rows.Err()
 }
 
-// UpsertQuotaWindowState persists one independent constraint/model-scope state.
+// UpsertQuotaWindowState updates the legacy ext_cpa_provider_quota_window_states
+// table only when it already exists. Lazy DDL is forbidden; ext_cpa_evidence_heads
+// (owned by MigrateExtCPAWave3) is the sole source of truth for new evidence/streak state.
 func (r *Repository) UpsertQuotaWindowState(ctx context.Context, rec QuotaWindowStateRecord) error {
-	if err := r.ensureWindowStateTable(ctx); err != nil {
+	if err := r.guardWrite(ctx); err != nil {
 		return err
+	}
+	exists, err := r.hasWindowStateTable(ctx)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return ErrLegacyWindowStateTableMissing
 	}
 	rec.ModelScope = normalizeWindowModelScope(rec.ModelScope)
 	rec.ConstraintID = defaultString(rec.ConstraintID, DefaultConstraint)
 	if rec.UpdatedAtMS == 0 {
 		rec.UpdatedAtMS = nowMillis()
 	}
-	_, err := r.db.ExecContext(ctx,
+	_, err = r.db.ExecContext(ctx,
 		`INSERT INTO ext_cpa_provider_quota_window_states
 		 (server_id, target_kind, target_id, binding_rev, source, constraint_id, model_scope,
 		  consecutive_exhausted, observation_seq, last_observed_at_ms, last_verdict, last_reset_at_ms, policy_rev, updated_at_ms)
@@ -1492,109 +1475,121 @@ func (r *Repository) AdvanceLeaseSlotAndEnqueueOutbox(
 	var outSlot LeaseSlotRecord
 	var outBox LeaseOutboxRecord
 	err := r.withImmediateTx(ctx, func(txCtx context.Context, conn *sql.Conn) error {
-		var curMaxRev int64
-		var curBootID string
-		scanErr := conn.QueryRowContext(txCtx,
-			`SELECT max_revision, boot_id FROM ext_cpa_lease_slots WHERE server_id = ? AND slot_id = ?`,
-			slot.ServerID, slot.SlotID,
-		).Scan(&curMaxRev, &curBootID)
-		if scanErr != nil && !errors.Is(scanErr, sql.ErrNoRows) {
-			return scanErr
-		}
-		var nextRev uint64
-		if errors.Is(scanErr, sql.ErrNoRows) {
-			nextRev = 1
-		} else {
-			nextRev = uint64(max(0, curMaxRev)) + 1
-		}
-		if slot.MaxRevision >= nextRev {
-			nextRev = slot.MaxRevision
-		}
-		slot.MaxRevision = nextRev
-
-		payloadJSON := "{}"
-		if payloadFn != nil {
-			var pErr error
-			payloadJSON, pErr = payloadFn(nextRev)
-			if pErr != nil {
-				return pErr
-			}
-		}
-
-		// 若同一槽位已有未发出的更旧 pending 条目，将其标记为 cancelled，仅投递最新单调修订。
-		if _, err := conn.ExecContext(txCtx,
-			`UPDATE ext_cpa_lease_outbox
-			 SET status = ?, updated_at_ms = ?
-			 WHERE server_id = ? AND slot_id = ? AND status = ? AND revision < ?`,
-			OutboxStatusCancelled, nowMS, slot.ServerID, slot.SlotID, OutboxStatusPending, int64(nextRev),
-		); err != nil {
-			return err
-		}
-
-		if _, err := conn.ExecContext(txCtx,
-			`INSERT INTO ext_cpa_lease_slots
-			 (server_id, slot_id, boot_id, target_kind, target_id, binding_rev, model_scope,
-			  source, reason, constraint_id, action, desired_state, max_revision, writer_epoch,
-			  policy_rev, policy_deadline_ms, lease_expires_at_ms, suppressed, suppressed_reason, updated_at_ms)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT(server_id, slot_id) DO UPDATE SET
-			   boot_id = excluded.boot_id,
-			   target_kind = excluded.target_kind,
-			   target_id = excluded.target_id,
-			   binding_rev = excluded.binding_rev,
-			   model_scope = excluded.model_scope,
-			   source = excluded.source,
-			   reason = excluded.reason,
-			   constraint_id = excluded.constraint_id,
-			   action = excluded.action,
-			   desired_state = excluded.desired_state,
-			   max_revision = excluded.max_revision,
-			   writer_epoch = excluded.writer_epoch,
-			   policy_rev = excluded.policy_rev,
-			   policy_deadline_ms = excluded.policy_deadline_ms,
-			   lease_expires_at_ms = excluded.lease_expires_at_ms,
-			   suppressed = excluded.suppressed,
-			   suppressed_reason = excluded.suppressed_reason,
-			   updated_at_ms = excluded.updated_at_ms`,
-			slot.ServerID, slot.SlotID, slot.BootID, slot.TargetKind, slot.TargetID, slot.BindingRev,
-			slot.ModelScope, slot.Source, slot.Reason, slot.ConstraintID, slot.Action, slot.DesiredState,
-			int64(slot.MaxRevision), int64(slot.WriterEpoch), int64(slot.PolicyRev),
-			slot.PolicyDeadlineMS, slot.LeaseExpiresAtMS, boolToInt(slot.Suppressed), slot.SuppressedReason,
-			slot.UpdatedAtMS,
-		); err != nil {
-			return err
-		}
-
-		outBox = LeaseOutboxRecord{
-			ServerID:      slot.ServerID,
-			BootID:        slot.BootID,
-			SlotID:        slot.SlotID,
-			WriterEpoch:   slot.WriterEpoch,
-			Revision:      nextRev,
-			Op:            op,
-			PayloadJSON:   payloadJSON,
-			Status:        OutboxStatusPending,
-			Attempts:      0,
-			NextRetryAtMS: nowMS,
-			UpdatedAtMS:   nowMS,
-		}
-		if _, err := conn.ExecContext(txCtx,
-			`INSERT INTO ext_cpa_lease_outbox
-			 (server_id, boot_id, slot_id, writer_epoch, revision, op, payload_json,
-			  status, attempts, last_error, next_retry_at_ms, acked_at_ms, updated_at_ms)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, 0, ?)`,
-			outBox.ServerID, outBox.BootID, outBox.SlotID,
-			int64(outBox.WriterEpoch), int64(outBox.Revision),
-			outBox.Op, outBox.PayloadJSON, outBox.Status, outBox.Attempts,
-			outBox.NextRetryAtMS, outBox.UpdatedAtMS,
-		); err != nil {
-			return err
-		}
-
-		outSlot = slot
-		return nil
+		var txErr error
+		outSlot, outBox, txErr = r.advanceLeaseSlotAndEnqueueOutboxInTx(txCtx, conn, slot, op, payloadFn, nowMS)
+		return txErr
 	})
 	return outSlot, outBox, err
+}
+
+func (r *Repository) advanceLeaseSlotAndEnqueueOutboxInTx(
+	txCtx context.Context,
+	conn *sql.Conn,
+	slot LeaseSlotRecord,
+	op string,
+	payloadFn func(revision uint64) (string, error),
+	nowMS int64,
+) (LeaseSlotRecord, LeaseOutboxRecord, error) {
+	var curMaxRev int64
+	var curBootID string
+	scanErr := conn.QueryRowContext(txCtx,
+		`SELECT max_revision, boot_id FROM ext_cpa_lease_slots WHERE server_id = ? AND slot_id = ?`,
+		slot.ServerID, slot.SlotID,
+	).Scan(&curMaxRev, &curBootID)
+	if scanErr != nil && !errors.Is(scanErr, sql.ErrNoRows) {
+		return LeaseSlotRecord{}, LeaseOutboxRecord{}, scanErr
+	}
+	var nextRev uint64
+	if errors.Is(scanErr, sql.ErrNoRows) {
+		nextRev = 1
+	} else {
+		nextRev = uint64(max(0, curMaxRev)) + 1
+	}
+	if slot.MaxRevision >= nextRev {
+		nextRev = slot.MaxRevision
+	}
+	slot.MaxRevision = nextRev
+
+	payloadJSON := "{}"
+	if payloadFn != nil {
+		var pErr error
+		payloadJSON, pErr = payloadFn(nextRev)
+		if pErr != nil {
+			return LeaseSlotRecord{}, LeaseOutboxRecord{}, pErr
+		}
+	}
+
+	// Cancel older pending outbox entries for the same slot so only the latest monotonic revision is delivered.
+	if _, err := conn.ExecContext(txCtx,
+		`UPDATE ext_cpa_lease_outbox
+		 SET status = ?, updated_at_ms = ?
+		 WHERE server_id = ? AND slot_id = ? AND status = ? AND revision < ?`,
+		OutboxStatusCancelled, nowMS, slot.ServerID, slot.SlotID, OutboxStatusPending, int64(nextRev),
+	); err != nil {
+		return LeaseSlotRecord{}, LeaseOutboxRecord{}, err
+	}
+
+	if _, err := conn.ExecContext(txCtx,
+		`INSERT INTO ext_cpa_lease_slots
+		 (server_id, slot_id, boot_id, target_kind, target_id, binding_rev, model_scope,
+		  source, reason, constraint_id, action, desired_state, max_revision, writer_epoch,
+		  policy_rev, policy_deadline_ms, lease_expires_at_ms, suppressed, suppressed_reason, updated_at_ms)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(server_id, slot_id) DO UPDATE SET
+		   boot_id = excluded.boot_id,
+		   target_kind = excluded.target_kind,
+		   target_id = excluded.target_id,
+		   binding_rev = excluded.binding_rev,
+		   model_scope = excluded.model_scope,
+		   source = excluded.source,
+		   reason = excluded.reason,
+		   constraint_id = excluded.constraint_id,
+		   action = excluded.action,
+		   desired_state = excluded.desired_state,
+		   max_revision = excluded.max_revision,
+		   writer_epoch = excluded.writer_epoch,
+		   policy_rev = excluded.policy_rev,
+		   policy_deadline_ms = excluded.policy_deadline_ms,
+		   lease_expires_at_ms = excluded.lease_expires_at_ms,
+		   suppressed = excluded.suppressed,
+		   suppressed_reason = excluded.suppressed_reason,
+		   updated_at_ms = excluded.updated_at_ms`,
+		slot.ServerID, slot.SlotID, slot.BootID, slot.TargetKind, slot.TargetID, slot.BindingRev,
+		slot.ModelScope, slot.Source, slot.Reason, slot.ConstraintID, slot.Action, slot.DesiredState,
+		int64(slot.MaxRevision), int64(slot.WriterEpoch), int64(slot.PolicyRev),
+		slot.PolicyDeadlineMS, slot.LeaseExpiresAtMS, boolToInt(slot.Suppressed), slot.SuppressedReason,
+		slot.UpdatedAtMS,
+	); err != nil {
+		return LeaseSlotRecord{}, LeaseOutboxRecord{}, err
+	}
+
+	outBox := LeaseOutboxRecord{
+		ServerID:      slot.ServerID,
+		BootID:        slot.BootID,
+		SlotID:        slot.SlotID,
+		WriterEpoch:   slot.WriterEpoch,
+		Revision:      nextRev,
+		Op:            op,
+		PayloadJSON:   payloadJSON,
+		Status:        OutboxStatusPending,
+		Attempts:      0,
+		NextRetryAtMS: nowMS,
+		UpdatedAtMS:   nowMS,
+	}
+	if _, err := conn.ExecContext(txCtx,
+		`INSERT INTO ext_cpa_lease_outbox
+		 (server_id, boot_id, slot_id, writer_epoch, revision, op, payload_json,
+		  status, attempts, last_error, next_retry_at_ms, acked_at_ms, updated_at_ms)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, 0, ?)`,
+		outBox.ServerID, outBox.BootID, outBox.SlotID,
+		int64(outBox.WriterEpoch), int64(outBox.Revision),
+		outBox.Op, outBox.PayloadJSON, outBox.Status, outBox.Attempts,
+		outBox.NextRetryAtMS, outBox.UpdatedAtMS,
+	); err != nil {
+		return LeaseSlotRecord{}, LeaseOutboxRecord{}, err
+	}
+
+	return slot, outBox, nil
 }
 
 func (r *Repository) GetLeaseSlot(ctx context.Context, serverID, slotID string) (LeaseSlotRecord, error) {

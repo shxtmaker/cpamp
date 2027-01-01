@@ -164,7 +164,10 @@ func (h *Handler) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		}
 		cnt, err := h.repo.CountPendingReconcile(r.Context(), serverID)
 		if err != nil {
-			return 0
+			cnt = 0
+		}
+		if fCnt, fErr := h.repo.CountPendingFenceOps(r.Context(), serverID); fErr == nil {
+			cnt += fCnt
 		}
 		return cnt
 	}
@@ -237,7 +240,7 @@ func (h *Handler) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		writeError(w, http.StatusBadGateway, "gateway_authority_error", err.Error())
+		writeError(w, http.StatusBadGateway, "gateway_authority_error", cpaext.StaticErrorHint(http.StatusBadGateway, "gateway_authority_error"))
 		return
 	}
 
@@ -340,7 +343,7 @@ func (h *Handler) handleQuotasQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "quota_query_failed", err.Error())
+		writeError(w, http.StatusInternalServerError, "quota_query_failed", "failed to query quota snapshots")
 		return
 	}
 	if items == nil {
@@ -384,7 +387,7 @@ func (h *Handler) handleQuotasConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "quota_config_read_failed", err.Error())
+			writeError(w, http.StatusInternalServerError, "quota_config_read_failed", "failed to read quota configuration")
 			return
 		}
 		if items == nil {
@@ -418,7 +421,7 @@ func (h *Handler) handleQuotasConfig(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusUnprocessableEntity, "invalid_quota_config", err.Error())
 				return
 			}
-			writeError(w, http.StatusInternalServerError, "quota_config_save_failed", err.Error())
+			writeError(w, http.StatusInternalServerError, "quota_config_save_failed", "failed to save quota configuration")
 			return
 		}
 		resp := map[string]any{
@@ -474,7 +477,7 @@ func (h *Handler) handleQuotasRefresh(w http.ResponseWriter, r *http.Request) {
 				if writeRefreshError(w, err) {
 					return
 				}
-				writeError(w, http.StatusInternalServerError, "quota_refresh_failed", err.Error())
+				writeError(w, http.StatusInternalServerError, "quota_refresh_failed", "failed to refresh quota target")
 				return
 			}
 			items = append(items, snap)
@@ -498,7 +501,7 @@ func (h *Handler) handleQuotasRefresh(w http.ResponseWriter, r *http.Request) {
 		if writeRefreshError(w, err) {
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "quota_refresh_failed", err.Error())
+		writeError(w, http.StatusInternalServerError, "quota_refresh_failed", "failed to refresh quota target")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -528,7 +531,7 @@ func (h *Handler) handleQuotasSecrets(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "quota_secrets_read_failed", err.Error())
+			writeError(w, http.StatusInternalServerError, "quota_secrets_read_failed", "failed to list quota secrets")
 			return
 		}
 		if items == nil {
@@ -609,7 +612,7 @@ func (h *Handler) handleQuotasSecrets(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusUnprocessableEntity, "invalid_secret_delete", err.Error())
 				return
 			}
-			writeError(w, http.StatusInternalServerError, "quota_secret_delete_failed", err.Error())
+			writeError(w, http.StatusInternalServerError, "quota_secret_delete_failed", "failed to delete quota secret")
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
@@ -641,7 +644,7 @@ func (h *Handler) handleLeasesList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "leases_read_failed", err.Error())
+		writeError(w, http.StatusInternalServerError, "leases_read_failed", "failed to read runtime lease slots")
 		return
 	}
 	if slots == nil {
@@ -681,7 +684,7 @@ func (h *Handler) handleLeasesFence(w http.ResponseWriter, r *http.Request) {
 			writeTrialHold503(w)
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "lease_fence_failed", err.Error())
+		writeError(w, http.StatusInternalServerError, "lease_fence_failed", "failed to fence runtime leases")
 		return
 	}
 	writeJSON(w, http.StatusOK, res)

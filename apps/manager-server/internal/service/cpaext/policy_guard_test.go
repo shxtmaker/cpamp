@@ -75,15 +75,26 @@ func TestParseWritePolicyFailClosedAndActionAllowlist(t *testing.T) {
 		t.Fatalf("expected 4 ignored unknown tokens, got %v", pMixed.IgnoredActionTokens)
 	}
 
-	// ComputeAllowedActions 同时受 CPA 能力位、写冻结与身份持久化约束。
-	capsFull := CapabilitiesDTO{Capabilities: []string{CapQuotaReadV1, CapRuntimeLeaseV1, CapDiagnosticRunV1, CapGroupRoutingV1}}
+	// ComputeAllowedActions 同时受 CPA 能力位（含 Stage 3 guard 能力）、写冻结与身份持久化约束。
+	capsFull := CapabilitiesDTO{Capabilities: []string{
+		CapQuotaReadV1, CapRuntimeLeaseV1, CapLeaseGuardV1,
+		CapDiagnosticRunV1, CapDiagnosticBindingV1,
+		CapGroupRoutingV1, CapGroupBindingGuardV1,
+	}}
 	gotGuarded := pMixed.ComputeAllowedActions(true, true, false, true, true, capsFull)
 	wantGuarded := []string{"controlled_disable", "group_write", "quota_auto", "reconcile"}
 	if !reflect.DeepEqual(gotGuarded, wantGuarded) {
 		t.Fatalf("ComputeAllowedActions(guarded) = %v, want %v", gotGuarded, wantGuarded)
 	}
-	// 缺少 runtime_lease_v1 时不得公布 quota_auto 或 controlled_disable。
-	capsRoutingOnly := CapabilitiesDTO{Capabilities: []string{CapGroupRoutingV1}}
+	// 缺少 group_binding_guard_v1 或 lease_guard_v1 时不得公布对应写动作（禁止降级为无条件写入）。
+	capsWithoutGuards := CapabilitiesDTO{Capabilities: []string{CapQuotaReadV1, CapRuntimeLeaseV1, CapDiagnosticRunV1, CapGroupRoutingV1}}
+	gotWithoutGuards := pMixed.ComputeAllowedActions(true, true, false, true, true, capsWithoutGuards)
+	wantWithoutGuards := []string{"reconcile"}
+	if !reflect.DeepEqual(gotWithoutGuards, wantWithoutGuards) {
+		t.Fatalf("ComputeAllowedActions(without guard caps) = %v, want %v", gotWithoutGuards, wantWithoutGuards)
+	}
+	// 具备 group_routing_v1 + group_binding_guard_v1 但缺少 runtime_lease_v1 时仅公布 group_write。
+	capsRoutingOnly := CapabilitiesDTO{Capabilities: []string{CapGroupRoutingV1, CapGroupBindingGuardV1}}
 	gotRoutingOnly := pMixed.ComputeAllowedActions(true, true, false, true, true, capsRoutingOnly)
 	wantRoutingOnly := []string{"group_write", "reconcile"}
 	if !reflect.DeepEqual(gotRoutingOnly, wantRoutingOnly) {

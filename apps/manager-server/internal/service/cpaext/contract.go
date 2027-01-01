@@ -24,22 +24,29 @@ const (
 	// HeaderConnectionEpoch propagates Manager's monotonic connection epoch to CPA OAuth sessions.
 	HeaderConnectionEpoch = "X-CPAMP-Connection-Epoch"
 
-	// HeaderWriterEpoch, HeaderSlotRevision, and HeaderBootID carry lease concurrency headers.
-	HeaderWriterEpoch  = "X-CPA-Writer-Epoch"
-	HeaderSlotRevision = "X-CPA-Slot-Revision"
-	HeaderBootID       = "X-CPA-Boot-ID"
+	// HeaderWriterEpoch, HeaderSlotRevision, HeaderBootID, HeaderGuard, and
+	// HeaderExpectedSlotRevision carry strict lease concurrency headers.
+	HeaderWriterEpoch          = "X-CPA-Writer-Epoch"
+	HeaderSlotRevision         = "X-CPA-Slot-Revision"
+	HeaderExpectedSlotRevision = "X-CPA-Expected-Slot-Revision"
+	HeaderBootID               = "X-CPA-Boot-ID"
+	HeaderGuard                = "X-CPA-Guard"
+	HeaderGuardStrict          = "1"
 
 	// TrialHoldUninitializedStatus is returned with HTTP 200 when ext_cpa_* tables
 	// are not yet created during the 60s post-upgrade Trial Hold window.
 	TrialHoldUninitializedStatus = "trial_hold_uninitialized"
 
 	// Capability keys mirrored from CLIProxyAPI /v8/management/extensions/capabilities.
-	CapGroupRoutingV1    = "group_routing_v1"
-	CapRuntimeLeaseV1    = "runtime_lease_v1"
-	CapQuotaReadV1       = "quota_read_v1"
-	CapDiagnosticRunV1   = "diagnostic_run_v1"
-	CapKeyHeadersV1      = "key_headers_v1"
-	CapOAuthExtensionsV1 = "oauth_extensions_v1"
+	CapGroupRoutingV1      = "group_routing_v1"
+	CapGroupBindingGuardV1 = "group_binding_guard_v1"
+	CapRuntimeLeaseV1      = "runtime_lease_v1"
+	CapLeaseGuardV1        = "lease_guard_v1"
+	CapQuotaReadV1         = "quota_read_v1"
+	CapDiagnosticRunV1     = "diagnostic_run_v1"
+	CapDiagnosticBindingV1 = "diagnostic_binding_v1"
+	CapKeyHeadersV1        = "key_headers_v1"
+	CapOAuthExtensionsV1   = "oauth_extensions_v1"
 )
 
 // AuthoritySnapshot captures one consistent point-in-time gateway authority state.
@@ -230,10 +237,11 @@ type GroupRoutingDTO struct {
 
 // ProviderBindingUpsertDTO mirrors CPA ProviderBindingUpsert.
 type ProviderBindingUpsertDTO struct {
-	Kind      string `json:"kind"`
-	StaticID  string `json:"static_id"`
-	Name      string `json:"name,omitempty"`
-	AuthIndex string `json:"auth_index,omitempty"`
+	Kind               string `json:"kind"`
+	StaticID           string `json:"static_id"`
+	ExpectedBindingRev string `json:"expected_binding_rev,omitempty"`
+	Name               string `json:"name,omitempty"`
+	AuthIndex          string `json:"auth_index,omitempty"`
 }
 
 // GroupPolicyDTO mirrors CPA GET/PUT /v8/management/routing/group-policy.
@@ -254,9 +262,11 @@ type GroupPolicyPutRequestDTO struct {
 	ProviderBindings   []ProviderBindingUpsertDTO `json:"provider_bindings,omitempty"`
 }
 
-// RuntimeOverrideSlotDTO mirrors CPA RuntimeOverrideSlot.
+// RuntimeOverrideSlotDTO mirrors CPA RuntimeOverrideSlot, preserving tri-state
+// binding verification fields (status, binding_matched, current_binding_rev).
 type RuntimeOverrideSlotDTO struct {
 	SlotID               string `json:"slot_id"`
+	OperationID          string `json:"operation_id,omitempty"`
 	ServerID             string `json:"server_id"`
 	BootID               string `json:"boot_id"`
 	TargetKind           string `json:"target_kind"`
@@ -269,14 +279,45 @@ type RuntimeOverrideSlotDTO struct {
 	Action               string `json:"action"`
 	WriterEpoch          uint64 `json:"writer_epoch"`
 	Revision             uint64 `json:"revision"`
+	RevokedFromRevision  uint64 `json:"revoked_from_revision,omitempty"`
 	TTLSeconds           int    `json:"ttl_seconds"`
 	RemainingSeconds     int    `json:"remaining_seconds"`
 	PolicyDeadlineUnixMS int64  `json:"policy_deadline_ms,omitempty"`
 	Active               bool   `json:"active"`
 	Suppressed           bool   `json:"suppressed,omitempty"`
 	SuppressedReason     string `json:"suppressed_reason,omitempty"`
+	Status               string `json:"status,omitempty"`
+	BindingMatched       *bool  `json:"binding_matched,omitempty"`
+	CurrentBindingRev    string `json:"current_binding_rev,omitempty"`
 	UpdatedAtUnixMS      int64  `json:"updated_at_ms"`
 	ExpiresAtUnixMS      int64  `json:"expires_at_ms,omitempty"`
+}
+
+// EffectiveStatus resolves the canonical tri-state slot status without inferring
+// live traffic redirection from local Active flags alone:
+// - binding_matched == false -> "binding_mismatch"
+// - explicit terminal/status -> returned when non-empty (except stale "active" when binding is unverified/mismatched)
+// - suppressed == true -> "suppressed"
+// - binding_matched == nil -> "unverified"
+// - binding_matched == true && active && !suppressed -> "active"
+func (s RuntimeOverrideSlotDTO) EffectiveStatus() string {
+	if s.BindingMatched != nil && !*s.BindingMatched {
+		return "binding_mismatch"
+	}
+	switch s.Status {
+	case "binding_mismatch", "suppressed", "expired", "revoked", "unverified":
+		return s.Status
+	}
+	if s.Suppressed {
+		return "suppressed"
+	}
+	if s.BindingMatched == nil {
+		return "unverified"
+	}
+	if s.Active {
+		return "active"
+	}
+	return "unverified"
 }
 
 // QuotaMetricDTO mirrors CPA QuotaMetric.

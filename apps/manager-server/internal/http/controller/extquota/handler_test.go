@@ -103,6 +103,9 @@ func TestControllerCapabilitiesFlatContractSecretsMaskingAndFullFlow(t *testing.
 	if err := sqlite.MigrateExtCPAWave1(db); err != nil {
 		t.Fatalf("MigrateExtCPAWave1: %v", err)
 	}
+	if err := sqlite.MigrateExtCPAWave3(db); err != nil {
+		t.Fatalf("MigrateExtCPAWave3: %v", err)
+	}
 
 	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
 	cpaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -142,6 +145,10 @@ func TestControllerCapabilitiesFlatContractSecretsMaskingAndFullFlow(t *testing.
 				Metrics: []cpaext.QuotaMetricDTO{
 					{Key: "balance.CNY", Kind: providerquota.KindBalance, Pool: providerquota.PoolShared, Currency: "CNY", Unit: "CNY", Remaining: &rem, Status: providerquota.MetricStatusNormal},
 				},
+			})
+		case "/v8/management/routing/runtime-overrides":
+			_ = json.NewEncoder(w).Encode(cpaext.RuntimeOverrideListResponseDTO{
+				ServerID: "srv-live-1", BootID: "boot-live-1", WriterEpoch: 2, FencedEpoch: 0, Slots: []cpaext.RuntimeOverrideSlotDTO{},
 			})
 		case "/v8/management/extensions/writer/fence":
 			_ = json.NewEncoder(w).Encode(cpaext.WriterFenceResponseDTO{
@@ -303,6 +310,9 @@ func TestControllerQuotasConfigF09ReplacementMultiRowAndFencePending(t *testing.
 	if err := sqlite.MigrateExtCPAWave1(db); err != nil {
 		t.Fatalf("MigrateExtCPAWave1: %v", err)
 	}
+	if err := sqlite.MigrateExtCPAWave3(db); err != nil {
+		t.Fatalf("MigrateExtCPAWave3: %v", err)
+	}
 
 	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
 	failFence := false
@@ -313,6 +323,10 @@ func TestControllerQuotasConfigF09ReplacementMultiRowAndFencePending(t *testing.
 			_ = json.NewEncoder(w).Encode(cpaext.CapabilitiesDTO{
 				ServerID: "srv-f09", IdentityPersisted: true, BootID: "boot-f09", ContractVersion: "v1",
 				Capabilities: []string{cpaext.CapQuotaReadV1, cpaext.CapRuntimeLeaseV1},
+			})
+		case "/v8/management/routing/runtime-overrides":
+			_ = json.NewEncoder(w).Encode(cpaext.RuntimeOverrideListResponseDTO{
+				ServerID: "srv-f09", BootID: "boot-f09", WriterEpoch: 3, FencedEpoch: 0, Slots: []cpaext.RuntimeOverrideSlotDTO{},
 			})
 		case "/v8/management/extensions/writer/fence":
 			if failFence {
@@ -424,6 +438,9 @@ func TestControllerStagedSecretAndF15ClearAndF10BindingUnverified(t *testing.T) 
 	defer db.Close()
 	if err := sqlite.MigrateExtCPAWave1(db); err != nil {
 		t.Fatalf("MigrateExtCPAWave1: %v", err)
+	}
+	if err := sqlite.MigrateExtCPAWave3(db); err != nil {
+		t.Fatalf("MigrateExtCPAWave3: %v", err)
 	}
 
 	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
@@ -541,10 +558,18 @@ func TestControllerCapabilitiesAllowedActionsObserveGuardedFreezeAndPendingRecon
 	if err := sqlite.MigrateExtCPAWave1(db); err != nil {
 		t.Fatalf("MigrateExtCPAWave1: %v", err)
 	}
+	if err := sqlite.MigrateExtCPAWave3(db); err != nil {
+		t.Fatalf("MigrateExtCPAWave3: %v", err)
+	}
 
 	curNow := time.Date(2026, 12, 31, 8, 30, 0, 0, time.UTC)
 	persisted := true
-	capsList := []string{cpaext.CapGroupRoutingV1, cpaext.CapRuntimeLeaseV1, cpaext.CapQuotaReadV1, cpaext.CapDiagnosticRunV1}
+	capsList := []string{
+		cpaext.CapGroupRoutingV1, cpaext.CapGroupBindingGuardV1,
+		cpaext.CapRuntimeLeaseV1, cpaext.CapLeaseGuardV1,
+		cpaext.CapQuotaReadV1,
+		cpaext.CapDiagnosticRunV1, cpaext.CapDiagnosticBindingV1,
+	}
 
 	cpaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(cpaext.HeaderServerID, "srv-cap-s2")
@@ -635,7 +660,7 @@ func TestControllerCapabilitiesAllowedActionsObserveGuardedFreezeAndPendingRecon
 	if obsResp.WriteMode != cpaext.WriteModeObserve || obsResp.Writable || obsResp.ReadOnlyReason != cpaext.ReasonWriteModeObserve {
 		t.Fatalf("observe capabilities mismatch: %+v", obsResp)
 	}
-	if len(obsResp.Capabilities) != 4 {
+	if len(obsResp.Capabilities) != 7 {
 		t.Fatalf("raw CPA capabilities must be preserved, got %v", obsResp.Capabilities)
 	}
 	if strings.Join(obsResp.AllowedActions, ",") != "reconcile" {

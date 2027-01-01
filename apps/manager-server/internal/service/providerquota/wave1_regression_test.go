@@ -32,6 +32,9 @@ func openMigratedDB(t *testing.T) (*sql.DB, *extquota.Repository) {
 	if err := sqlite.MigrateExtCPAWave1(db); err != nil {
 		t.Fatalf("MigrateExtCPAWave1: %v", err)
 	}
+	if err := sqlite.MigrateExtCPAWave3(db); err != nil {
+		t.Fatalf("MigrateExtCPAWave3: %v", err)
+	}
 	return db, extquota.New(db)
 }
 
@@ -382,9 +385,9 @@ func TestF01_ResetConditionsAndRestartPersistence(t *testing.T) {
 		if nPuts != 0 {
 			t.Fatalf("first sample after migration must NOT inherit legacy summary count; got %d PUTs", nPuts)
 		}
-		ws, err := repo.GetQuotaWindowState(ctx, "srv-1", "provider", "p-f01", "rev-1", SourceOpenCode, "short", "*")
-		if err != nil || ws.ConsecutiveExhausted != 1 {
-			t.Fatalf("expected window consecutive_exhausted=1, got (%+v, %v)", ws, err)
+		heads, err := repo.ListEvidenceHeads(ctx, "srv-1", "boot-1", "")
+		if err != nil || len(heads) != 1 || heads[0].Streak != 1 {
+			t.Fatalf("expected evidence head streak=1, got (%+v, %v)", heads, err)
 		}
 	})
 
@@ -480,9 +483,9 @@ func TestF01_ResetConditionsAndRestartPersistence(t *testing.T) {
 		if nPuts != 0 {
 			t.Fatalf("duplicate ObservedAtUnixMS must NOT trigger lease; got %d PUTs", nPuts)
 		}
-		ws, _ := repo.GetQuotaWindowState(ctx, "srv-1", "provider", "p-f01", "rev-1", SourceOpenCode, "short", "*")
-		if ws.ConsecutiveExhausted != 1 || ws.ObservationSeq != 1 {
-			t.Fatalf("duplicate sample must keep count=1 seq=1, got %+v", ws)
+		heads, _ := repo.ListEvidenceHeads(ctx, "srv-1", "boot-1", "")
+		if len(heads) != 1 || heads[0].Streak != 1 || heads[0].ObservedMS != fixedObs {
+			t.Fatalf("duplicate sample must keep streak=1 observed_ms=%d, got %+v", fixedObs, heads)
 		}
 
 		// Newer ObservedAtUnixMS advances seq to 2 and triggers lease.
@@ -745,6 +748,13 @@ func TestF02_EffectiveDeadlineDelayCapsAndStartupCleanup(t *testing.T) {
 		if err != nil {
 			t.Fatalf("seed fresh put: %v", err)
 		}
+		if err := repo.InsertDeliveryGuard(ctx, extquota.DeliveryGuardRecord{
+			ServerID: "srv-1", BootID: "boot-1", SlotID: "slot-fresh", WriterEpoch: 1, Revision: boxFresh.Revision,
+			InstallationID: "inst-1", ConnectionID: "conn-1", ConnectionEpoch: 1,
+			PolicyKind: extquota.GuardPolicyKindQuota, ScopeKey: extquota.DefaultScopeKey, GuardState: extquota.GuardStateReady,
+		}); err != nil {
+			t.Fatalf("seed fresh put guard: %v", err)
+		}
 
 		// 4. Pending DELETE (must NEVER be cancelled by startup cleanup).
 		_, boxDel, err := repo.AdvanceLeaseSlotAndEnqueueOutbox(ctx, extquota.LeaseSlotRecord{
@@ -756,6 +766,13 @@ func TestF02_EffectiveDeadlineDelayCapsAndStartupCleanup(t *testing.T) {
 		}, nowMS-50_000)
 		if err != nil {
 			t.Fatalf("seed pending delete: %v", err)
+		}
+		if err := repo.InsertDeliveryGuard(ctx, extquota.DeliveryGuardRecord{
+			ServerID: "srv-1", BootID: "boot-1", SlotID: "slot-del", WriterEpoch: 1, Revision: boxDel.Revision,
+			InstallationID: "inst-1", ConnectionID: "conn-1", ConnectionEpoch: 1,
+			PolicyKind: extquota.GuardPolicyKindCleanup, ScopeKey: extquota.DefaultScopeKey, GuardState: extquota.GuardStateReady,
+		}); err != nil {
+			t.Fatalf("seed pending delete guard: %v", err)
 		}
 
 		// Simulate process restart with new repository & worker.
@@ -885,7 +902,7 @@ func TestF03_OutboxAckReorderingAndFenceIsolation(t *testing.T) {
 		go func() { _, e := worker.FlushOutbox(ctx, "srv-1", "boot-1"); done <- e }()
 		<-putArrived
 
-		// Enqueue & flush DELETE rev 2 while PUT rev 1 ack is blocked.
+		// Enqueue DELETE rev 2 while PUT rev 1 ack is blocked in the single instance-level dispatcher.
 		if _, _, err := worker.EnqueueDelete(ctx, snap, LeaseDeleteInput{
 			SlotID: slot.SlotID, TargetKind: slot.TargetKind, TargetID: slot.TargetID,
 			BindingRev: slot.BindingRev, Source: slot.Source, Reason: slot.Reason,
@@ -893,13 +910,13 @@ func TestF03_OutboxAckReorderingAndFenceIsolation(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("EnqueueDelete: %v", err)
 		}
-		if n, err := worker.FlushOutbox(ctx, "srv-1", "boot-1"); err != nil || n != 1 {
-			t.Fatalf("FlushOutbox(DELETE) = (%d, %v)", n, err)
-		}
-
+		// Release PUT rev 1 first: single dispatcher serializes per-slot revisions so rev 2 runs strictly after rev 1.
 		close(releasePut)
 		if err := <-done; err != nil {
 			t.Fatalf("FlushOutbox(PUT) returned error: %v", err)
+		}
+		if n, err := worker.FlushOutbox(ctx, "srv-1", "boot-1"); err != nil || n != 1 {
+			t.Fatalf("FlushOutbox(DELETE) = (%d, %v)", n, err)
 		}
 
 		after, err := repo.GetLeaseSlot(ctx, "srv-1", slot.SlotID)
@@ -999,7 +1016,7 @@ func TestF03_OutboxAckReorderingAndFenceIsolation(t *testing.T) {
 			go func() { _, e := worker.FlushOutbox(ctx, "srv-1", "boot-1"); done <- e }()
 			<-delArrived
 
-			// Rev 3 PUT enqueued and acked while DELETE rev 2 is still blocked.
+			// Rev 3 PUT enqueued while DELETE rev 2 is still blocked in the single dispatcher.
 			clk.Advance(10 * time.Second)
 			if _, _, err := worker.EnqueuePut(ctx, snap, LeasePutInput{
 				TargetKind: "provider", TargetID: "p-ds", BindingRev: "rev-1", Source: SourceDeepSeek,
@@ -1007,13 +1024,13 @@ func TestF03_OutboxAckReorderingAndFenceIsolation(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("EnqueuePut(3): %v", err)
 			}
-			if n, err := worker.FlushOutbox(ctx, "srv-1", "boot-1"); err != nil || n != 1 {
-				t.Fatalf("FlushOutbox(3) = (%d, %v)", n, err)
-			}
-
+			// Release DELETE rev 2 before dispatching rev 3 (per-slot serial ordering under T5).
 			close(releaseDel)
 			if err := <-done; err != nil {
 				t.Fatalf("FlushOutbox(DELETE rev 2): %v", err)
+			}
+			if n, err := worker.FlushOutbox(ctx, "srv-1", "boot-1"); err != nil || n != 1 {
+				t.Fatalf("FlushOutbox(3) = (%d, %v)", n, err)
 			}
 
 			after, err := repo.GetLeaseSlot(ctx, "srv-1", slot.SlotID)
@@ -1277,6 +1294,10 @@ func TestF09_DisableAndSwitchSourceStopsPollingAndFencesOldSlots(t *testing.T) {
 					Targets: []cpaext.RoutingTargetDTO{
 						{TargetKind: "provider", TargetID: "p-multi", BindingRev: "rev-p-multi-live", Available: true},
 					},
+				})
+			case cpaRuntimeOverridesBasePath:
+				_ = json.NewEncoder(w).Encode(cpaext.RuntimeOverrideListResponseDTO{
+					ServerID: "srv-1", BootID: "boot-1", WriterEpoch: 1, FencedEpoch: 0, Slots: []cpaext.RuntimeOverrideSlotDTO{},
 				})
 			case cpaWriterFencePath:
 				var req cpaext.WriterFenceRequestDTO
@@ -1604,19 +1625,14 @@ func TestF13_BothCooldownAndDeprioritizeRequireAlternative(t *testing.T) {
 			clk.Advance(time.Minute)
 			_, _ = svc.RefreshTarget(ctx, RefreshRequest{TargetKind: "provider", TargetID: "p-f13", BindingRev: "rev-1", Source: SourceDeepSeek, BypassThrottle: true})
 
-			// Advance past TTL/2 (60s for a 120s TTL) with fresh exhausted snapshot and trigger renewal.
+			// Advance past TTL/2 (60s for a 120s TTL) with genuinely newer observed_at_ms
+			// and trigger unified renewal via ScanDueLeaseRenewals.
 			clk.Advance(70 * time.Second)
-			recNow, _ := repo.GetQuotaSnapshot(ctx, "srv-1", "provider", "p-f13", "rev-1", SourceDeepSeek, "", "", "")
-			recNow.LastSuccessAtMS = clk.Now().UnixMilli()
-			recNow.UpdatedAtMS = clk.Now().UnixMilli()
-			_ = repo.UpsertQuotaSnapshot(ctx, recNow, false)
-
 			authSnap, _ := auth.Snapshot(ctx)
-			renewed, err := svc.Outbox().RenewDueLeases(ctx, authSnap, svc.checkFreshEvidenceForRenew)
+			renewed, err := svc.ScanDueLeaseRenewals(ctx, authSnap)
 			if err != nil || renewed != 1 {
-				t.Fatalf("RenewDueLeases = (%d, %v), want (1, nil)", renewed, err)
+				t.Fatalf("ScanDueLeaseRenewals = (%d, %v), want (1, nil)", renewed, err)
 			}
-			_, _ = svc.Outbox().FlushOutbox(ctx, "srv-1", "boot-1")
 
 			mu.Lock()
 			defer mu.Unlock()

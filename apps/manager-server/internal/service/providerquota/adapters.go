@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaext"
@@ -36,8 +37,9 @@ type AdapterFetcher struct {
 	directGetter JSONGetter
 	nowFunc      func() time.Time
 	pollWait     time.Duration
+	sampleSeq    atomic.Uint64
 
-	// 仅限包内单测注入的本地测试 Origin，绝不从用户可写的 ExtraConfig 读取（防 SSRF 绕过）。
+	// Only for package-internal unit tests; never populated from user ExtraConfig.
 	testOriginOverrides map[string]string
 }
 
@@ -57,12 +59,14 @@ func NewAdapterFetcher(authority cpaext.GatewayExtensionAuthority, vault *Secret
 	return f
 }
 
-// Fetch 根据配置执行单次实际采集并返回归一化 FetchResult。
+// Fetch executes a single live collection and returns a normalized FetchResult
+// distinguishing upstream ObservedAtMS, local CollectedAtMS, CPA JobID, and
+// direct single-round-trip SampleID.
 func (f *AdapterFetcher) Fetch(ctx context.Context, serverID, bindingRev string, cfg ProviderQuotaConfig) (FetchResult, error) {
 	source := strings.ToLower(strings.TrimSpace(cfg.Source))
 	nowMS := f.nowFunc().UTC().UnixMilli()
 
-	// 1. 优先检查已注册的 Wave 3 订阅积分联动扩展接口 SubscriptionQuotaProvider。
+	// 1. Registered Wave 3 coding subscription quota adapters.
 	if subProvider, ok := LookupSubscriptionProvider(source); ok {
 		res, err := subProvider.FetchSubscriptionQuota(ctx, SubscriptionQuotaRequest{
 			ServerID:    serverID,
@@ -73,8 +77,8 @@ func (f *AdapterFetcher) Fetch(ctx context.Context, serverID, bindingRev string,
 			AccountID:   cfg.AccountID,
 			ExtraConfig: cfg.ExtraConfig,
 		})
-		if res.ObservedAtMS == 0 {
-			res.ObservedAtMS = nowMS
+		if res.CollectedAtMS == 0 {
+			res.CollectedAtMS = nowMS
 		}
 		res.Source = source
 		res.TargetKind = cfg.TargetKind
@@ -98,8 +102,8 @@ func (f *AdapterFetcher) Fetch(ctx context.Context, serverID, bindingRev string,
 					AccountID:   cfg.AccountID,
 					ExtraConfig: cfg.ExtraConfig,
 				})
-				if res.ObservedAtMS == 0 {
-					res.ObservedAtMS = nowMS
+				if res.CollectedAtMS == 0 {
+					res.CollectedAtMS = nowMS
 				}
 				res.Source = SourceSubscription
 				res.TargetKind = cfg.TargetKind
@@ -114,7 +118,7 @@ func (f *AdapterFetcher) Fetch(ctx context.Context, serverID, bindingRev string,
 		}
 	}
 
-	// 2. Manager 侧独立加密凭据直连来源（即使官方 CPA v8 不支持扩展接口，只读查账仍正常工作）。
+	// 2. Direct Manager-side encrypted credential sources.
 	switch source {
 	case SourceOpenRouterAccount:
 		return f.fetchOpenRouterAccount(ctx, serverID, bindingRev, cfg)
@@ -124,19 +128,28 @@ func (f *AdapterFetcher) Fetch(ctx context.Context, serverID, bindingRev string,
 		return f.fetchNewAPIUser(ctx, serverID, bindingRev, cfg)
 	}
 
-	// 3. 其余来源经 CPA /v8/management/extensions/quota-read 固定白名单模板采集（CPA 持有 API Key）。
+	// 3. CPA /v8/management/extensions/quota-read sources.
 	return f.fetchViaCPAQuotaRead(ctx, serverID, bindingRev, cfg)
+}
+
+func (f *AdapterFetcher) nextDirectSampleID(source, targetID string, collectedAtMS int64, hdr http.Header) string {
+	reqID := cpaext.ExtractSafeRequestID(hdr, nil)
+	if reqID != "" {
+		return fmt.Sprintf("direct:%s:%s:%s", source, targetID, reqID)
+	}
+	seq := f.sampleSeq.Add(1)
+	return fmt.Sprintf("direct:%s:%s:%d:%d", source, targetID, collectedAtMS, seq)
 }
 
 func (f *AdapterFetcher) fetchOpenRouterAccount(ctx context.Context, serverID, bindingRev string, cfg ProviderQuotaConfig) (FetchResult, error) {
 	nowMS := f.nowFunc().UTC().UnixMilli()
 	res := FetchResult{
-		Source:       SourceOpenRouterAccount,
-		TargetKind:   cfg.TargetKind,
-		TargetID:     cfg.TargetID,
-		BindingRev:   bindingRev,
-		ObservedAtMS: nowMS,
-		CanSumKeys:   false,
+		Source:        SourceOpenRouterAccount,
+		TargetKind:    cfg.TargetKind,
+		TargetID:      cfg.TargetID,
+		BindingRev:    bindingRev,
+		CollectedAtMS: nowMS,
+		CanSumKeys:    false,
 	}
 	secret, err := f.resolveConfigSecret(ctx, serverID, cfg)
 	if err != nil {
@@ -155,12 +168,13 @@ func (f *AdapterFetcher) fetchOpenRouterAccount(ctx context.Context, serverID, b
 	res.RetryAfterSeconds = parseRetryAfterHeader(hdr)
 	if err != nil {
 		res.ErrorCode = "upstream_request_failed"
-		res.ErrorMessage = RedactSecrets(err.Error(), secret)
+		res.ErrorMessage = cpaext.SanitizeLegacyErrorText(RedactSecrets(err.Error(), secret))
 		return res, errors.New(res.ErrorMessage)
 	}
 	if status < 200 || status >= 300 {
-		res.ErrorCode = fmt.Sprintf("http_%d", status)
-		res.ErrorMessage = fmt.Sprintf("OpenRouter 账户查询失败 (HTTP %d)", status)
+		proj := cpaext.ProjectManagementError(status, hdr, nil, "upstream_http_error", nowMS)
+		res.ErrorCode = proj.Code
+		res.ErrorMessage = proj.Summary()
 		return res, errors.New(res.ErrorMessage)
 	}
 	metrics, parseErr := ParseOpenRouterAccountPayload(body)
@@ -170,6 +184,9 @@ func (f *AdapterFetcher) fetchOpenRouterAccount(ctx context.Context, serverID, b
 		return res, parseErr
 	}
 	NormalizeMetrics(metrics)
+	collectedMS := f.nowFunc().UTC().UnixMilli()
+	res.CollectedAtMS = collectedMS
+	res.SampleID = f.nextDirectSampleID(SourceOpenRouterAccount, cfg.TargetID, collectedMS, hdr)
 	res.Complete = true
 	res.Metrics = metrics
 	res.WalletID = "openrouter-account:" + cfg.SecretRefID
@@ -179,12 +196,12 @@ func (f *AdapterFetcher) fetchOpenRouterAccount(ctx context.Context, serverID, b
 func (f *AdapterFetcher) fetchOpenDesign(ctx context.Context, serverID, bindingRev string, cfg ProviderQuotaConfig) (FetchResult, error) {
 	nowMS := f.nowFunc().UTC().UnixMilli()
 	res := FetchResult{
-		Source:       SourceOpenDesign,
-		TargetKind:   cfg.TargetKind,
-		TargetID:     cfg.TargetID,
-		BindingRev:   bindingRev,
-		ObservedAtMS: nowMS,
-		CanSumKeys:   false,
+		Source:        SourceOpenDesign,
+		TargetKind:    cfg.TargetKind,
+		TargetID:      cfg.TargetID,
+		BindingRev:    bindingRev,
+		CollectedAtMS: nowMS,
+		CanSumKeys:    false,
 	}
 	workspaceID := strings.TrimSpace(cfg.WorkspaceID)
 	if !isSafeResourceID(workspaceID) {
@@ -211,12 +228,13 @@ func (f *AdapterFetcher) fetchOpenDesign(ctx context.Context, serverID, bindingR
 	res.RetryAfterSeconds = parseRetryAfterHeader(idHdr)
 	if err != nil {
 		res.ErrorCode = "upstream_request_failed"
-		res.ErrorMessage = RedactSecrets(err.Error(), cookie)
+		res.ErrorMessage = cpaext.SanitizeLegacyErrorText(RedactSecrets(err.Error(), cookie))
 		return res, errors.New(res.ErrorMessage)
 	}
 	if idStatus < 200 || idStatus >= 300 {
-		res.ErrorCode = fmt.Sprintf("http_%d", idStatus)
-		res.ErrorMessage = fmt.Sprintf("OpenDesign 身份校验失败 (HTTP %d)", idStatus)
+		proj := cpaext.ProjectManagementError(idStatus, idHdr, nil, "upstream_http_error", nowMS)
+		res.ErrorCode = proj.Code
+		res.ErrorMessage = proj.Summary()
 		return res, errors.New(res.ErrorMessage)
 	}
 	if strVal(idBody["workspaceId"]) != workspaceID || strings.TrimSpace(strVal(idBody["workspaceMemberId"])) == "" {
@@ -236,12 +254,13 @@ func (f *AdapterFetcher) fetchOpenDesign(ctx context.Context, serverID, bindingR
 	}
 	if err != nil {
 		res.ErrorCode = "upstream_request_failed"
-		res.ErrorMessage = RedactSecrets(err.Error(), cookie)
+		res.ErrorMessage = cpaext.SanitizeLegacyErrorText(RedactSecrets(err.Error(), cookie))
 		return res, errors.New(res.ErrorMessage)
 	}
 	if usageStatus < 200 || usageStatus >= 300 {
-		res.ErrorCode = fmt.Sprintf("http_%d", usageStatus)
-		res.ErrorMessage = fmt.Sprintf("OpenDesign 积分查询失败 (HTTP %d)", usageStatus)
+		proj := cpaext.ProjectManagementError(usageStatus, usageHdr, nil, "upstream_http_error", nowMS)
+		res.ErrorCode = proj.Code
+		res.ErrorMessage = proj.Summary()
 		return res, errors.New(res.ErrorMessage)
 	}
 	metrics, parseErr := ParseOpenDesignPayload(workspaceID, strVal(idBody["workspaceMemberId"]), usageBody)
@@ -251,6 +270,9 @@ func (f *AdapterFetcher) fetchOpenDesign(ctx context.Context, serverID, bindingR
 		return res, parseErr
 	}
 	NormalizeMetrics(metrics)
+	collectedMS := f.nowFunc().UTC().UnixMilli()
+	res.CollectedAtMS = collectedMS
+	res.SampleID = f.nextDirectSampleID(SourceOpenDesign, cfg.TargetID, collectedMS, usageHdr)
 	res.Complete = true
 	res.Metrics = metrics
 	res.WalletID = "opendesign:" + workspaceID
@@ -264,12 +286,12 @@ func (f *AdapterFetcher) fetchOpenDesign(ctx context.Context, serverID, bindingR
 func (f *AdapterFetcher) fetchNewAPIUser(ctx context.Context, serverID, bindingRev string, cfg ProviderQuotaConfig) (FetchResult, error) {
 	nowMS := f.nowFunc().UTC().UnixMilli()
 	res := FetchResult{
-		Source:       SourceNewAPIUser,
-		TargetKind:   cfg.TargetKind,
-		TargetID:     cfg.TargetID,
-		BindingRev:   bindingRev,
-		ObservedAtMS: nowMS,
-		CanSumKeys:   false,
+		Source:        SourceNewAPIUser,
+		TargetKind:    cfg.TargetKind,
+		TargetID:      cfg.TargetID,
+		BindingRev:    bindingRev,
+		CollectedAtMS: nowMS,
+		CanSumKeys:    false,
 	}
 	endpoint := strings.TrimRight(strings.TrimSpace(cfg.CustomEndpoint), "/")
 	if custom := f.testOriginOverrides[SourceNewAPIUser]; custom != "" {
@@ -302,12 +324,13 @@ func (f *AdapterFetcher) fetchNewAPIUser(ctx context.Context, serverID, bindingR
 	res.RetryAfterSeconds = parseRetryAfterHeader(hdr)
 	if err != nil {
 		res.ErrorCode = "upstream_request_failed"
-		res.ErrorMessage = RedactSecrets(err.Error(), token)
+		res.ErrorMessage = cpaext.SanitizeLegacyErrorText(RedactSecrets(err.Error(), token))
 		return res, errors.New(res.ErrorMessage)
 	}
 	if status < 200 || status >= 300 {
-		res.ErrorCode = fmt.Sprintf("http_%d", status)
-		res.ErrorMessage = fmt.Sprintf("NewAPI 用户查账失败 (HTTP %d)", status)
+		proj := cpaext.ProjectManagementError(status, hdr, nil, "upstream_http_error", nowMS)
+		res.ErrorCode = proj.Code
+		res.ErrorMessage = proj.Summary()
 		return res, errors.New(res.ErrorMessage)
 	}
 	var quotaPerUnit *big.Rat
@@ -323,6 +346,9 @@ func (f *AdapterFetcher) fetchNewAPIUser(ctx context.Context, serverID, bindingR
 		return res, parseErr
 	}
 	NormalizeMetrics(metrics)
+	collectedMS := f.nowFunc().UTC().UnixMilli()
+	res.CollectedAtMS = collectedMS
+	res.SampleID = f.nextDirectSampleID(SourceNewAPIUser, cfg.TargetID, collectedMS, hdr)
 	res.Complete = true
 	res.Metrics = metrics
 	res.WalletID = "newapi-user:" + endpoint + ":" + strings.TrimSpace(cfg.AccountID)
@@ -332,12 +358,12 @@ func (f *AdapterFetcher) fetchNewAPIUser(ctx context.Context, serverID, bindingR
 func (f *AdapterFetcher) fetchViaCPAQuotaRead(ctx context.Context, serverID, bindingRev string, cfg ProviderQuotaConfig) (FetchResult, error) {
 	nowMS := f.nowFunc().UTC().UnixMilli()
 	res := FetchResult{
-		Source:       strings.ToLower(strings.TrimSpace(cfg.Source)),
-		TargetKind:   cfg.TargetKind,
-		TargetID:     cfg.TargetID,
-		BindingRev:   bindingRev,
-		ObservedAtMS: nowMS,
-		CanSumKeys:   !IsSharedWalletSource(cfg.Source),
+		Source:        strings.ToLower(strings.TrimSpace(cfg.Source)),
+		TargetKind:    cfg.TargetKind,
+		TargetID:      cfg.TargetID,
+		BindingRev:    bindingRev,
+		CollectedAtMS: nowMS,
+		CanSumKeys:    !IsSharedWalletSource(cfg.Source),
 	}
 	if f.authority == nil {
 		res.ErrorCode = "authority_unavailable"
@@ -397,7 +423,7 @@ func (f *AdapterFetcher) fetchViaCPAQuotaRead(ctx context.Context, serverID, bin
 			(strings.EqualFold(dto.ErrorCode, "binding_rev_mismatch") || strings.EqualFold(dto.Status, "binding_rev_mismatch")) {
 			res.BindingRev = strings.TrimSpace(dto.BindingRev)
 			res.ErrorCode = "binding_rev_mismatch"
-			res.ErrorMessage = firstNonEmptyStr(dto.ErrorMessage, "target binding_rev mismatch")
+			res.ErrorMessage = cpaext.StaticErrorHint(http.StatusConflict, "binding_rev_mismatch")
 			return res, fmt.Errorf("%w: expected=%q got=%q", cpaext.ErrBindingRevMismatch, bindingRev, dto.BindingRev)
 		}
 	}
@@ -451,7 +477,7 @@ func (f *AdapterFetcher) fetchViaCPAQuotaRead(ctx context.Context, serverID, bin
 	if strings.EqualFold(dto.Status, "binding_rev_mismatch") || strings.EqualFold(dto.ErrorCode, "binding_rev_mismatch") {
 		res.BindingRev = strings.TrimSpace(dto.BindingRev)
 		res.ErrorCode = "binding_rev_mismatch"
-		res.ErrorMessage = firstNonEmptyStr(dto.ErrorMessage, "target binding_rev mismatch")
+		res.ErrorMessage = cpaext.StaticErrorHint(http.StatusConflict, "binding_rev_mismatch")
 		return res, fmt.Errorf("%w: expected=%q got=%q", cpaext.ErrBindingRevMismatch, bindingRev, dto.BindingRev)
 	}
 	if serverID != "" && dto.ServerID != "" && dto.ServerID != serverID {
@@ -466,6 +492,8 @@ func (f *AdapterFetcher) fetchViaCPAQuotaRead(ctx context.Context, serverID, bin
 		res.BindingRev = strings.TrimSpace(dto.BindingRev)
 	}
 
+	res.JobID = strings.TrimSpace(dto.JobID)
+	res.CollectedAtMS = f.nowFunc().UTC().UnixMilli()
 	if dto.ObservedAtUnixMS > 0 {
 		res.ObservedAtMS = dto.ObservedAtUnixMS
 	}
@@ -473,7 +501,10 @@ func (f *AdapterFetcher) fetchViaCPAQuotaRead(ctx context.Context, serverID, bin
 	res.RetryAfterSeconds = dto.RetryAfterSeconds
 	res.Complete = dto.Complete
 	res.ErrorCode = dto.ErrorCode
-	res.ErrorMessage = dto.ErrorMessage
+	if res.ErrorCode == "" && dto.InnerHTTPStatus >= 400 {
+		res.ErrorCode = fmt.Sprintf("http_%d", dto.InnerHTTPStatus)
+	}
+	res.ErrorMessage = cpaext.SanitizeLegacyErrorText(dto.ErrorMessage)
 	res.Metadata = dto.Metadata
 
 	if dto.Metadata != nil {

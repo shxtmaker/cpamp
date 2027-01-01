@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	extquotactrl "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/extquota"
 	extroutingctrl "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/extrouting"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/extmount"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	extcodexrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/extcodex"
 	extquotarepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/extquota"
@@ -35,8 +37,115 @@ import (
 	subadapters "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/providerquota/adapters"
 )
 
-// extensionServices 封装 Wave 1/Wave 2 扩展后台服务集合，统一由 fresh 与 upgrade 服务器管理启停生命周期。
+// extSchemaLifecycle serializes Wave 1/2/3 migration, repository readiness cache
+// reset, and fence state restoration after Trial Hold / startup write freeze exits.
+// On checksum or schema mismatch it stays read-only and never starts polling.
+type extSchemaLifecycle struct {
+	mu             sync.Mutex
+	db             *sql.DB
+	quotaRepo      *extquotarepo.Repository
+	onFenceRestore func(ctx context.Context) error
+	ready          bool
+	lastErr        error
+}
+
+func (l *extSchemaLifecycle) EnsureReady(ctx context.Context) (bool, error) {
+	if l == nil || l.db == nil {
+		return false, nil
+	}
+	if middleware.IsProcessTrialHoldActive() || middleware.IsProcessStartupWriteFreezeActive() {
+		return false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.ready {
+		return true, nil
+	}
+	if errors.Is(l.lastErr, sqliterepo.ErrExtCPASchemaMismatch) {
+		return false, l.lastErr
+	}
+
+	// Probe Wave 3 first so an existing checksum/column mismatch fails closed
+	// before executing any DDL statements.
+	w3Ready, w3Err := sqliterepo.IsExtCPAWave3SchemaReady(ctx, l.db)
+	if w3Err != nil {
+		l.lastErr = w3Err
+		log.Printf("ext_cpa: schema verification failed, keeping extensions read-only: %v", w3Err)
+		return false, w3Err
+	}
+
+	w1Ready, w1Err := sqliterepo.IsExtCPASchemaReady(ctx, l.db)
+	if w1Err != nil {
+		l.lastErr = w1Err
+		log.Printf("ext_cpa: wave1 schema check failed, keeping extensions read-only: %v", w1Err)
+		return false, w1Err
+	}
+	w2Ready, w2Err := sqliterepo.IsExtCPAWave2SchemaReady(ctx, l.db)
+	if w2Err != nil {
+		l.lastErr = w2Err
+		log.Printf("ext_cpa: wave2 schema check failed, keeping extensions read-only: %v", w2Err)
+		return false, w2Err
+	}
+
+	if !w1Ready {
+		if err := sqliterepo.MigrateExtCPAWave1(l.db); err != nil {
+			l.lastErr = err
+			log.Printf("ext_cpa: wave1 migration failed, keeping extensions read-only: %v", err)
+			return false, err
+		}
+	}
+	if !w2Ready {
+		if err := sqliterepo.MigrateExtCPAWave2(l.db); err != nil {
+			l.lastErr = err
+			log.Printf("ext_cpa: wave2 migration failed, keeping extensions read-only: %v", err)
+			return false, err
+		}
+	}
+	if !w3Ready {
+		if err := sqliterepo.MigrateExtCPAWave3(l.db); err != nil {
+			l.lastErr = err
+			log.Printf("ext_cpa: wave3 migration failed, keeping extensions read-only: %v", err)
+			return false, err
+		}
+	}
+
+	// Reset cached readiness flags after serial migrations finish.
+	if l.quotaRepo != nil {
+		l.quotaRepo.ResetSchemaReadyCache()
+	}
+
+	// Restore persisted fence state BEFORE any polling or outbox delivery starts.
+	if l.onFenceRestore != nil {
+		if err := l.onFenceRestore(ctx); err != nil {
+			l.lastErr = err
+			log.Printf("ext_cpa: fence state restore failed, keeping extensions read-only: %v", err)
+			return false, err
+		}
+	}
+
+	l.lastErr = nil
+	l.ready = true
+	return true, nil
+}
+
+func (l *extSchemaLifecycle) LastError() error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.lastErr
+}
+
+// extensionServices 封装 Wave 1/2/3 扩展后台服务集合，统一由 fresh 与 upgrade 服务器管理启停生命周期。
 type extensionServices struct {
+	mu         sync.Mutex
+	started    bool
+	lifecycle  *extSchemaLifecycle
 	quota      *providerquota.Service
 	activation *codexactivation.Service
 	probe      *codexprobe.Service
@@ -46,6 +155,30 @@ func (s *extensionServices) Start(ctx context.Context) {
 	if s == nil || ctx == nil {
 		return
 	}
+	s.mu.Lock()
+	if s.started {
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+
+	// Never run DDL/backfill/cleanup or start polling during Trial Hold or startup write freeze.
+	if middleware.IsProcessTrialHoldActive() || middleware.IsProcessStartupWriteFreezeActive() {
+		return
+	}
+	if s.lifecycle != nil {
+		ready, err := s.lifecycle.EnsureReady(ctx)
+		if err != nil || !ready {
+			return
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started {
+		return
+	}
+	s.started = true
 	if s.quota != nil {
 		s.quota.Start(ctx)
 	}
@@ -61,6 +194,13 @@ func (s *extensionServices) Stop() {
 	if s == nil {
 		return
 	}
+	s.mu.Lock()
+	wasStarted := s.started
+	s.started = false
+	s.mu.Unlock()
+	if !wasStarted {
+		return
+	}
 	if s.probe != nil {
 		s.probe.Stop()
 	}
@@ -70,6 +210,55 @@ func (s *extensionServices) Stop() {
 	if s.quota != nil {
 		s.quota.Stop()
 	}
+}
+
+func restoreLocalFencesFromDB(ctx context.Context, authority cpaext.GatewayExtensionAuthority, quotaRepo *extquotarepo.Repository, outbox *providerquota.LeaseOutboxWorker) error {
+	if authority == nil || quotaRepo == nil || outbox == nil {
+		return nil
+	}
+	snap, err := authority.Snapshot(ctx)
+	if err != nil || strings.TrimSpace(snap.ServerID) == "" || strings.TrimSpace(snap.BootID) == "" {
+		// Without verified current (server_id, boot_id), do not apply historical fence ops
+		// from unrelated connections/boots; LeaseOutboxWorker.ReconcileFenceOps runs before
+		// polling/dispatch once authority is reachable.
+		return nil
+	}
+	ops, err := quotaRepo.ListFenceOps(ctx, snap.ServerID, snap.BootID, []string{
+		extquotarepo.FenceOpStatePending,
+		extquotarepo.FenceOpStateUnknown,
+	})
+	if err != nil {
+		return err
+	}
+	for _, op := range ops {
+		if snap.InstallationID != "" && op.InstallationID != "" && op.InstallationID != snap.InstallationID {
+			continue
+		}
+		if snap.ConnectionID != "" && op.ConnectionID != "" && op.ConnectionID != snap.ConnectionID {
+			continue
+		}
+		if snap.ConnectionEpoch > 0 && op.ConnectionEpoch != snap.ConnectionEpoch {
+			continue
+		}
+		if op.RevokeAll {
+			outbox.FenceScopeLocal("", "", "")
+			continue
+		}
+		outbox.FenceScopeLocal(op.Source, op.TargetKind, op.TargetID)
+	}
+	return nil
+}
+
+func checkAllExtCPASchemasReady(ctx context.Context, db *sql.DB) (bool, error) {
+	w1, err := sqliterepo.IsExtCPASchemaReady(ctx, db)
+	if err != nil || !w1 {
+		return false, err
+	}
+	w2, err := sqliterepo.IsExtCPAWave2SchemaReady(ctx, db)
+	if err != nil || !w2 {
+		return false, err
+	}
+	return sqliterepo.IsExtCPAWave3SchemaReady(ctx, db)
 }
 
 func newCachedServerIDResolver(authority cpaext.GatewayExtensionAuthority) func() string {
@@ -154,12 +343,21 @@ func buildExtensionRouter(
 		collectorMgr.SetObservationServerIDResolver(newCachedServerIDResolver(authority))
 	}
 
+	lifecycle := &extSchemaLifecycle{
+		db:        db,
+		quotaRepo: quotaRepo,
+		onFenceRestore: func(ctx context.Context) error {
+			return restoreLocalFencesFromDB(ctx, authority, quotaRepo, quotaSvc.Outbox())
+		},
+	}
+
 	return &extmount.Router{
 		QuotaHandler:   quotaHandler,
 		RoutingHandler: routingHandler,
 		CodexHandler:   codexHandler,
 		OAuthHandler:   oauthHandler,
 	}, &extensionServices{
+		lifecycle:  lifecycle,
 		quota:      quotaSvc,
 		activation: activationSvc,
 		probe:      probeSvc,
@@ -190,11 +388,7 @@ func (a *freshApplication) initExtensions(db *sql.DB, cfg config.Config) {
 		WritePolicy:              writePolicy,
 		RequireConfirmedSnapshot: true,
 		SchemaReadyCheck: func(ctx context.Context) (bool, error) {
-			w1, err := sqliterepo.IsExtCPASchemaReady(ctx, db)
-			if err != nil || !w1 {
-				return false, err
-			}
-			return sqliterepo.IsExtCPAWave2SchemaReady(ctx, db)
+			return checkAllExtCPASchemasReady(ctx, db)
 		},
 		ResolvePosture: func(ctx context.Context) (cpaext.PostureState, error) {
 			rec, err := a.store.Load(ctx)
@@ -305,11 +499,7 @@ func (u *upgradeCanonicalServer) initExtensions(ctx context.Context, cfg config.
 		WritePolicy:              writePolicy,
 		RequireConfirmedSnapshot: true,
 		SchemaReadyCheck: func(ctx context.Context) (bool, error) {
-			w1, err := sqliterepo.IsExtCPASchemaReady(ctx, sqlDB)
-			if err != nil || !w1 {
-				return false, err
-			}
-			return sqliterepo.IsExtCPAWave2SchemaReady(ctx, sqlDB)
+			return checkAllExtCPASchemasReady(ctx, sqlDB)
 		},
 		ResolvePosture: func(ctx context.Context) (cpaext.PostureState, error) {
 			op, err := u.loadCurrentOp(ctx)

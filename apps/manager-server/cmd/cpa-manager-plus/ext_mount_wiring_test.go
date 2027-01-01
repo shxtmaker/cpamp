@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,8 +15,10 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/httpapi"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	extquotarepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/extquota"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaext"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/providerquota"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 	_ "modernc.org/sqlite"
 )
@@ -105,12 +108,15 @@ func TestExtensionMountWiringRoutesQuotaRoutingAndCodexEndpoints(t *testing.T) {
 		}
 	}()
 
-	// 2. After Wave 1 + Wave 2 migration, both fresh and upgrade_canonical paths serve capabilities, routing/targets, and codex routes.
+	// 2. After Wave 1 + Wave 2 + Wave 3 migration, both fresh and upgrade_canonical paths serve capabilities, routing/targets, and codex routes.
 	if err := sqliterepo.MigrateExtCPAWave1(db); err != nil {
 		t.Fatalf("MigrateExtCPAWave1: %v", err)
 	}
 	if err := sqliterepo.MigrateExtCPAWave2(db); err != nil {
 		t.Fatalf("MigrateExtCPAWave2: %v", err)
+	}
+	if err := sqliterepo.MigrateExtCPAWave3(db); err != nil {
+		t.Fatalf("MigrateExtCPAWave3: %v", err)
 	}
 
 	freshApp := &freshApplication{extRouter: rt}
@@ -254,6 +260,9 @@ func TestStage2_ResolveExtensionWritePolicyAndFreshUpgradeFailClosedWiring(t *te
 	if err := sqliterepo.MigrateExtCPAWave2(stUpg.SQLDB()); err != nil {
 		t.Fatalf("MigrateExtCPAWave2: %v", err)
 	}
+	if err := sqliterepo.MigrateExtCPAWave3(stUpg.SQLDB()); err != nil {
+		t.Fatalf("MigrateExtCPAWave3: %v", err)
+	}
 
 	t.Setenv(cpaext.EnvExtWriteMode, "")
 	t.Setenv(cpaext.EnvExtEnabledActions, "")
@@ -295,6 +304,219 @@ func TestStage2_ResolveExtensionWritePolicyAndFreshUpgradeFailClosedWiring(t *te
 	canonicalUpg.serveExtensions(upgMovedRec, upgMovedReq, model.UpgradeOperation{Stage: model.UpgradeStageComplete}, "capabilities")
 	if upgMovedRec.Code != http.StatusBadGateway {
 		t.Fatalf("upgrade external precheck failure must fail-closed (502), got %d body=%s", upgMovedRec.Code, upgMovedRec.Body.String())
+	}
+}
+
+func TestStage4_ExtMountWiringTrialHoldAndWave3Mismatch(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. During Trial Hold / startup write freeze: zero DDL executed and readiness stays false.
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	repo := extquotarepo.New(db)
+	fenceRestored := false
+	lifecycle := &extSchemaLifecycle{
+		db:        db,
+		quotaRepo: repo,
+		onFenceRestore: func(context.Context) error {
+			fenceRestored = true
+			return nil
+		},
+	}
+
+	middleware.EngageProcessTrialHold()
+	ready, err := lifecycle.EnsureReady(ctx)
+	if err != nil || ready {
+		middleware.ReleaseProcessTrialHold()
+		t.Fatalf("EnsureReady during Trial Hold = (%v, %v), want (false, nil)", ready, err)
+	}
+	var tableCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name LIKE 'ext_cpa_%'`).Scan(&tableCount); err != nil {
+		middleware.ReleaseProcessTrialHold()
+		t.Fatal(err)
+	}
+	if tableCount != 0 || fenceRestored {
+		middleware.ReleaseProcessTrialHold()
+		t.Fatalf("expected 0 ext_cpa tables and no fence restore during Trial Hold; got tables=%d restored=%v", tableCount, fenceRestored)
+	}
+	middleware.ReleaseProcessTrialHold()
+
+	// 2. After unfreeze: serial migration creates Wave 1/2/3, resets repo cache, and restores fence state.
+	ready, err = lifecycle.EnsureReady(ctx)
+	if err != nil || !ready {
+		t.Fatalf("EnsureReady after unfreeze = (%v, %v), want (true, nil)", ready, err)
+	}
+	if !fenceRestored {
+		t.Fatal("expected fence state restore to execute before reporting ready")
+	}
+	if w3, wErr := sqliterepo.IsExtCPAWave3SchemaReady(ctx, db); wErr != nil || !w3 {
+		t.Fatalf("expected Wave 3 schema ready after unfreeze, got (%v, %v)", w3, wErr)
+	}
+
+	// 3. Wave 3 checksum mismatch keeps lifecycle read-only and never overwrites the mismatched marker.
+	dbMismatch, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dbMismatch.Close() }()
+	if err := sqliterepo.MigrateExtCPAWave1(dbMismatch); err != nil {
+		t.Fatal(err)
+	}
+	if err := sqliterepo.MigrateExtCPAWave2(dbMismatch); err != nil {
+		t.Fatal(err)
+	}
+	if err := sqliterepo.MigrateExtCPAWave3(dbMismatch); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dbMismatch.Exec(`UPDATE ext_cpa_schema_migrations SET checksum = 'bad_checksum' WHERE version = 3`); err != nil {
+		t.Fatal(err)
+	}
+	mismatchRestored := false
+	mismatchLifecycle := &extSchemaLifecycle{
+		db:        dbMismatch,
+		quotaRepo: extquotarepo.New(dbMismatch),
+		onFenceRestore: func(context.Context) error {
+			mismatchRestored = true
+			return nil
+		},
+	}
+	ready, err = mismatchLifecycle.EnsureReady(ctx)
+	if ready || !errors.Is(err, sqliterepo.ErrExtCPASchemaMismatch) {
+		t.Fatalf("expected (false, ErrExtCPASchemaMismatch), got (%v, %v)", ready, err)
+	}
+	if mismatchRestored {
+		t.Fatal("fence restore/polling must not proceed on Wave 3 checksum mismatch")
+	}
+	var gotChecksum string
+	if err := dbMismatch.QueryRow(`SELECT checksum FROM ext_cpa_schema_migrations WHERE version = 3`).Scan(&gotChecksum); err != nil {
+		t.Fatal(err)
+	}
+	if gotChecksum != "bad_checksum" {
+		t.Fatalf("checksum must remain untouched on mismatch, got %q", gotChecksum)
+	}
+}
+
+func TestStage4_RestoreLocalFencesScopesToUnresolvedCurrentIdentity(t *testing.T) {
+	ctx := context.Background()
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	defer func() { _ = db.Close() }()
+	if err := sqliterepo.MigrateExtCPAWave1(db); err != nil {
+		t.Fatal(err)
+	}
+	if err := sqliterepo.MigrateExtCPAWave2(db); err != nil {
+		t.Fatal(err)
+	}
+	if err := sqliterepo.MigrateExtCPAWave3(db); err != nil {
+		t.Fatal(err)
+	}
+
+	cpaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(cpaext.HeaderServerID, "srv-cur")
+		switch r.URL.Path {
+		case cpaext.CapabilitiesPath:
+			_ = json.NewEncoder(w).Encode(cpaext.CapabilitiesDTO{
+				ServerID:          "srv-cur",
+				IdentityPersisted: true,
+				BootID:            "boot-cur",
+				ContractVersion:   "v1",
+				Capabilities:      []string{cpaext.CapRuntimeLeaseV1, cpaext.CapLeaseGuardV1},
+			})
+		case "/v8/management/extensions/writer/claim":
+			_ = json.NewEncoder(w).Encode(cpaext.WriterClaimResponseDTO{
+				ServerID:    "srv-cur",
+				BootID:      "boot-cur",
+				WriterID:    "cpamp-test",
+				WriterEpoch: 10,
+				TTLSeconds:  300,
+				ExpiresAtMS: 9_999_999_999_999,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cpaSrv.Close()
+
+	// Seed:
+	// 1. Historical CONFIRMED revoke_all=1 on current identity -> must NOT fence.
+	// 2. PENDING revoke_all=1 on old boot_id -> must NOT fence.
+	// 3. PENDING revoke_all=1 on different connection_epoch -> must NOT fence.
+	// 4. PENDING scoped fence on different server_id -> must NOT fence.
+	// 5. PENDING scoped fence on exact current identity (deepseek/provider/p-fenced) -> MUST fence.
+	seed := []struct {
+		opID, inst, conn, srv, boot, src, tk, tid, state string
+		connEpoch, revokeAll                             int
+	}{
+		{"op-confirmed-all", "inst-cur", "conn-cur", "srv-cur", "boot-cur", "", "", "", extquotarepo.FenceOpStateConfirmed, 2, 1},
+		{"op-old-boot-all", "inst-cur", "conn-cur", "srv-cur", "boot-old", "", "", "", extquotarepo.FenceOpStatePending, 2, 1},
+		{"op-old-epoch-all", "inst-cur", "conn-cur", "srv-cur", "boot-cur", "", "", "", extquotarepo.FenceOpStatePending, 1, 1},
+		{"op-other-srv", "inst-cur", "conn-cur", "srv-other", "boot-cur", "openai", "provider", "p-ok", extquotarepo.FenceOpStatePending, 2, 0},
+		{"op-cur-scoped", "inst-cur", "conn-cur", "srv-cur", "boot-cur", "deepseek", "provider", "p-fenced", extquotarepo.FenceOpStatePending, 2, 0},
+	}
+	for _, s := range seed {
+		if _, err := db.Exec(`INSERT INTO ext_cpa_fence_ops (
+			op_id, installation_id, connection_id, connection_epoch, server_id, boot_id,
+			writer_id, fence_through, control_rev, source, target_kind, target_id,
+			revoke_all, state, updated_at_ms, last_code
+		) VALUES (?, ?, ?, ?, ?, ?, 'w1', 5, 1, ?, ?, ?, ?, ?, 1000, '')`,
+			s.opID, s.inst, s.conn, s.connEpoch, s.srv, s.boot,
+			s.src, s.tk, s.tid, s.revokeAll, s.state,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	authority := cpaext.NewStaticManagedAuthority("inst-cur", "conn-cur", cpaSrv.URL, "secret", 2, cpaSrv.Client()).
+		WithWritePolicy(cpaext.AllGuardedWritePolicy())
+	repo := extquotarepo.New(db)
+	outbox := providerquota.NewLeaseOutboxWorker(authority, repo, "cpamp-test")
+	if err := restoreLocalFencesFromDB(ctx, authority, repo, outbox); err != nil {
+		t.Fatalf("restoreLocalFencesFromDB: %v", err)
+	}
+	snap, err := authority.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+
+	// Exact current unresolved scoped op MUST block EnqueuePut with ErrScopeFenced.
+	if _, _, err := outbox.EnqueuePut(ctx, snap, providerquota.LeasePutInput{
+		InstallationID:  "inst-cur",
+		ConnectionID:    "conn-cur",
+		ServerID:        "srv-cur",
+		BootID:          "boot-cur",
+		ConnectionEpoch: 2,
+		TargetKind:      "provider",
+		TargetID:        "p-fenced",
+		BindingRev:      "rev-1",
+		Source:          "deepseek",
+		Action:          "cooldown",
+		PollIntervalSec: 60,
+	}); !errors.Is(err, providerquota.ErrScopeFenced) {
+		t.Fatalf("expected ErrScopeFenced for current unresolved scoped op, got %v", err)
+	}
+
+	// Unrelated target MUST NOT be blocked by confirmed/old-boot/old-epoch/other-server ops.
+	if _, _, err := outbox.EnqueuePut(ctx, snap, providerquota.LeasePutInput{
+		InstallationID:  "inst-cur",
+		ConnectionID:    "conn-cur",
+		ServerID:        "srv-cur",
+		BootID:          "boot-cur",
+		ConnectionEpoch: 2,
+		TargetKind:      "provider",
+		TargetID:        "p-ok",
+		BindingRev:      "rev-1",
+		Source:          "openai",
+		Action:          "cooldown",
+		PollIntervalSec: 60,
+	}); errors.Is(err, providerquota.ErrScopeFenced) {
+		t.Fatalf("unrelated target must NOT be fenced by historical confirmed or mismatched ops, got %v", err)
 	}
 }
 

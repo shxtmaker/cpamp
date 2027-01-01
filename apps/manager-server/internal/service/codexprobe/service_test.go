@@ -308,6 +308,12 @@ func newWave1LeaseFixture(t *testing.T, auth cpaext.GatewayExtensionAuthority, n
 	if err := sqlite.MigrateExtCPAWave1(db); err != nil {
 		t.Fatalf("MigrateExtCPAWave1: %v", err)
 	}
+	if err := sqlite.MigrateExtCPAWave2(db); err != nil {
+		t.Fatalf("MigrateExtCPAWave2: %v", err)
+	}
+	if err := sqlite.MigrateExtCPAWave3(db); err != nil {
+		t.Fatalf("MigrateExtCPAWave3: %v", err)
+	}
 	repo := extquota.New(db)
 	quotaSvc := providerquota.NewService(auth, repo, nil, providerquota.ServiceOptions{
 		WriterID: "cpamp-codex-probe-test",
@@ -521,6 +527,7 @@ func TestHTTP200SilentDegradationPassivePlusActiveR06AndRecovery(t *testing.T) {
 		nextAudioReply  = ""
 		r06Suppress     = true
 		putRequests     []cpaext.RuntimeOverridePutRequestDTO
+		storedSlots     = make(map[string]cpaext.RuntimeOverrideSlotDTO)
 		deleteCount     int
 		lastAudioURI    string
 	)
@@ -534,7 +541,7 @@ func TestHTTP200SilentDegradationPassivePlusActiveR06AndRecovery(t *testing.T) {
 				IdentityPersisted: true,
 				BootID:            "boot-1",
 				ContractVersion:   "v1",
-				Capabilities:      []string{cpaext.CapRuntimeLeaseV1, cpaext.CapDiagnosticRunV1},
+				Capabilities:      []string{cpaext.CapRuntimeLeaseV1, cpaext.CapLeaseGuardV1, cpaext.CapDiagnosticRunV1, cpaext.CapDiagnosticBindingV1},
 			})
 
 		case r.URL.Path == cpaRoutingTargetsPath:
@@ -646,7 +653,7 @@ func TestHTTP200SilentDegradationPassivePlusActiveR06AndRecovery(t *testing.T) {
 				if suppressed {
 					reason = "no_healthy_alternative_in_group_default"
 				}
-				_ = json.NewEncoder(w).Encode(cpaext.RuntimeOverrideSlotDTO{
+				slotObj := cpaext.RuntimeOverrideSlotDTO{
 					SlotID:           slotID,
 					ServerID:         "srv-1",
 					BootID:           "boot-1",
@@ -662,24 +669,46 @@ func TestHTTP200SilentDegradationPassivePlusActiveR06AndRecovery(t *testing.T) {
 					Revision:         putReq.Revision,
 					TTLSeconds:       putReq.TTLSeconds,
 					Active:           true,
+					Status:           "active",
 					Suppressed:       suppressed,
 					SuppressedReason: reason,
 					ExpiresAtUnixMS:  getNow().Add(time.Duration(putReq.TTLSeconds) * time.Second).UnixMilli(),
-				})
+				}
+				if suppressed {
+					slotObj.Status = "suppressed"
+				}
+				cpaMu.Lock()
+				storedSlots[slotID] = slotObj
+				cpaMu.Unlock()
+				_ = json.NewEncoder(w).Encode(slotObj)
 				return
 			}
 			if r.Method == http.MethodDelete {
-				if r.Header.Get(cpaext.HeaderWriterEpoch) == "" || r.Header.Get(cpaext.HeaderSlotRevision) == "" {
+				if r.Header.Get(cpaext.HeaderWriterEpoch) == "" || r.Header.Get(cpaext.HeaderSlotRevision) == "" || r.Header.Get(cpaext.HeaderExpectedSlotRevision) == "" {
 					http.Error(w, "missing lease delete headers", http.StatusBadRequest)
 					return
 				}
 				cpaMu.Lock()
 				deleteCount++
+				delete(storedSlots, slotID)
 				cpaMu.Unlock()
 				w.WriteHeader(http.StatusOK)
 				return
 			}
 			http.NotFound(w, r)
+
+		case r.URL.Path == cpaRuntimeOverridesPath && r.Method == http.MethodGet:
+			cpaMu.Lock()
+			list := make([]cpaext.RuntimeOverrideSlotDTO, 0, len(storedSlots))
+			for _, sl := range storedSlots {
+				list = append(list, sl)
+			}
+			cpaMu.Unlock()
+			_ = json.NewEncoder(w).Encode(cpaext.RuntimeOverrideListResponseDTO{
+				ServerID: "srv-1",
+				BootID:   "boot-1",
+				Slots:    list,
+			})
 
 		default:
 			http.NotFound(w, r)
@@ -871,10 +900,15 @@ func TestTwoConsecutiveDistinctRunsWithin3HTriggersCooldownSwitch(t *testing.T) 
 				ServerID:          "srv-2",
 				IdentityPersisted: true,
 				BootID:            "boot-2",
-				Capabilities:      []string{cpaext.CapRuntimeLeaseV1, cpaext.CapDiagnosticRunV1},
+				Capabilities:      []string{cpaext.CapRuntimeLeaseV1, cpaext.CapLeaseGuardV1, cpaext.CapDiagnosticRunV1, cpaext.CapDiagnosticBindingV1},
 			})
 		case r.URL.Path == cpaRoutingTargetsPath:
-			_ = json.NewEncoder(w).Encode(cpaext.RoutingTargetsDTO{ServerID: "srv-2", BootID: "boot-2"})
+			_ = json.NewEncoder(w).Encode(cpaext.RoutingTargetsDTO{
+				ServerID: "srv-2", BootID: "boot-2",
+				Targets: []cpaext.RoutingTargetDTO{
+					{TargetKind: "provider", TargetID: "p-openai-relay", BindingRev: "brev-p2", Available: true},
+				},
+			})
 		case r.URL.Path == cpaDiagnosticRunsPath && r.Method == http.MethodPost:
 			var req cpaext.DiagnosticRunRequestDTO
 			_ = json.NewDecoder(r.Body).Decode(&req)
@@ -1187,10 +1221,16 @@ func TestAlertOnlyNeverMutatesLeaseAndBatchSkipsBudgetExhausted(t *testing.T) {
 				ServerID:          "srv-alert",
 				IdentityPersisted: true,
 				BootID:            "boot-alert",
-				Capabilities:      []string{cpaext.CapDiagnosticRunV1},
+				Capabilities:      []string{cpaext.CapDiagnosticRunV1, cpaext.CapDiagnosticBindingV1},
 			})
 		case r.URL.Path == cpaRoutingTargetsPath:
-			_ = json.NewEncoder(w).Encode(cpaext.RoutingTargetsDTO{ServerID: "srv-alert", BootID: "boot-alert"})
+			_ = json.NewEncoder(w).Encode(cpaext.RoutingTargetsDTO{
+				ServerID: "srv-alert", BootID: "boot-alert",
+				Targets: []cpaext.RoutingTargetDTO{
+					{TargetKind: "key", TargetID: "k-1", BindingRev: "brev-k1", Available: true},
+					{TargetKind: "provider", TargetID: "p-fresh", BindingRev: "brev-pf", Available: true},
+				},
+			})
 		case r.URL.Path == cpaDiagnosticRunsPath:
 			var req cpaext.DiagnosticRunRequestDTO
 			_ = json.NewDecoder(r.Body).Decode(&req)
@@ -1309,10 +1349,15 @@ func TestAudioOnlyDegradation422TransportErrorIsolationPolicyFenceAndConcurrency
 				ServerID:          "srv-audio",
 				IdentityPersisted: true,
 				BootID:            "boot-audio",
-				Capabilities:      []string{cpaext.CapRuntimeLeaseV1, cpaext.CapDiagnosticRunV1},
+				Capabilities:      []string{cpaext.CapRuntimeLeaseV1, cpaext.CapLeaseGuardV1, cpaext.CapDiagnosticRunV1, cpaext.CapDiagnosticBindingV1},
 			})
 		case r.URL.Path == cpaRoutingTargetsPath:
-			_ = json.NewEncoder(w).Encode(cpaext.RoutingTargetsDTO{ServerID: "srv-audio", BootID: "boot-audio"})
+			_ = json.NewEncoder(w).Encode(cpaext.RoutingTargetsDTO{
+				ServerID: "srv-audio", BootID: "boot-audio",
+				Targets: []cpaext.RoutingTargetDTO{
+					{TargetKind: "auth", TargetID: "acc-audio", BindingRev: "brev-audio", Available: true},
+				},
+			})
 		case r.URL.Path == cpaDiagnosticRunsPath:
 			var req cpaext.DiagnosticRunRequestDTO
 			_ = json.NewDecoder(r.Body).Decode(&req)
@@ -1529,7 +1574,7 @@ func TestConcurrentOnPassiveObservationAndStopNoWaitGroupRace(t *testing.T) {
 				ServerID:          "srv-stop",
 				IdentityPersisted: true,
 				BootID:            "boot-stop",
-				Capabilities:      []string{cpaext.CapDiagnosticRunV1},
+				Capabilities:      []string{cpaext.CapDiagnosticRunV1, cpaext.CapDiagnosticBindingV1},
 			})
 		case cpaRoutingTargetsPath:
 			_ = json.NewEncoder(w).Encode(cpaext.RoutingTargetsDTO{ServerID: "srv-stop", BootID: "boot-stop"})

@@ -1128,7 +1128,7 @@ func isSubscriptionMetrics(metrics []QuotaMetricItem) bool {
 
 func normalizeModelScope(scope string) string {
 	s := strings.TrimSpace(scope)
-	if s == "" || s == "*" || s == "__all__" {
+	if s == "" || s == "*" || strings.EqualFold(s, "__all__") {
 		return "*"
 	}
 	return s

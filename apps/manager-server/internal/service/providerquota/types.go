@@ -190,13 +190,20 @@ type SecretMetadata struct {
 	SecretUpdatedAtMS int64  `json:"secret_updated_at_ms"`
 }
 
-// FetchResult 表示单次原始采集并归一化后的结果。
+// FetchResult captures one normalized quota collection result.
+// ObservedAtMS carries the upstream observation timestamp when known (0 if the
+// source does not provide one); CollectedAtMS records when Manager completed
+// the HTTP round-trip; JobID and SampleID uniquely identify the sample without
+// faking timestamps or treating cached/replayed responses as fresh evidence.
 type FetchResult struct {
 	Source            string
 	TargetKind        string
 	TargetID          string
 	BindingRev        string
+	JobID             string
+	SampleID          string
 	ObservedAtMS      int64
+	CollectedAtMS     int64
 	InnerHTTPStatus   int
 	RetryAfterSeconds int
 	Complete          bool
