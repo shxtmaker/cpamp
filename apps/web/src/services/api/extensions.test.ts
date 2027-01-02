@@ -75,6 +75,36 @@ describe('extensionsApi', () => {
     expect(caps.supported).toBe(false);
     expect(caps.writable).toBe(false);
     expect(caps.capabilities).toEqual([]);
+    expect(caps.status).toBe('unsupported');
+  });
+
+  it('gracefully degrades 501 capabilities to unsupported and rejects malformed 200 payloads', async () => {
+    vi.spyOn(axios, 'get').mockRejectedValueOnce({
+      isAxiosError: true,
+      message: 'Not Implemented',
+      response: { status: 501, data: { error: 'not_implemented' } },
+    });
+
+    const unsupported = await extensionsApi.getCapabilities(
+      'https://panel.example/secret/api/v2/cpamp',
+      'admin-secret'
+    );
+    expect(unsupported.status).toBe('unsupported');
+    expect(unsupported.supported).toBe(false);
+
+    vi.spyOn(axios, 'get').mockResolvedValueOnce({
+      data: '<html>502 Bad Gateway</html>',
+    });
+    await expect(
+      extensionsApi.getCapabilities('https://panel.example/secret/api/v2/cpamp', 'admin-secret')
+    ).rejects.toMatchObject({ code: 'malformed_capabilities_response' });
+
+    vi.spyOn(axios, 'get').mockResolvedValueOnce({
+      data: { status: 'ok', supported: true, capabilities: 'not-an-array' },
+    });
+    await expect(
+      extensionsApi.getCapabilities('https://panel.example/secret/api/v2/cpamp', 'admin-secret')
+    ).rejects.toMatchObject({ code: 'malformed_capabilities_response' });
   });
 
   it('sends batch quota query in a single POST and handles trial_hold_uninitialized', async () => {

@@ -20,6 +20,7 @@ import type { CloakConfig } from '@/types';
 import { CoolingPolicySelect } from '../CoolingPolicySelect';
 import { CredentialWeightInput } from '../CredentialWeightInput';
 import { ProviderKeyCardList } from '../ProviderKeyCardList';
+import { SubscriptionSessionHeaderNotice } from '../SubscriptionSessionHeaderNotice';
 import type { ProviderKind } from '../ProviderTable/rowData';
 import { buildApiKeyEntry, resolveClaudeFingerprintSelection } from '../utils';
 import styles from './ProviderWorkspaceDrawer.module.scss';
@@ -33,6 +34,7 @@ export interface ProviderConfigurationTabProps {
   actionsDisabled: boolean;
   v8AliasSupported?: boolean;
   supportsKeyHeaders?: boolean;
+  supportsSubscriptionSessionHeaders?: boolean;
   scopeKey?: string;
   groupBindingSlot?: ReactNode;
   onOpenAIKeyCountChange?: (action: 'add' | 'remove', index?: number) => void;
@@ -49,6 +51,7 @@ export function ProviderConfigurationTab({
   actionsDisabled,
   v8AliasSupported,
   supportsKeyHeaders = false,
+  supportsSubscriptionSessionHeaders = false,
   scopeKey = 'drawer-config',
   groupBindingSlot,
   onOpenAIKeyCountChange,
@@ -567,6 +570,15 @@ export function ProviderConfigurationTab({
             {t('common.custom_headers_add')}
           </Button>
         </div>
+        {(activeKind === 'openai' || activeKind === 'claude' || activeKind === 'codex') && (
+          <SubscriptionSessionHeaderNotice
+            enabled={supportsSubscriptionSessionHeaders}
+            baseUrl={form.baseUrl}
+            providerHeaders={form.headers}
+            apiKeyEntries={isOpenAI ? form.apiKeyEntries : undefined}
+            includeKeyHeaders={isOpenAI ? supportsKeyHeaders : false}
+          />
+        )}
         <HeaderInputList
           entries={form.headers}
           onChange={(headers) => setForm((prev) => ({ ...prev, headers }))}
@@ -580,6 +592,12 @@ export function ProviderConfigurationTab({
             defaultValue: '未配置额外请求头；点击右上角添加需透传至上游的 HTTP Header。',
           })}
         />
+        <p className={styles.sectionHint}>
+          {t('ai_providers.custom_headers_variable_hint', {
+            defaultValue:
+              '请求头值支持 $Header-Name（读取入站头）与 $CPA-SESSION-ID。注意：$CPA-SESSION-ID 会输出 CPA 内部原始亲和 ID（含 header: / claude: 等协议前缀），请勿用于 OpenCode / CommandCode 会话头；目标头留空即可走自动适配。',
+          })}
+        </p>
       </section>
 
       {groupBindingSlot}

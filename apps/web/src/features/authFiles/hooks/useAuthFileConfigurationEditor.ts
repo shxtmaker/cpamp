@@ -9,7 +9,11 @@ import {
 import type { AuthFileItem } from '@/types';
 import { useNotificationStore } from '@/stores';
 import { useAuthStore } from '@/stores/useAuthStore';
-import { getAccountModelExclusionPriority } from '@/features/accounts/model/accountModelRules';
+import {
+  getLatestCapabilitySnapshot,
+  useExtensionCapabilitiesSnapshot,
+} from '@/components/providers/hooks/useExtensionCapabilities';
+import { resolveAccountModelExclusionPriority } from '@/features/accounts/model/accountModelRules';
 import {
   AUTH_FILE_CONFIGURATION_INVALID_JSON,
   AUTH_FILE_CONFIGURATION_TARGET_NOT_FOUND,
@@ -17,6 +21,7 @@ import {
   buildAuthFileConfigurationPatch,
   buildRedactedAuthFileConfigurationText,
   parseAuthFileConfigurationSource,
+  resolveAuthFileConfigurationInheritsOAuthExclusions,
   type AuthFileConfigurationDraft,
   type AuthFileConfigurationErrors,
 } from '@/features/authFiles/model/authFileConfiguration';
@@ -49,6 +54,7 @@ export type UseAuthFileConfigurationEditorOptions = {
   disableControls: boolean;
   sourceMemberCount?: number;
   connectionKey?: string | null;
+  capabilityScopeToken?: string;
   requestScope?: AuthFilesApiRequestScope;
   reconcileSource?: (physicalName: string) => Promise<void>;
   onSaved?: (fileName: string) => void;
@@ -95,17 +101,31 @@ export function useAuthFileConfigurationEditor(
     disableControls,
     sourceMemberCount = 0,
     connectionKey = '',
+    capabilityScopeToken,
     requestScope,
     reconcileSource,
     onSaved,
   } = options;
   const { t } = useTranslation();
   const showNotification = useNotificationStore((store) => store.showNotification);
-  // Credential exclusions mean different things across CPA releases, so an
-  // unrecognized version must not be saved through this shared boundary.
-  const exclusionPriority = getAccountModelExclusionPriority(
-    useAuthStore((authState) => authState.serverVersion)
-  );
+  const serverVersion = useAuthStore((authState) => authState.serverVersion);
+  const serverVersionRef = useRef(serverVersion);
+  serverVersionRef.current = serverVersion;
+  const capabilityScopeTokenRef = useRef(capabilityScopeToken);
+  capabilityScopeTokenRef.current = capabilityScopeToken;
+  const capabilitySnapshot = useExtensionCapabilitiesSnapshot();
+  // Credential exclusions mean different things across CPA releases, so OAuth
+  // exclusion writes require a verified connection capability snapshot or known version.
+  const capabilityScopeMatched =
+    capabilityScopeToken === undefined ||
+    capabilitySnapshot.scopeToken === capabilityScopeToken;
+  const exclusionPriority = capabilityScopeMatched
+    ? resolveAccountModelExclusionPriority({
+        serverVersion,
+        capabilityState: capabilitySnapshot.resolutionState,
+        capabilities: capabilitySnapshot.capabilities,
+      })
+    : 'unknown';
   const fileRef = useRef(file);
   fileRef.current = file;
   const normalizedConnectionKey = String(connectionKey ?? '');
@@ -247,10 +267,28 @@ export function useAuthFileConfigurationEditor(
   // navigation when they would produce no server mutation. Invalid edits do
   // remain dirty so the unsaved-changes guard cannot silently discard them.
   const dirty = Boolean(state?.record && (hasPatch || hasErrors));
+  const effectiveFile = useMemo(
+    () => (state?.authFile ? { ...state.authFile, ...(file ?? {}) } : file),
+    [file, state?.authFile]
+  );
+  const inheritsOAuthExclusions = useMemo(
+    () =>
+      resolveAuthFileConfigurationInheritsOAuthExclusions({
+        file: effectiveFile,
+        record: state?.record ?? null,
+        provider: state?.providerKey,
+        originalDraft: state?.originalDraft ?? null,
+        draft: state?.draft ?? null,
+      }),
+    [effectiveFile, state?.draft, state?.originalDraft, state?.providerKey, state?.record]
+  );
   // A pre-existing draft (another tab, a reload, a dirty form) must not smuggle
-  // an exclusion change past an unrecognized CPA version either.
+  // an OAuth exclusion change past an unrecognized CPA version or capability error;
+  // file-based API keys never inherit OAuth global exclusions and remain savable.
   const excludedModelsBlocked =
-    exclusionPriority === 'unknown' && patchResult.patch['excluded-models'] !== undefined;
+    patchResult.patch['excluded-models'] !== undefined &&
+    (inheritsOAuthExclusions === 'unknown' ||
+      (inheritsOAuthExclusions === true && exclusionPriority === 'unknown'));
   // CPA v8 only updates Attributes["model_aliases"] through upload synthesis;
   // route every alias mutation through the source-file rewrite path.
   const needsRawModelAliasesRewrite = patchResult.patch.model_aliases !== undefined;
@@ -316,7 +354,42 @@ export function useAuthFileConfigurationEditor(
     const requestIdSnapshot = requestIdRef.current;
     const providerKeySnapshot = state.providerKey;
     const recordSnapshot = state.record;
+    const originalDraftSnapshot = state.originalDraft;
+    const draftSnapshot = state.draft;
     const patch = patchResult.patch;
+    const expectedCapabilityScopeToken =
+      capabilityScopeTokenRef.current !== undefined
+        ? capabilityScopeTokenRef.current
+        : getLatestCapabilitySnapshot().scopeToken || undefined;
+    const assertSaveExclusionsAllowed = (candidateFile: AuthFileItem | null | undefined) => {
+      if (patch['excluded-models'] === undefined) return;
+      const liveInherits = resolveAuthFileConfigurationInheritsOAuthExclusions({
+        file: candidateFile,
+        record: recordSnapshot,
+        provider: providerKeySnapshot,
+        originalDraft: originalDraftSnapshot,
+        draft: draftSnapshot,
+      });
+      if (liveInherits === 'unknown') {
+        throw new Error(t('auth_files.patch_error_exclusions_locked'));
+      }
+      if (liveInherits === false) return;
+      const liveCaps = getLatestCapabilitySnapshot(expectedCapabilityScopeToken);
+      const liveServerVersion =
+        typeof useAuthStore.getState === 'function'
+          ? useAuthStore.getState().serverVersion
+          : serverVersionRef.current;
+      const livePriority = liveCaps.scopeMatched
+        ? resolveAccountModelExclusionPriority({
+            serverVersion: liveServerVersion,
+            capabilityState: liveCaps.resolutionState,
+            capabilities: liveCaps.capabilities,
+          })
+        : 'unknown';
+      if (livePriority === 'unknown') {
+        throw new Error(t('auth_files.patch_error_exclusions_locked'));
+      }
+    };
     const isCurrentTarget = () => {
       const currentFile = fileRef.current;
       return Boolean(
@@ -335,6 +408,7 @@ export function useAuthFileConfigurationEditor(
     );
 
     try {
+      assertSaveExclusionsAllowed(effectiveFile ?? targetSnapshot);
       const strictV8Only = patch.model_aliases !== undefined;
       const v8OnlyOptions = strictV8Only ? { v8Only: true } : undefined;
       const listFullInventoryStrict = async () => {
@@ -376,6 +450,7 @@ export function useAuthFileConfigurationEditor(
       ) {
         throw new Error(t('auth_files.status_mutation_scope_ambiguous', { name: fileName }));
       }
+      assertSaveExclusionsAllowed(resolution.target);
       const patchTarget = getAuthFilePatchTarget(resolution.target);
       const targetPhysicalName = readAuthFileStatusPhysicalName(resolution.target);
       const sourceIdentities = currentFiles
@@ -471,11 +546,21 @@ export function useAuthFileConfigurationEditor(
         ) {
           return previous;
         }
+        const savedAuthFileBase = resolution.target ?? previous.value.authFile;
+        let savedAuthFile = savedAuthFileBase;
+        if (patch.use_siwc !== undefined && savedAuthFileBase) {
+          const nextAuthFile = { ...savedAuthFileBase, use_siwc: patch.use_siwc };
+          delete nextAuthFile.auth_kind;
+          delete nextAuthFile.authKind;
+          delete nextAuthFile.inherits_oauth_excluded_models;
+          delete nextAuthFile.inheritsOAuthExcludedModels;
+          savedAuthFile = nextAuthFile;
+        }
         return {
           ...previous,
           value: {
             ...previous.value,
-            authFile: resolution.target ?? previous.value.authFile,
+            authFile: savedAuthFile,
             saving: false,
             error: sourceRefreshWarning,
             record: nextRecord,
@@ -521,6 +606,7 @@ export function useAuthFileConfigurationEditor(
   }, [
     canSave,
     currentScopeKey,
+    effectiveFile,
     normalizedConnectionKey,
     normalizedSourceMemberCount,
     needsRawModelAliasesRewrite,

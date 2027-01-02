@@ -12,7 +12,9 @@ export type ExtensionCapabilityKey =
   | 'diagnostic_run_v1'
   | 'diagnostic_binding_v1'
   | 'key_headers_v1'
-  | 'oauth_extensions_v1';
+  | 'oauth_extensions_v1'
+  | 'excluded_models_override_v1'
+  | 'subscription_session_headers_v1';
 
 export type WireUint64 = number | string;
 

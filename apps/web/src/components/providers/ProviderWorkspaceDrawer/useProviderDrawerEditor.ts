@@ -56,6 +56,7 @@ import {
   preservePersistedOpenAIKeyEntry,
 } from '@/utils/openAIKeyEntries';
 import { requestOpenAIConnectivityTest } from '@/utils/openAIConnectivityTest';
+import { prepareProviderConnectivityProbe } from '@/utils/subscriptionSessionHeader';
 import {
   cloneModelEntry,
   entriesToModels,
@@ -2316,6 +2317,7 @@ export function useProviderDrawerEditor({
           return next;
         });
       }
+      const probe = prepareProviderConnectivityProbe(endpoint, headers);
       const startedAt = Date.now();
       try {
         const result = await requestOpenAIConnectivityTest(
@@ -2330,7 +2332,9 @@ export function useProviderDrawerEditor({
             proxyUrl: keyEntry.proxyUrl?.trim() || undefined,
             method: 'POST',
             url: endpoint,
-            header: Object.keys(headers).length ? headers : undefined,
+            header: Object.keys(probe.headers).length ? probe.headers : undefined,
+            sessionProbe: probe.sessionProbe,
+            probeId: probe.probeId,
           },
           modelName,
           { timeout: TEST_TIMEOUT_MS }
@@ -2552,6 +2556,7 @@ export function useProviderDrawerEditor({
         message: t('ai_providers.claude_test_running'),
         endpoint,
       });
+      const probe = prepareProviderConnectivityProbe(endpoint, authResolution.headers);
       const startedAt = Date.now();
       try {
         const result = await apiCallApi.request(
@@ -2560,7 +2565,9 @@ export function useProviderDrawerEditor({
             authIndex: keyAuthIndex,
             proxyUrl: form.proxyUrl?.trim() || undefined,
             url: endpoint,
-            header: authResolution.headers,
+            header: probe.headers,
+            sessionProbe: probe.sessionProbe,
+            probeId: probe.probeId,
             data: JSON.stringify({
               model: modelName,
               max_tokens: 8,
@@ -2672,6 +2679,7 @@ export function useProviderDrawerEditor({
         message: t(isXAI ? 'ai_providers.xai_test_running' : 'ai_providers.codex_test_running'),
         endpoint,
       });
+      const probe = prepareProviderConnectivityProbe(endpoint, headers);
       const startedAt = Date.now();
       try {
         const result = await apiCallApi.request(
@@ -2680,7 +2688,9 @@ export function useProviderDrawerEditor({
             proxyUrl: form.proxyUrl?.trim() || undefined,
             method: 'POST',
             url: endpoint,
-            header: headers,
+            header: probe.headers,
+            sessionProbe: probe.sessionProbe,
+            probeId: probe.probeId,
             data: JSON.stringify({
               model: modelName,
               input: 'Hi',

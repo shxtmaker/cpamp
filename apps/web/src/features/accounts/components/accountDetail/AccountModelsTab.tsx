@@ -14,12 +14,17 @@ import type { AccountRow } from '@/features/accounts/model/accountRows';
 import {
   buildAccountModelRuleDiff,
   buildAccountModelRuleProjection,
-  getAccountModelExclusionPriority,
+  resolveAccountModelExclusionPriority,
   setEffectiveAccountModelExactRule,
   type AccountModelRuleProjection,
   type AccountModelRuleRow,
   type AccountModelRuleScope,
 } from '@/features/accounts/model/accountModelRules';
+import {
+  useExtensionCapabilitiesSnapshot,
+  type ExtensionCapabilitiesResolutionState,
+} from '@/components/providers/hooks/useExtensionCapabilities';
+import { resolveAuthFileConfigurationInheritsOAuthExclusions } from '@/features/authFiles/model/authFileConfiguration';
 import {
   getProviderRecordValues,
   normalizeProviderKey,
@@ -28,7 +33,7 @@ import {
   type OAuthConfigLoadState,
 } from '@/features/authFiles/constants';
 import type { UseAuthFileConfigurationEditorResult } from '@/features/authFiles/hooks/useAuthFileConfigurationEditor';
-import type { OAuthModelAliasEntry } from '@/types';
+import type { ExtensionCapabilityKey, OAuthModelAliasEntry } from '@/types';
 import { useAuthStore } from '@/stores/useAuthStore';
 import styles from '@/features/accounts/AccountsPage.module.scss';
 
@@ -51,6 +56,8 @@ interface AccountModelsTabProps {
   globalExcludedState: OAuthConfigLoadState;
   aliases: Record<string, OAuthModelAliasEntry[]>;
   editor: UseAuthFileConfigurationEditorResult;
+  capabilityState?: ExtensionCapabilitiesResolutionState;
+  capabilities?: ReadonlySet<ExtensionCapabilityKey>;
   onRefresh: () => void;
   onManageGlobalRules: () => void;
   onOpenAdvancedRules: () => void;
@@ -114,6 +121,8 @@ export function AccountModelsTab({
   globalExcludedState,
   aliases,
   editor,
+  capabilityState,
+  capabilities,
   onRefresh,
   onManageGlobalRules,
   onOpenAdvancedRules,
@@ -122,12 +131,37 @@ export function AccountModelsTab({
 }: AccountModelsTabProps) {
   const { t } = useTranslation();
   const serverVersion = useAuthStore((state) => state.serverVersion);
-  const exclusionPriority = getAccountModelExclusionPriority(serverVersion);
+  const capabilitySnapshot = useExtensionCapabilitiesSnapshot();
+  const effectiveCapabilityState = capabilityState ?? capabilitySnapshot.resolutionState;
+  const effectiveCapabilities = capabilities ?? capabilitySnapshot.capabilities;
+  const exclusionPriority = resolveAccountModelExclusionPriority({
+    serverVersion,
+    capabilityState: effectiveCapabilityState,
+    capabilities: effectiveCapabilities,
+  });
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<AccountModelFilter>('all');
   const { state, draft, dirty, canSave, sharedSourceReadOnly, sourceMemberCount } = editor;
   const providerKey = normalizeProviderKey(fileType || row.provider);
+  const stateAuthFile = state?.authFile;
+  const effectiveFile = useMemo(
+    () => (stateAuthFile ? { ...stateAuthFile, ...row.raw } : row.raw),
+    [row.raw, stateAuthFile]
+  );
+  const inheritsOAuthExclusions = useMemo(
+    () =>
+      resolveAuthFileConfigurationInheritsOAuthExclusions({
+        file: effectiveFile,
+        record: state?.record ?? null,
+        provider: state?.providerKey || providerKey,
+        originalDraft: state?.originalDraft ?? null,
+        draft: draft ?? null,
+      }),
+    [draft, effectiveFile, providerKey, state?.originalDraft, state?.providerKey, state?.record]
+  );
   const globalRulesKnown = globalExcludedState === 'ready';
+  const effectiveGlobalRulesKnown =
+    inheritsOAuthExclusions === false ? true : globalRulesKnown;
   const aliasEntries = useMemo(() => {
     const seen = new Set<string>();
     return getProviderRecordValues(aliases, providerKey)
@@ -161,18 +195,22 @@ export function AccountModelsTab({
         runtimeModels: models,
         modelDefinitions,
         credentialRules,
-        globalRules: globalRulesKnown ? globalExcluded : {},
-        globalRulesKnown,
+        globalRules:
+          inheritsOAuthExclusions === false ? {} : globalRulesKnown ? globalExcluded : {},
+        globalRulesKnown: effectiveGlobalRulesKnown,
         credentialRulesShared: sharedSourceReadOnly,
         credentialPrefix,
         exclusionPriority,
+        inheritsOAuthExclusions,
       }),
     [
       credentialPrefix,
       credentialRules,
+      effectiveGlobalRulesKnown,
       exclusionPriority,
       globalExcluded,
       globalRulesKnown,
+      inheritsOAuthExclusions,
       modelDefinitions,
       models,
       providerKey,
@@ -191,19 +229,25 @@ export function AccountModelsTab({
   );
   const modelRulesDirty = diff.added.length > 0 || diff.removed.length > 0;
   // Override-capable CPA: a nonempty credential list replaces global rules; empty inherits them.
+  // File-based API keys never inherit OAuth global exclusions, so they show no inheritance warnings.
   const originalCredentialRuleCount = diff.removed.length + diff.unchanged.length;
   const globalInheritanceChange =
-    exclusionPriority === 'override' && projection.globalRules.length > 0
+    inheritsOAuthExclusions === true &&
+    exclusionPriority === 'override' &&
+    projection.globalRules.length > 0
       ? originalCredentialRuleCount === 0 && credentialRules.length > 0
         ? 'stops'
         : originalCredentialRuleCount > 0 && credentialRules.length === 0
           ? 'resumes'
           : null
       : null;
+  const unknownPrecedenceApplies =
+    inheritsOAuthExclusions === 'unknown' ||
+    (inheritsOAuthExclusions === true && exclusionPriority === 'unknown');
   const precedenceUnknown =
-    globalRulesKnown && exclusionPriority === 'unknown' && projection.globalRules.length > 0;
+    globalRulesKnown && unknownPrecedenceApplies && projection.globalRules.length > 0;
   const precedenceUnknownWithoutGlobalRules =
-    globalRulesKnown && exclusionPriority === 'unknown' && projection.globalRules.length === 0;
+    globalRulesKnown && unknownPrecedenceApplies && projection.globalRules.length === 0;
   const hasUnresolvedRows = useMemo(
     () => projection.rows.some((row) => !row.ruleModelIdResolved),
     [projection.rows]
@@ -238,16 +282,19 @@ export function AccountModelsTab({
   }, [filter, getModelAliases, projection.rows, query]);
 
   const editorReady = Boolean(state && !state.loading && !state.error && draft && state.record);
+  const inheritanceBlocksEditing =
+    inheritsOAuthExclusions === 'unknown' ||
+    (inheritsOAuthExclusions === true &&
+      (!globalRulesKnown || exclusionPriority === 'unknown'));
   const editingDisabled =
     disableControls ||
     Boolean(pendingProjection) ||
     row.disabled ||
     row.runtimeOnly ||
     sharedSourceReadOnly ||
-    !globalRulesKnown ||
-    // Credential exclusions cannot be interpreted without a known CPA version, so
-    // the gate never depends on whether global rules happen to exist.
-    exclusionPriority === 'unknown' ||
+    // OAuth credential exclusions require known global rules and known CPA precedence;
+    // unprovable credential types stay read-only, while file-based API keys stay editable.
+    inheritanceBlocksEditing ||
     state?.saving === true ||
     !editorReady;
   const disabledCount = projection.rows.filter((model) => isKnownDisabledScope(model.scope)).length;
@@ -269,6 +316,7 @@ export function AccountModelsTab({
       credentialRules,
       globalRules: projection.globalRules,
       exclusionPriority,
+      inheritsOAuthExclusions,
       modelId: model.ruleModelId,
       excluded,
       equivalentExactModelIds: model.equivalentRuntimeModelIds,
@@ -291,11 +339,12 @@ export function AccountModelsTab({
         credentialRules,
         globalRules: projection.globalRules,
         exclusionPriority,
+        inheritsOAuthExclusions,
         modelId: model.ruleModelId,
         excluded: false,
         equivalentExactModelIds: model.equivalentRuntimeModelIds,
       });
-      if (restoredRules === null) {
+      if (restoredRules === null && inheritsOAuthExclusions === true) {
         return (
           <Button variant="secondary" size="xs" onClick={onManageGlobalRules}>
             {t('accounts.model_manage_global_rules')}
@@ -304,8 +353,9 @@ export function AccountModelsTab({
       }
       const remainsExcluded =
         model.hasCredentialWildcardRule ||
-        (exclusionPriority !== 'override' && model.globalPatterns.length > 0) ||
-        !globalRulesKnown;
+        (inheritsOAuthExclusions !== false &&
+          ((exclusionPriority !== 'override' && model.globalPatterns.length > 0) ||
+            !globalRulesKnown));
       return (
         <Button
           variant="secondary"
@@ -416,11 +466,12 @@ export function AccountModelsTab({
         </DrawerNotice>
       ) : null}
 
-      {globalExcludedState === 'loading' ? (
+      {inheritsOAuthExclusions !== false && globalExcludedState === 'loading' ? (
         <DrawerNotice tone="neutral" role="status">
           {t('accounts.model_global_rules_loading')}
         </DrawerNotice>
-      ) : globalExcludedState === 'error' || globalExcludedState === 'unsupported' ? (
+      ) : inheritsOAuthExclusions !== false &&
+        (globalExcludedState === 'error' || globalExcludedState === 'unsupported') ? (
         <DrawerNotice tone="warning" role="note">
           {t('accounts.model_global_rules_unavailable')}
         </DrawerNotice>

@@ -42,15 +42,17 @@ const (
 	MaxJSSafeInteger uint64 = (1 << 53) - 1
 
 	// Capability keys mirrored from CLIProxyAPI /v8/management/extensions/capabilities.
-	CapGroupRoutingV1      = "group_routing_v1"
-	CapGroupBindingGuardV1 = "group_binding_guard_v1"
-	CapRuntimeLeaseV1      = "runtime_lease_v1"
-	CapLeaseGuardV1        = "lease_guard_v1"
-	CapQuotaReadV1         = "quota_read_v1"
-	CapDiagnosticRunV1     = "diagnostic_run_v1"
-	CapDiagnosticBindingV1 = "diagnostic_binding_v1"
-	CapKeyHeadersV1        = "key_headers_v1"
-	CapOAuthExtensionsV1   = "oauth_extensions_v1"
+	CapGroupRoutingV1               = "group_routing_v1"
+	CapGroupBindingGuardV1          = "group_binding_guard_v1"
+	CapRuntimeLeaseV1               = "runtime_lease_v1"
+	CapLeaseGuardV1                 = "lease_guard_v1"
+	CapQuotaReadV1                  = "quota_read_v1"
+	CapDiagnosticRunV1              = "diagnostic_run_v1"
+	CapDiagnosticBindingV1          = "diagnostic_binding_v1"
+	CapKeyHeadersV1                 = "key_headers_v1"
+	CapOAuthExtensionsV1            = "oauth_extensions_v1"
+	CapExcludedModelsOverrideV1     = "excluded_models_override_v1"
+	CapSubscriptionSessionHeadersV1 = "subscription_session_headers_v1"
 )
 
 // FormatJSSafeUint64 returns a lossless base-10 string for v and a JSON-safe

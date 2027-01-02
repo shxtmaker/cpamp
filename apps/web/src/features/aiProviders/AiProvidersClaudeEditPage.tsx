@@ -10,6 +10,7 @@ import { ModelInputList } from '@/components/ui/ModelInputList';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import { hasOpenDrawer, hasOpenModal } from '@/components/ui/overlayEscapeStack';
 import { CoolingPolicySelect } from '@/components/providers/CoolingPolicySelect';
+import { SubscriptionSessionHeaderNotice } from '@/components/providers/SubscriptionSessionHeaderNotice';
 import { useEdgeSwipeBack } from '@/hooks/useEdgeSwipeBack';
 import { SecondaryScreenShell } from '@/components/common/SecondaryScreenShell';
 import { usePageTransitionLayer } from '@/components/common/PageTransitionLayer';
@@ -19,6 +20,7 @@ import { normalizeAuthIndex } from '@/utils/authIndex';
 import { areStringArraysEqual } from '@/utils/compare';
 import { buildHeaderObject } from '@/utils/headers';
 import { buildClaudeRequestHeaders } from '@/utils/claudeAuth';
+import { prepareProviderConnectivityProbe } from '@/utils/subscriptionSessionHeader';
 import {
   buildClaudeMessagesEndpoint,
   parseTextList,
@@ -60,6 +62,7 @@ export function AiProvidersClaudeEditPage() {
     availableModels,
     handleBack,
     handleSave,
+    supportsSubscriptionSessionHeaders = false,
     groupBindingSlot,
     pendingGroupRetry = false,
     saveButtonLabel,
@@ -243,6 +246,8 @@ export function AiProvidersClaudeEditPage() {
     }
     const headers = authResolution.headers;
 
+    const probe = prepareProviderConnectivityProbe(endpoint, headers);
+
     setIsTesting(true);
     setTestStatus('loading');
     setTestMessage(t('ai_providers.claude_test_running'));
@@ -254,7 +259,9 @@ export function AiProvidersClaudeEditPage() {
           authIndex: keyAuthIndex,
           proxyUrl: form.proxyUrl,
           url: endpoint,
-          header: headers,
+          header: probe.headers,
+          sessionProbe: probe.sessionProbe,
+          probeId: probe.probeId,
           data: JSON.stringify({
             model: modelName,
             max_tokens: 8,
@@ -402,6 +409,11 @@ export function AiProvidersClaudeEditPage() {
               hint={t('ai_providers.model_discovery_proxy_version_hint')}
               disabled={saving || disableControls || isTesting}
             />
+            <SubscriptionSessionHeaderNotice
+              enabled={supportsSubscriptionSessionHeaders}
+              baseUrl={form.baseUrl}
+              providerHeaders={form.headers}
+            />
             <HeaderInputList
               entries={form.headers}
               onChange={(entries) => setForm((prev) => ({ ...prev, headers: entries }))}
@@ -412,6 +424,12 @@ export function AiProvidersClaudeEditPage() {
               removeButtonAriaLabel={t('common.delete')}
               disabled={saving || disableControls || isTesting}
             />
+            <div className={styles.sectionHint}>
+              {t('ai_providers.custom_headers_variable_hint', {
+                defaultValue:
+                  '请求头值支持 $Header-Name（读取入站头）与 $CPA-SESSION-ID。注意：$CPA-SESSION-ID 会输出 CPA 内部原始亲和 ID（含 header: / claude: 等协议前缀），请勿用于 OpenCode / CommandCode 会话头；目标头留空即可走自动适配。',
+              })}
+            </div>
 
             <div className={styles.modelConfigSection}>
               <div className={styles.modelConfigHeader}>

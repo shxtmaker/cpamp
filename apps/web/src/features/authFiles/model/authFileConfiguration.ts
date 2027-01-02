@@ -7,6 +7,10 @@ import {
 } from '@/types';
 import type { AuthFileFieldsPatch, AuthFileModelAliasEntry } from '@/services/api/authFiles';
 import {
+  resolveAccountInheritsOAuthExclusions,
+  type AccountOAuthExclusionInheritance,
+} from '@/features/accounts/model/accountModelRules';
+import {
   isAuthFileSiwcBound,
   normalizeExcludedModels,
   normalizeProviderKey,
@@ -326,6 +330,34 @@ export const getAuthFileConfigurationCapabilities = (
     xaiRouting: providerKey === 'xai',
     claudeCloak: providerKey === 'claude',
   };
+};
+
+export const resolveAuthFileConfigurationInheritsOAuthExclusions = ({
+  file,
+  record,
+  provider,
+  originalDraft,
+  draft,
+}: {
+  file?: AuthFileItem | null;
+  record?: Record<string, unknown> | null;
+  provider?: string;
+  originalDraft?: AuthFileConfigurationDraft | null;
+  draft?: AuthFileConfigurationDraft | null;
+}): AccountOAuthExclusionInheritance => {
+  const effectiveProvider =
+    provider ||
+    readTrimmedString(record?.type ?? record?.provider) ||
+    readTrimmedString(file?.type ?? file?.provider);
+  const effectiveRecord =
+    record &&
+    draft &&
+    originalDraft &&
+    supportsAuthFileSiwc(effectiveProvider) &&
+    draft.useSiwc !== originalDraft.useSiwc
+      ? { ...record, use_siwc: draft.useSiwc }
+      : record;
+  return resolveAccountInheritsOAuthExclusions(file, effectiveRecord);
 };
 
 export const parseAuthFileConfigurationSource = (

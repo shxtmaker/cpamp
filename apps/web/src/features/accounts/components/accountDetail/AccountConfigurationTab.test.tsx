@@ -1,9 +1,13 @@
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
-import { describe, expect, it, vi, type Mock } from 'vitest';
+import { beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { Input } from '@/components/ui/Input';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import { DrawerEmptyBox } from '@/components/common/WorkspaceDrawer';
 import { CoolingPolicySelect } from '@/components/providers/CoolingPolicySelect';
+import {
+  resetExtensionCapabilitiesCacheForTests,
+  setExtensionCapabilitiesSnapshotForTests,
+} from '@/components/providers/hooks/useExtensionCapabilities';
 import type { AccountRow } from '@/features/accounts/model/accountRows';
 import type { UseAuthFileConfigurationEditorResult } from '@/features/authFiles/hooks/useAuthFileConfigurationEditor';
 import type { AuthFileConfigurationDraft } from '@/features/authFiles/model/authFileConfiguration';
@@ -88,21 +92,36 @@ const makeRow = (provider = 'codex', overrides: Partial<AccountRow> = {}): Accou
     updatedAtMs: null,
     authenticationAtMs: 0,
     rawCredentialStatusSuperseded: false,
-    raw: { name: 'credential.json', type: provider, provider },
+    raw: {
+      name: 'credential.json',
+      type: provider,
+      provider,
+      auth_kind: 'oauth',
+      inherits_oauth_excluded_models: true,
+    },
     ...overrides,
   }) as AccountRow;
 
 const makeEditor = (
   provider: string,
-  draft = makeDraft()
+  draft = makeDraft(),
+  overrides?: {
+    record?: Record<string, unknown>;
+    authFile?: AccountRow['raw'];
+  }
 ): UseAuthFileConfigurationEditorResult => ({
   state: {
-    authFile: { name: 'credential.json', type: provider },
+    authFile: overrides?.authFile ?? {
+      name: 'credential.json',
+      type: provider,
+      auth_kind: 'oauth',
+      inherits_oauth_excluded_models: true,
+    },
     fileName: 'credential.json',
     loading: false,
     saving: false,
     error: '',
-    record: { type: provider },
+    record: overrides?.record ?? { type: provider, auth_kind: 'oauth', access_token: 'oauth-token' },
     recordIndex: null,
     providerKey: provider,
     originalDraft: draft,
@@ -142,6 +161,10 @@ const renderTab = (
 };
 
 describe('AccountConfigurationTab', () => {
+  beforeEach(() => {
+    mockAuthState.serverVersion = null;
+    resetExtensionCapabilitiesCacheForTests();
+  });
   it.each([true, false])(
     'retains the loaded form during reload or failure (loading=%s)',
     (loading) => {
@@ -767,5 +790,67 @@ describe('AccountConfigurationTab', () => {
     expect(secondRowKey).not.toBe(firstRowKey);
   });
 
+  it('keeps file-based API key exclusions editable without OAuth precedence warnings even when capability state is error (F01/F06)', () => {
+    mockAuthState.serverVersion = 'custom';
+    setExtensionCapabilitiesSnapshotForTests({ resolutionState: 'error' });
+    const apiKeyFile = {
+      name: 'codex-apikey.json',
+      type: 'codex',
+      provider: 'codex',
+      auth_kind: 'apikey',
+      inherits_oauth_excluded_models: false,
+    };
+    const renderer = renderTab(
+      makeRow('codex', { fileName: 'codex-apikey.json', raw: apiKeyFile }),
+      makeEditor('codex', makeDraft(), {
+        authFile: apiKeyFile,
+        record: { type: 'codex', auth_kind: 'apikey', api_key: 'sk-1' },
+      })
+    );
+    const excluded = renderer.root.findByProps({
+      'aria-label': 'auth_files.excluded_models_label',
+    });
+    expect(excluded.props.disabled).toBe(false);
+    const text = readText(renderer.toJSON());
+    expect(text).not.toContain('accounts.config_excluded_models_override_hint');
+    expect(text).not.toContain('accounts.config_excluded_models_precedence_unknown_hint');
+    act(() => renderer.unmount());
+  });
+
+  it('keeps unprovable file records read-only and unlocks OAuth via excluded_models_override_v1 capability (F01/F06/F07)', () => {
+    mockAuthState.serverVersion = 'v8.1.29';
+    const bareFile = { name: 'bare.json', type: 'codex', provider: 'codex' };
+    const bareRenderer = renderTab(
+      makeRow('codex', { fileName: 'bare.json', raw: bareFile }),
+      makeEditor('codex', makeDraft(), { authFile: bareFile, record: { type: 'codex' } })
+    );
+    expect(
+      bareRenderer.root.findByProps({ 'aria-label': 'auth_files.excluded_models_label' }).props
+        .disabled
+    ).toBe(true);
+    act(() => bareRenderer.unmount());
+
+    mockAuthState.serverVersion = 'custom';
+    setExtensionCapabilitiesSnapshotForTests({
+      resolutionState: 'ready',
+      capabilities: ['excluded_models_override_v1'],
+    });
+    const capRenderer = renderTab(makeRow('codex'), makeEditor('codex'));
+    expect(
+      capRenderer.root.findByProps({ 'aria-label': 'auth_files.excluded_models_label' }).props
+        .disabled
+    ).toBe(false);
+    expect(readText(capRenderer.toJSON())).toContain('accounts.config_excluded_models_override_hint');
+    act(() => capRenderer.unmount());
+
+    mockAuthState.serverVersion = '8.1.29-custom.9fa89aa419c4';
+    setExtensionCapabilitiesSnapshotForTests({ resolutionState: 'loading' });
+    const loadingRenderer = renderTab(makeRow('codex'), makeEditor('codex'));
+    expect(
+      loadingRenderer.root.findByProps({ 'aria-label': 'auth_files.excluded_models_label' }).props
+        .disabled
+    ).toBe(true);
+    act(() => loadingRenderer.unmount());
+  });
 
 });

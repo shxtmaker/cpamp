@@ -98,6 +98,10 @@ vi.mock('@/services/api', () => ({
 }));
 
 import {
+  resetExtensionCapabilitiesCacheForTests,
+  setExtensionCapabilitiesSnapshotForTests,
+} from '@/components/providers/hooks/useExtensionCapabilities';
+import {
   buildPastedAuthJsonPayloads,
   prepareAuthFilesForUpload,
   useAuthFilesData,
@@ -117,7 +121,7 @@ import {
 type UseAuthFilesDataHarness = {
   getCurrent: () => ReturnType<typeof useAuthFilesData>;
   getSavingHistory: () => boolean[];
-  rerender: (connectionFingerprint?: string) => void;
+  rerender: (connectionFingerprint?: string, capabilityScopeToken?: string) => void;
   unmount: () => void;
 };
 
@@ -166,9 +170,11 @@ const mountUseAuthFilesData = (
     connectionFingerprint?: string
   ) => void,
   onCredentialFilesChanged?: (mutation: AuthFilesCredentialMutation) => void,
-  requestScope?: { apiBase: string; managementKey: string }
+  requestScope?: { apiBase: string; managementKey: string },
+  capabilityScopeToken?: string
 ): UseAuthFilesDataHarness => {
   let currentConnectionFingerprint = connectionFingerprint;
+  let currentCapabilityScopeToken = capabilityScopeToken;
   let lastLayoutConnectionFingerprint: string | undefined | symbol = Symbol('uninitialized');
   let hook: ReturnType<typeof useAuthFilesData> | null = null;
   let lastSavingState: boolean | undefined;
@@ -186,6 +192,7 @@ const mountUseAuthFilesData = (
   function HookHarness() {
     const value = useAuthFilesData({
       connectionFingerprint: currentConnectionFingerprint,
+      capabilityScopeToken: currentCapabilityScopeToken,
       requestScope,
       onCredentialMutation: onCredentialFilesChanged,
     });
@@ -210,9 +217,12 @@ const mountUseAuthFilesData = (
       return hook;
     },
     getSavingHistory: () => [...savingHistory],
-    rerender: (nextConnectionFingerprint?: string) => {
+    rerender: (nextConnectionFingerprint?: string, nextCapabilityScopeToken?: string) => {
       if (!renderer) return;
       currentConnectionFingerprint = nextConnectionFingerprint;
+      if (nextCapabilityScopeToken !== undefined) {
+        currentCapabilityScopeToken = nextCapabilityScopeToken;
+      }
       act(() => {
         renderer?.update(createElement(HookHarness));
       });
@@ -228,6 +238,7 @@ const mountUseAuthFilesData = (
 
 beforeEach(() => {
   mockAuthState.serverVersion = 'v8.0.55';
+  resetExtensionCapabilitiesCacheForTests();
   mocks.list.mockReset();
   mocks.lookup.mockReset();
   mocks.downloadText.mockReset();
@@ -6351,6 +6362,198 @@ describe('useAuthFilesData raw credential import exclusions', () => {
     });
 
     expect(mocks.saveJsonObject).not.toHaveBeenCalled();
+  });
+
+  it('blocks OAuth batch PATCH, paste, and upload when capabilities are loading/error or scopeToken changed, and recovers after retry (F06)', async () => {
+    mockAuthState.serverVersion = 'v8.1.29';
+    const tokenA = setExtensionCapabilitiesSnapshotForTests({
+      scopeToken: 'cap-a',
+      resolutionState: 'error',
+    });
+    const oauthFile = {
+      id: 'runtime-oauth-1',
+      name: 'custom-auth.json',
+      type: 'codex',
+      provider: 'codex',
+      auth_index: 'auth-oauth-1',
+      account: 'user@example.com',
+      auth_kind: 'oauth',
+      inherits_oauth_excluded_models: true,
+    } as AuthFileItem;
+    const oauthPatchTarget = getAuthFilePatchTarget(oauthFile);
+    mocks.list.mockResolvedValue({ files: [oauthFile] });
+    mockAuthFileLookup([oauthFile]);
+    mocks.downloadText.mockResolvedValue(JSON.stringify(existingCredential));
+
+    const hook = mountUseAuthFilesData('conn-a', undefined, undefined, undefined, tokenA);
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+    });
+
+    // 1. Capability error blocks batchPatchFields even on v8.1.29.
+    let patchRes: AuthFilesBatchPatchResult | null = null;
+    await act(async () => {
+      patchRes = await hook.getCurrent().batchPatchFields([oauthPatchTarget], {
+        'excluded-models': ['gpt-6.1-sol'],
+      });
+    });
+    expect(patchRes).toBeNull();
+    expect(mocks.patchFieldsWithPluginSourceFallback).not.toHaveBeenCalled();
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      'auth_files.patch_error_exclusions_locked',
+      'error'
+    );
+
+    // 2. Capability error blocks paste & upload changing exclusions.
+    await expect(
+      hook.getCurrent().savePastedAuthJson(
+        'cpa',
+        'custom-auth.json',
+        JSON.stringify({ ...existingCredential, 'excluded-models': ['gpt-6.1-sol'] })
+      )
+    ).rejects.toThrow('auth_files.paste_error_exclusions_locked:custom-auth.json');
+    expect(mocks.saveJsonObject).not.toHaveBeenCalled();
+
+    await uploadCredentialFile(hook, { ...existingCredential, 'excluded-models': ['gpt-6.1-sol'] });
+    expect(mocks.uploadFiles).not.toHaveBeenCalled();
+
+    // 3. Stale scopeToken mismatch blocks batchPatchFields even when active store is ready.
+    setExtensionCapabilitiesSnapshotForTests({
+      scopeToken: 'cap-b',
+      resolutionState: 'ready',
+      capabilities: ['excluded_models_override_v1'],
+    });
+    await act(async () => {
+      patchRes = await hook.getCurrent().batchPatchFields([oauthPatchTarget], {
+        'excluded-models': ['gpt-6.1-sol'],
+      });
+    });
+    expect(patchRes).toBeNull();
+    expect(mocks.patchFieldsWithPluginSourceFallback).not.toHaveBeenCalled();
+
+    // 4. Recover after retry reaches ready with matching scopeToken on unrecognized version.
+    mockAuthState.serverVersion = 'custom';
+    setExtensionCapabilitiesSnapshotForTests({
+      scopeToken: tokenA,
+      resolutionState: 'ready',
+      capabilities: ['excluded_models_override_v1'],
+    });
+    await act(async () => {
+      patchRes = await hook.getCurrent().batchPatchFields([oauthPatchTarget], {
+        'excluded-models': ['gpt-6.1-sol'],
+      });
+    });
+    expect(patchRes).toMatchObject({ success: 1, failed: 0 });
+    expect(mocks.patchFieldsWithPluginSourceFallback).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await hook.getCurrent().savePastedAuthJson(
+        'cpa',
+        'custom-auth.json',
+        JSON.stringify({ ...existingCredential, 'excluded-models': ['gpt-6.1-sol'] })
+      );
+    });
+    expect(mocks.saveJsonObject).toHaveBeenCalledTimes(1);
+
+    hook.unmount();
+  });
+
+  it('allows file-based API key exclusion writes through batch PATCH, paste, and upload even when capability state is error (F01/F06)', async () => {
+    mockAuthState.serverVersion = 'custom';
+    const token = setExtensionCapabilitiesSnapshotForTests({
+      scopeToken: 'cap-err',
+      resolutionState: 'error',
+    });
+    const apiKeyFile = {
+      id: 'runtime-apikey-1',
+      name: 'codex-apikey.json',
+      type: 'codex',
+      provider: 'codex',
+      auth_index: 'auth-apikey-1',
+      auth_kind: 'apikey',
+      inherits_oauth_excluded_models: false,
+    } as AuthFileItem;
+    const apiKeyPatchTarget = getAuthFilePatchTarget(apiKeyFile);
+    const storedApiKeyRecord = {
+      type: 'codex',
+      auth_kind: 'apikey',
+      api_key: 'sk-codex-key',
+      'excluded-models': ['gpt-4o'],
+    };
+    mocks.list.mockResolvedValue({ files: [apiKeyFile] });
+    mockAuthFileLookup([apiKeyFile]);
+    mocks.downloadText.mockResolvedValue(JSON.stringify(storedApiKeyRecord));
+
+    const hook = mountUseAuthFilesData('conn-key', undefined, undefined, undefined, token);
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+    });
+
+    let patchRes: AuthFilesBatchPatchResult | null = null;
+    await act(async () => {
+      patchRes = await hook.getCurrent().batchPatchFields([apiKeyPatchTarget], {
+        'excluded-models': ['gpt-6.1-sol'],
+      });
+    });
+    expect(patchRes).toMatchObject({ success: 1, failed: 0 });
+    expect(mocks.patchFieldsWithPluginSourceFallback).toHaveBeenCalledTimes(1);
+
+    const incomingApiKey = { ...storedApiKeyRecord, 'excluded-models': ['gpt-6.1-sol'] };
+    await act(async () => {
+      await hook
+        .getCurrent()
+        .savePastedAuthJson('cpa', 'codex-apikey.json', JSON.stringify(incomingApiKey));
+    });
+    expect(mocks.saveJsonObject).toHaveBeenCalledWith('codex-apikey.json', incomingApiKey);
+
+    await uploadCredentialFile(hook, incomingApiKey, 'codex-apikey.json');
+    expect(mocks.uploadFiles).toHaveBeenCalledTimes(1);
+
+    hook.unmount();
+  });
+
+  it('allows OAuth exclusion writes via strict 12-hex custom version fallback when capabilities are unsupported and rejects custom.x (F07)', async () => {
+    const token = setExtensionCapabilitiesSnapshotForTests({
+      scopeToken: 'cap-unsup',
+      resolutionState: 'unsupported',
+    });
+    const oauthFile = {
+      id: 'runtime-oauth-2',
+      name: 'custom-auth.json',
+      type: 'codex',
+      provider: 'codex',
+      auth_index: 'auth-oauth-2',
+      account: 'user@example.com',
+      auth_kind: 'oauth',
+      inherits_oauth_excluded_models: true,
+    } as AuthFileItem;
+    const oauthPatchTarget = getAuthFilePatchTarget(oauthFile);
+    mocks.list.mockResolvedValue({ files: [oauthFile] });
+    mockAuthFileLookup([oauthFile]);
+    mocks.downloadText.mockResolvedValue(JSON.stringify(existingCredential));
+
+    // Malformed custom.x stays locked.
+    mockAuthState.serverVersion = '8.1.29-custom.x';
+    const lockedHook = mountUseAuthFilesData('conn-x', undefined, undefined, undefined, token);
+    let patchRes: AuthFilesBatchPatchResult | null = null;
+    await act(async () => {
+      patchRes = await lockedHook.getCurrent().batchPatchFields([oauthPatchTarget], {
+        'excluded-models': ['gpt-6.1-sol'],
+      });
+    });
+    expect(patchRes).toBeNull();
+    lockedHook.unmount();
+
+    // Controlled 12-hex custom version unlocks.
+    mockAuthState.serverVersion = '8.1.29-custom.9fa89aa419c4';
+    const unlockedHook = mountUseAuthFilesData('conn-12hex', undefined, undefined, undefined, token);
+    await act(async () => {
+      patchRes = await unlockedHook.getCurrent().batchPatchFields([oauthPatchTarget], {
+        'excluded-models': ['gpt-6.1-sol'],
+      });
+    });
+    expect(patchRes).toMatchObject({ success: 1, failed: 0 });
+    unlockedHook.unmount();
   });
 });
 

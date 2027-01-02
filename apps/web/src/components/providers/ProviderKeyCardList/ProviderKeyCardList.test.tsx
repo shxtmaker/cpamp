@@ -263,4 +263,45 @@ describe('ProviderKeyCardList', () => {
       'X-Key-Tag': 'k1',
     });
   });
+
+  it('shows $CPA-SESSION-ID prefix warning hint inside per-key headers panel without any one-click target header fill button', () => {
+    const entry: OpenAIFormApiKeyEntry = { apiKey: 'sk-open-1' };
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <ProviderKeyCardList
+          entries={[entry]}
+          onChange={vi.fn()}
+          supportsKeyHeaders
+        />
+      );
+    });
+
+    const toggleBtn = renderer.root
+      .findAllByType('button')
+      .find((btn) => String(btn.props['data-testid'] ?? '').startsWith('key-headers-toggle-'));
+    expect(toggleBtn).toBeDefined();
+
+    act(() => {
+      toggleBtn!.props.onClick();
+    });
+
+    const panel = renderer.root.find(
+      (node) => String(node.props?.['data-testid'] ?? '').startsWith('key-headers-panel-')
+    );
+    const panelText = extractText(panel);
+    expect(panelText).toContain('$CPA-SESSION-ID');
+    expect(panelText).toContain('OpenCode');
+    expect(panelText).toContain('CommandCode');
+
+    const panelButtons = panel.findAllByType('button');
+    for (const btn of panelButtons) {
+      const text = extractText(btn).toLowerCase();
+      expect(text).not.toContain('x-opencode-session');
+      expect(text).not.toContain('commandcode-session-id');
+      expect(text).not.toContain('$cpa-session-id');
+    }
+
+    act(() => renderer.unmount());
+  });
 });

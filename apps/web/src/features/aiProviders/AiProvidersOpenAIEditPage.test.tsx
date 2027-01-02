@@ -136,6 +136,8 @@ type EditorContext = {
   handleBack: typeof mocks.handleBack;
   handleSave: typeof mocks.handleSave;
   mergeDiscoveredModels: typeof mocks.mergeDiscoveredModels;
+  supportsKeyHeaders?: boolean;
+  supportsSubscriptionSessionHeaders?: boolean;
 };
 
 const buildContext = (apiKeyEntries: OpenAIFormState['apiKeyEntries']): EditorContext => ({
@@ -960,6 +962,121 @@ describe('AiProvidersOpenAIEditPage keyless connectivity', () => {
     });
 
     expect(mocks.setDraftKeyTestStatus).not.toHaveBeenCalled();
+    act(() => renderer.unmount());
+  });
+
+  it('shows 4-state subscription session header notice on OpenAI standalone edit page (including mixed-case per-key overrides)', () => {
+    const context = buildContext([
+      { apiKey: 'sk-1' },
+      { apiKey: 'sk-2', headers: { 'X-OPENCODE-SESSION': '$CPA-SESSION-ID' } },
+    ]);
+    context.form.baseUrl = 'https://opencode.ai/inference/go/openai/v1';
+    context.supportsKeyHeaders = true;
+    context.supportsSubscriptionSessionHeaders = true;
+    mocks.context = context;
+
+    // Dynamic per-key override on Key #2
+    const renderer = renderPage();
+    expect(
+      renderer.root.findByProps({ 'data-subscription-header-state': 'dynamic' }).props[
+        'data-subscription-header-name'
+      ]
+    ).toBe('x-opencode-session');
+    act(() => renderer.unmount());
+
+    // Auto when key headers are empty
+    context.form.apiKeyEntries = [{ apiKey: 'sk-1' }];
+    context.form.headers = [];
+    const autoRenderer = renderPage();
+    expect(
+      autoRenderer.root.findByProps({ 'data-subscription-header-state': 'auto' }).props[
+        'data-subscription-header-name'
+      ]
+    ).toBe('x-opencode-session');
+    act(() => autoRenderer.unmount());
+
+    // Static override
+    context.form.headers = [{ key: 'X-OpenCode-Session', value: 'ses_fixed_01' }];
+    const staticRenderer = renderPage();
+    expect(
+      staticRenderer.root.findByProps({ 'data-subscription-header-state': 'static' }).props[
+        'data-subscription-header-name'
+      ]
+    ).toBe('x-opencode-session');
+    act(() => staticRenderer.unmount());
+
+    // Invalid explicit value
+    context.form.headers = [{ key: 'x-opencode-session', value: 'null' }];
+    const invalidRenderer = renderPage();
+    expect(
+      invalidRenderer.root.findByProps({ 'data-subscription-header-state': 'invalid' }).props[
+        'data-subscription-header-name'
+      ]
+    ).toBe('x-opencode-session');
+    act(() => invalidRenderer.unmount());
+
+    // Hidden when capability is inactive
+    context.supportsSubscriptionSessionHeaders = false;
+    const hiddenRenderer = renderPage();
+    expect(
+      hiddenRenderer.root.findAllByProps({ 'data-testid': 'subscription-session-header-notice' })
+    ).toHaveLength(0);
+    act(() => hiddenRenderer.unmount());
+  });
+
+  it('reuses identical probeId and deterministic x-opencode-session across OpenAI max_completion_tokens -> max_tokens fallback retry', async () => {
+    const context = buildContext([{ apiKey: 'sk-oc-1', authIndex: 'auth-oc-1' }]);
+    context.form.baseUrl = 'https://opencode.ai/inference/go/openai/v1';
+    context.form.headers = [
+      { key: 'X-Trace', value: '$CPA-SESSION-ID' },
+      { key: 'X-Skip', value: '$X-Inbound-Only' },
+    ];
+    context.form.modelEntries = [{ name: 'gpt-6.1-sol', alias: '' }];
+    context.availableModels = ['gpt-6.1-sol'];
+    context.testModel = 'gpt-6.1-sol';
+    mocks.context = context;
+
+    mocks.apiCallRequest
+      .mockResolvedValueOnce({
+        statusCode: 400,
+        hasStatusCode: true,
+        header: {},
+        body: {
+          error: {
+            param: 'max_completion_tokens',
+            code: 'unsupported_parameter',
+            message: "Unknown parameter 'max_completion_tokens'",
+          },
+        },
+        bodyText: '',
+      })
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        hasStatusCode: true,
+        header: {},
+        body: {},
+        bodyText: '{}',
+      });
+
+    const renderer = renderPage();
+    await act(async () => {
+      await findSingleTestButton(renderer)?.props.onClick();
+    });
+
+    expect(mocks.apiCallRequest).toHaveBeenCalledTimes(2);
+    const first = mocks.apiCallRequest.mock.calls[0][0];
+    const second = mocks.apiCallRequest.mock.calls[1][0];
+    expect(first.sessionProbe).toBe(true);
+    expect(second.sessionProbe).toBe(true);
+    expect(first.probeId).toBeTruthy();
+    expect(second.probeId).toBe(first.probeId);
+    expect(first.header['x-opencode-session']).toMatch(/^ses_[0-9a-f]{26}$/);
+    expect(second.header['x-opencode-session']).toBe(first.header['x-opencode-session']);
+    expect(first.header['X-Trace']).toBe(`probe-${first.probeId}`);
+    expect(first.header.Authorization).toBe('Bearer $TOKEN$');
+    expect(first.header).not.toHaveProperty('X-Skip');
+    expect(JSON.stringify(first.header)).not.toContain('$CPA-SESSION-ID');
+
     act(() => renderer.unmount());
   });
 });

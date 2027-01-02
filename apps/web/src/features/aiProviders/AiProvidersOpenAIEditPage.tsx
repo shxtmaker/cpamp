@@ -11,6 +11,7 @@ import { hasInvalidThinkingLevels } from '@/components/ui/modelInputListUtils';
 import { Select } from '@/components/ui/Select';
 import { hasOpenDrawer, hasOpenModal } from '@/components/ui/overlayEscapeStack';
 import { CoolingPolicySelect } from '@/components/providers/CoolingPolicySelect';
+import { SubscriptionSessionHeaderNotice } from '@/components/providers/SubscriptionSessionHeaderNotice';
 import { SecondaryScreenShell } from '@/components/common/SecondaryScreenShell';
 import { usePageTransitionLayer } from '@/components/common/PageTransitionLayer';
 import {
@@ -29,6 +30,7 @@ import { apiCallApi, getApiCallErrorDetails } from '@/services/api';
 import { apiClient, createScopedApiRequestConfig } from '@/services/api/client';
 import { normalizeAuthIndex } from '@/utils/authIndex';
 import { requestOpenAIConnectivityTest } from '@/utils/openAIConnectivityTest';
+import { prepareProviderConnectivityProbe } from '@/utils/subscriptionSessionHeader';
 import { getOpenAITestableKeyIndexes } from '@/utils/openAIKeyEntries';
 import { buildHeaderObject, hasHeader } from '@/utils/headers';
 import { buildOpenAIChatCompletionsEndpoint } from '@/components/providers/utils';
@@ -91,6 +93,7 @@ export function AiProvidersOpenAIEditPage() {
     handleBack,
     handleSave,
     supportsKeyHeaders = false,
+    supportsSubscriptionSessionHeaders = false,
     groupBindingSlot,
     pendingGroupRetry = false,
     saveButtonLabel,
@@ -378,6 +381,8 @@ export function AiProvidersOpenAIEditPage() {
             }
           : { timeout: OPENAI_TEST_TIMEOUT_MS };
 
+      const probe = prepareProviderConnectivityProbe(endpoint, headers);
+
       try {
         const result = await requestOpenAIConnectivityTest(
           async (payload, config) => {
@@ -391,7 +396,9 @@ export function AiProvidersOpenAIEditPage() {
             proxyUrl: keyEntry.proxyUrl?.trim() || undefined,
             method: 'POST',
             url: endpoint,
-            header: Object.keys(headers).length ? headers : undefined,
+            header: Object.keys(probe.headers).length ? probe.headers : undefined,
+            sessionProbe: probe.sessionProbe,
+            probeId: probe.probeId,
           },
           modelName,
           requestConfig
@@ -694,6 +701,14 @@ export function AiProvidersOpenAIEditPage() {
               disabled={saving || disableControls || isTestingKeys}
             />
 
+            <SubscriptionSessionHeaderNotice
+              enabled={supportsSubscriptionSessionHeaders}
+              baseUrl={form.baseUrl}
+              providerHeaders={form.headers}
+              apiKeyEntries={form.apiKeyEntries}
+              includeKeyHeaders={supportsKeyHeaders}
+            />
+
             <HeaderInputList
               entries={form.headers}
               onChange={(entries) => setForm((prev) => ({ ...prev, headers: entries }))}
@@ -704,6 +719,12 @@ export function AiProvidersOpenAIEditPage() {
               removeButtonAriaLabel={t('common.delete')}
               disabled={saving || disableControls || isTestingKeys}
             />
+            <div className={styles.sectionHint}>
+              {t('ai_providers.custom_headers_variable_hint', {
+                defaultValue:
+                  '请求头值支持 $Header-Name（读取入站头）与 $CPA-SESSION-ID。注意：$CPA-SESSION-ID 会输出 CPA 内部原始亲和 ID（含 header: / claude: 等协议前缀），请勿用于 OpenCode / CommandCode 会话头；目标头留空即可走自动适配。',
+              })}
+            </div>
             <CoolingPolicySelect
               value={form.disableCooling}
               onChange={(value) => setForm((prev) => ({ ...prev, disableCooling: value }))}

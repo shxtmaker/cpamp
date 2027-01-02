@@ -518,6 +518,12 @@ export function ProviderKeyCardList({
                         '大小写无关覆盖提供商级同名业务头；禁止覆盖 Authorization、Host、Cookie、Content-Length、Transfer-Encoding 等受控头。',
                     })}
                   </p>
+                  <p className={styles.headersHint}>
+                    {t('ai_providers.custom_headers_variable_hint', {
+                      defaultValue:
+                        '请求头值支持 $Header-Name（读取入站头）与 $CPA-SESSION-ID。注意：$CPA-SESSION-ID 会输出 CPA 内部原始亲和 ID（含 header: / claude: 等协议前缀），请勿用于 OpenCode / CommandCode 会话头；目标头留空即可走自动适配。',
+                    })}
+                  </p>
                   {forbiddenHeaders.length > 0 && (
                     <div className={styles.headersWarning} role="alert">
                       {t('ai_providers.key_headers_forbidden_warning', {

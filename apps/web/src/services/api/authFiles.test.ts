@@ -2681,4 +2681,43 @@ describe('authFilesApi v8-first fallback and resource-404 safety', () => {
     ]);
   });
 
+  it('preserves v8 auth_kind and explicit boolean inherits_oauth_excluded_models=false through list deduplication', async () => {
+    mocks.get.mockResolvedValue({
+      files: [
+        {
+          name: 'codex-apikey.json',
+          type: 'codex',
+          provider: 'codex',
+          auth_index: 'auth-key-1',
+          auth_kind: 'apikey',
+          inherits_oauth_excluded_models: false,
+          source: 'file',
+        },
+        {
+          name: 'codex-oauth.json',
+          type: 'codex',
+          provider: 'codex',
+          auth_index: 'auth-oauth-1',
+          auth_kind: 'oauth',
+          inherits_oauth_excluded_models: true,
+          source: 'file',
+        },
+      ],
+    });
+
+    const response = await authFilesApi.list();
+    expect(response.files).toEqual([
+      expect.objectContaining({
+        name: 'codex-apikey.json',
+        auth_kind: 'apikey',
+        inherits_oauth_excluded_models: false,
+      }),
+      expect.objectContaining({
+        name: 'codex-oauth.json',
+        auth_kind: 'oauth',
+        inherits_oauth_excluded_models: true,
+      }),
+    ]);
+  });
+
 });

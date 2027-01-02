@@ -12,6 +12,8 @@ import json
 import os
 import re
 import struct
+import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -39,16 +41,151 @@ ROOT_LICENSE = (ROOT / "LICENSE").read_bytes()
 SAMPLE_CPA_LICENSE = b"MIT License\nCustom paired CLIProxyAPI license fixture\n"
 
 
-def make_elf64(machine: int, marker: bytes) -> bytes:
+def make_elf64(machine: int, marker: bytes, *, include_pt_interp: bool = False) -> bytes:
     entry = 0x400080
     ehdr = bytearray(64)
     ehdr[0:7] = b"\x7fELF\x02\x01\x01"
     struct.pack_into("<HHI", ehdr, 16, 2, machine, 1)
+    phnum = 2 if include_pt_interp else 1
     struct.pack_into("<QQQ", ehdr, 24, entry, 64, 0)
-    struct.pack_into("<HHHHHH", ehdr, 52, 64, 56, 1, 0, 0, 0)
+    struct.pack_into("<HHHHHH", ehdr, 52, 64, 56, phnum, 0, 0, 0)
+    seg_offset = 256 if include_pt_interp else 128
     seg_data = b"\x90" * 16 + marker
-    phdr = struct.pack("<IIQQQQQQ", 1, 5, 128, entry, entry, len(seg_data), len(seg_data), 0x1000)
-    return bytes(ehdr) + phdr + b"\x00" * (128 - 64 - 56) + seg_data
+    phdrs = struct.pack("<IIQQQQQQ", 1, 5, seg_offset, entry, entry, len(seg_data), len(seg_data), 0x1000)
+    if include_pt_interp:
+        interp = b"/lib64/ld-linux-x86-64.so.2\x00"
+        interp_offset = seg_offset + len(seg_data)
+        phdrs += struct.pack("<IIQQQQQQ", 3, 4, interp_offset, entry + len(seg_data), entry + len(seg_data), len(interp), len(interp), 1)
+        seg_data = seg_data + interp
+    return bytes(ehdr) + phdrs + b"\x00" * (seg_offset - len(ehdr) - len(phdrs)) + seg_data
+
+
+def write_deterministic_targz(dest: Path, entries: dict[str, tuple[bytes, int]]) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with open(dest, "wb") as raw_handle:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_handle, mtime=0) as gz_handle:
+            with tarfile.open(fileobj=gz_handle, mode="w", format=tarfile.PAX_FORMAT) as tf:
+                for member_name in sorted(entries.keys()):
+                    payload, mode = entries[member_name]
+                    info = tarfile.TarInfo(name=member_name)
+                    info.size = len(payload)
+                    info.mode = mode
+                    info.uid = 0
+                    info.gid = 0
+                    info.uname = "root"
+                    info.gname = "root"
+                    info.mtime = 0
+                    tf.addfile(info, io.BytesIO(payload))
+
+
+def synthesize_cpa_release_dir(
+    dest: Path,
+    binaries: dict[str, bytes],
+    cpa_license: bytes,
+    *,
+    abi_profile: str = "static-no-plugin",
+    cgo_enabled: bool | None = None,
+    per_arch_abi_overrides: dict[str, tuple[str, bool]] | None = None,
+    version: str = CUSTOM_CPA_VERSION,
+    source_repo: str = CUSTOM_CPA_REPO,
+    source_commit: str = CUSTOM_CPA_COMMIT,
+    build_date: str = "2027-01-02T00:00:00Z",
+) -> tuple[dict, str]:
+    """Create a realistic CPA release directory matching scripts/build-custom-cpa-archives.py."""
+    dest.mkdir(parents=True, exist_ok=True)
+    if cgo_enabled is None:
+        cgo_enabled = abi_profile != "static-no-plugin"
+    lic_sha = hashlib.sha256(cpa_license).hexdigest()
+    platform_records = {}
+    checksum_lines = []
+    per_arch_abi_overrides = per_arch_abi_overrides or {}
+
+    for plat, spec_info in cbm.PLATFORM_SPECS.items():
+        bin_bytes = binaries[plat]
+        exe_sha = hashlib.sha256(bin_bytes).hexdigest()
+        per_abi, per_cgo = per_arch_abi_overrides.get(plat, (abi_profile, cgo_enabled))
+        per_manifest = {
+            "schema_version": 1,
+            "source_type": "custom-pinned",
+            "source_repo": source_repo,
+            "source_commit": source_commit,
+            "upstream_base_commit": cbm.DEFAULT_CPA_UPSTREAM_BASE,
+            "version": version,
+            "build_date": build_date,
+            "platform": plat,
+            "goos": spec_info["goos"],
+            "goarch": spec_info["goarch"],
+            "asset_arch": spec_info["asset_arch"],
+            "cgo_enabled": per_cgo,
+            "abi_profile": per_abi,
+            "executable_name": "cli-proxy-api",
+            "executable_sha256": exe_sha,
+            "artifact_id": f"sha256:{exe_sha}",
+            "license_sha256": lic_sha,
+            "required_capabilities": list(cbm.REQUIRED_CAPABILITIES),
+        }
+        per_manifest_bytes = cbm.canonical_bytes(per_manifest)
+        arc_name = cbm.cpa_archive_filename(version, plat)
+        arc_path = dest / arc_name
+        write_deterministic_targz(
+            arc_path,
+            {
+                "cli-proxy-api": (bin_bytes, 0o755),
+                "LICENSE": (cpa_license, 0o444),
+                "cpa-custom-manifest.json": (per_manifest_bytes, 0o444),
+            },
+        )
+        arc_bytes = arc_path.read_bytes()
+        arc_sha = hashlib.sha256(arc_bytes).hexdigest()
+        checksum_lines.append((arc_name, arc_sha))
+        platform_records[plat] = {
+            "goos": spec_info["goos"],
+            "goarch": spec_info["goarch"],
+            "asset_arch": spec_info["asset_arch"],
+            "archive_format": "tar.gz",
+            "archive_name": arc_name,
+            "archive_sha256": arc_sha,
+            "archive_size": len(arc_bytes),
+            "executable_name": "cli-proxy-api",
+            "executable_sha256": exe_sha,
+            "artifact_id": f"sha256:{exe_sha}",
+            "license_sha256": lic_sha,
+            "manifest_sha256": hashlib.sha256(per_manifest_bytes).hexdigest(),
+        }
+
+    checksum_lines.sort(key=lambda item: item[0])
+    checksums_bytes = "".join(f"{digest}  {name}\n" for name, digest in checksum_lines).encode("utf-8")
+    (dest / "checksums.txt").write_bytes(checksums_bytes)
+
+    top = {
+        "schema_version": 1,
+        "source_type": "custom-pinned",
+        "source_repo": source_repo,
+        "source_commit": source_commit,
+        "upstream_base_commit": cbm.DEFAULT_CPA_UPSTREAM_BASE,
+        "version": version,
+        "build_date": build_date,
+        "cgo_enabled": cgo_enabled,
+        "abi_profile": abi_profile,
+        "license_sha256": lic_sha,
+        "required_capabilities": list(cbm.REQUIRED_CAPABILITIES),
+        "checksums_file": "checksums.txt",
+        "checksums_sha256": hashlib.sha256(checksums_bytes).hexdigest(),
+        "platforms": platform_records,
+    }
+    top_bytes = cbm.canonical_bytes(top)
+    (dest / "cpa-custom-archives-manifest.json").write_bytes(top_bytes)
+    return top, hashlib.sha256(top_bytes).hexdigest()
+
+
+def run_manifest_cli(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(ROOT / "bin/release/custom-bundle-manifest.py"), *args],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+    )
 
 
 def make_cpa_archives_manifest(binaries: dict[str, bytes], cpa_license: bytes) -> dict:
@@ -540,6 +677,430 @@ class CustomBundleV34Tests(unittest.TestCase):
             compatibility_tests={"status": "passed", "suite": "v34-live-real-cpa-archives"},
         )
         cbm.validate_release_receipt(receipt, lock, compose_bytes=compose_bytes)
+
+    def test_cli_end_to_end_verify_cpa_inputs_lock_verify_oci_remote_and_receipt(self) -> None:
+        cpa_dir = self.root / "cpa-static-release"
+        out_dir = self.root / "pipeline-out"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        top_manifest, manifest_sha = synthesize_cpa_release_dir(
+            cpa_dir, self.binaries, SAMPLE_CPA_LICENSE, abi_profile="static-no-plugin"
+        )
+        amd_rec = top_manifest["platforms"]["linux/amd64"]
+        arm_rec = top_manifest["platforms"]["linux/arm64"]
+
+        # 1. verify-cpa-inputs against realistic static-no-plugin archives
+        verify_out = out_dir / "cpa-inputs-verified.json"
+        p_verify = run_manifest_cli(
+            "verify-cpa-inputs",
+            "--cpa-dir", str(cpa_dir),
+            "--expected-manifest-sha256", manifest_sha,
+            "--expected-source-repo", CUSTOM_CPA_REPO,
+            "--expected-source-commit", CUSTOM_CPA_COMMIT,
+            "--expected-version", CUSTOM_CPA_VERSION,
+            "--expected-abi-profile", "static-no-plugin",
+            "--expected-archive-sha256-amd64", amd_rec["archive_sha256"],
+            "--expected-archive-sha256-arm64", arm_rec["archive_sha256"],
+            "--expected-executable-sha256-amd64", amd_rec["executable_sha256"],
+            "--expected-executable-sha256-arm64", arm_rec["executable_sha256"],
+            "--expected-license-sha256", top_manifest["license_sha256"],
+            "--out", str(verify_out),
+        )
+        self.assertEqual(p_verify.returncode, 0, p_verify.stderr)
+        verified_cpa = json.loads(verify_out.read_text(encoding="utf-8"))
+        self.assertTrue(verified_cpa["verified"])
+        self.assertEqual(verified_cpa["abiProfile"], "static-no-plugin")
+        self.assertFalse(verified_cpa["cgoEnabled"])
+        self.assertEqual(
+            verified_cpa["requiredCapabilities"],
+            ["lease_guard_v1", "diagnostic_binding_v1", "group_binding_guard_v1"],
+        )
+
+        # 2. lock-inputs (alias of build-input-lock)
+        lock_path = out_dir / "custom-input-lock.json"
+        p_lock = run_manifest_cli(
+            "lock-inputs",
+            "--cpa-manifest", str(cpa_dir / "cpa-custom-archives-manifest.json"),
+            "--expected-manifest-sha256", manifest_sha,
+            "--expected-abi-profile", "static-no-plugin",
+            "--cpamp-repo", CUSTOM_CPAMP_REPO,
+            "--cpamp-commit", SHA,
+            "--cpamp-version", CUSTOM_BUNDLE_VERSION,
+            "--out", str(lock_path),
+        )
+        self.assertEqual(p_lock.returncode, 0, p_lock.stderr)
+        lock = json.loads(lock_path.read_text(encoding="utf-8"))
+        self.assertEqual(lock["cpa"]["abiProfile"], "static-no-plugin")
+        self.assertEqual(lock["cpa"]["manifestSha256"], manifest_sha)
+        self.assertEqual(
+            lock["cpa"]["requiredCapabilities"],
+            ["lease_guard_v1", "diagnostic_binding_v1", "group_binding_guard_v1"],
+        )
+
+        # 3. verify-oci on synthetic dual-arch full-custom.oci.tar
+        per_plat = {
+            plat: make_custom_cpamp_files(plat, self.binaries[plat], SAMPLE_CPA_LICENSE, lock)
+            for plat in cbm.PLATFORMS
+        }
+        oci_path = out_dir / "full-custom.oci.tar"
+        build_synthetic_multiarch_oci(oci_path, per_plat, lock)
+        summary_path = out_dir / "oci-summary.json"
+        src_inv_path = out_dir / "source-inventory.json"
+        src_inv_path.write_bytes(SOURCE_BYTES)
+        p_oci = run_manifest_cli(
+            "verify-oci",
+            "--oci", str(oci_path),
+            "--input-lock", str(lock_path),
+            "--root-license", str(ROOT / "LICENSE"),
+            "--source-inventory", str(src_inv_path),
+            "--out", str(summary_path),
+        )
+        self.assertEqual(p_oci.returncode, 0, p_oci.stderr)
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+
+        # 4. verify-remote-index against exact raw index & per-platform manifests from OCI tar
+        with tarfile.open(oci_path, mode="r:*") as tf:
+            idx_raw = tf.extractfile("blobs/sha256/" + summary["manifestDigest"][7:]).read()
+            amd_raw = tf.extractfile("blobs/sha256/" + summary["platforms"]["linux/amd64"]["manifestDigest"][7:]).read()
+            arm_raw = tf.extractfile("blobs/sha256/" + summary["platforms"]["linux/arm64"]["manifestDigest"][7:]).read()
+        (out_dir / "remote-index.raw.json").write_bytes(idx_raw)
+        (out_dir / "remote-amd64.raw.json").write_bytes(amd_raw)
+        (out_dir / "remote-arm64.raw.json").write_bytes(arm_raw)
+        remote_digests_path = out_dir / "remote-digests.json"
+        p_remote = run_manifest_cli(
+            "verify-remote-index",
+            "--oci-summary", str(summary_path),
+            "--remote-index-raw", str(out_dir / "remote-index.raw.json"),
+            "--platform-raw-amd64", str(out_dir / "remote-amd64.raw.json"),
+            "--platform-raw-arm64", str(out_dir / "remote-arm64.raw.json"),
+            "--image-repo", CUSTOM_IMAGE_REPO,
+            "--image-tag", CUSTOM_BUNDLE_VERSION,
+            "--out", str(remote_digests_path),
+        )
+        self.assertEqual(p_remote.returncode, 0, p_remote.stderr)
+        remote_digests = json.loads(remote_digests_path.read_text(encoding="utf-8"))
+        self.assertTrue(remote_digests["verified"])
+        self.assertTrue(remote_digests["platforms"]["linux/amd64"]["platformManifestVerified"])
+        self.assertTrue(remote_digests["platforms"]["linux/arm64"]["platformManifestVerified"])
+
+        # 5. render-compose and build-receipt with real passed compat-report.json
+        compose_path = out_dir / "docker-compose.custom.yml"
+        p_compose = run_manifest_cli(
+            "render-compose",
+            "--oci-summary", str(summary_path),
+            "--image-repo", CUSTOM_IMAGE_REPO,
+            "--image-tag", CUSTOM_BUNDLE_VERSION,
+            "--out", str(compose_path),
+        )
+        self.assertEqual(p_compose.returncode, 0, p_compose.stderr)
+        image_ref = f"{CUSTOM_IMAGE_REPO}:{CUSTOM_BUNDLE_VERSION}@{summary['manifestDigest']}"
+        prev_ref = f"{CUSTOM_IMAGE_REPO}:2.0.2-custom.0@sha256:{'a' * 64}"
+        prev_receipt_sha = f"sha256:{'b' * 64}"
+        compat_report = {
+            "schemaVersion": 1,
+            "suite": "stage6-full-custom-live-compat-v1",
+            "status": "passed",
+            "imageRef": image_ref,
+            "manifestDigest": summary["manifestDigest"],
+            "checks": {
+                "startupAndBinaryIntegrity": {"status": "passed"},
+                "capabilities": {
+                    "status": "passed",
+                    "required": list(cbm.RUNTIME_COMPAT_REQUIRED_CAPABILITIES),
+                },
+                "excludedModelsIsolation": {
+                    "status": "passed",
+                    "postReloadAvailability": {
+                        "oauth": {"modelA": False, "modelB": False},
+                        "apikey": {"modelA": True, "modelB": False},
+                    },
+                },
+                "composeAndRemotePull": {"status": "passed"},
+                "rollbackTarget": {"status": "passed", "optional": True, "previousImageRef": prev_ref},
+            },
+        }
+        compat_path = out_dir / "compat-report.json"
+        compat_bytes = cbm.canonical_bytes(compat_report)
+        compat_path.write_bytes(compat_bytes)
+
+        receipt_path = out_dir / "custom-release-receipt.json"
+        p_receipt = run_manifest_cli(
+            "build-receipt",
+            "--input-lock", str(lock_path),
+            "--oci-summary", str(summary_path),
+            "--compat-report", str(compat_path),
+            "--remote-digests", str(remote_digests_path),
+            "--image-repo", CUSTOM_IMAGE_REPO,
+            "--image-tag", CUSTOM_BUNDLE_VERSION,
+            "--compose-out", str(compose_path),
+            "--receipt-out", str(receipt_path),
+            "--previous-image-ref", prev_ref,
+            "--previous-receipt-sha256", prev_receipt_sha,
+        )
+        self.assertEqual(p_receipt.returncode, 0, p_receipt.stderr)
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        cbm.validate_release_receipt(receipt, lock, compose_bytes=compose_path.read_bytes())
+        self.assertEqual(receipt["compatibilityTests"], compat_report)
+        self.assertEqual(receipt["compatibilityReportSha256"], cbm.sha256_digest(compat_bytes))
+        self.assertEqual(receipt["remoteVerification"], remote_digests)
+        self.assertEqual(receipt["rollback"]["previousImageRef"], prev_ref)
+        self.assertEqual(receipt["rollback"]["previousReceiptSha256"], prev_receipt_sha)
+
+    def test_abi_profile_mismatch_fails_before_input_lock_generation(self) -> None:
+        cpa_dir = self.root / "cpa-abi-mismatch"
+        top_manifest, manifest_sha = synthesize_cpa_release_dir(
+            cpa_dir, self.binaries, SAMPLE_CPA_LICENSE, abi_profile="static-no-plugin"
+        )
+        amd_rec = top_manifest["platforms"]["linux/amd64"]
+        arm_rec = top_manifest["platforms"]["linux/arm64"]
+
+        # 1. verify-cpa-inputs fails immediately when expected abi_profile differs from real manifest
+        p_abi = run_manifest_cli(
+            "verify-cpa-inputs",
+            "--cpa-dir", str(cpa_dir),
+            "--expected-manifest-sha256", manifest_sha,
+            "--expected-source-repo", CUSTOM_CPA_REPO,
+            "--expected-source-commit", CUSTOM_CPA_COMMIT,
+            "--expected-version", CUSTOM_CPA_VERSION,
+            "--expected-abi-profile", "glibc-2.17-plugin",
+            "--expected-archive-sha256-amd64", amd_rec["archive_sha256"],
+            "--expected-archive-sha256-arm64", arm_rec["archive_sha256"],
+            "--expected-executable-sha256-amd64", amd_rec["executable_sha256"],
+            "--expected-executable-sha256-arm64", arm_rec["executable_sha256"],
+            "--expected-license-sha256", top_manifest["license_sha256"],
+        )
+        self.assertNotEqual(p_abi.returncode, 0)
+        self.assertIn("abi_profile mismatch", p_abi.stderr)
+
+        # 2. lock-inputs also refuses mismatched --expected-abi-profile and writes NO lock file
+        lock_out = self.root / "must-not-exist-lock.json"
+        p_lock_bad = run_manifest_cli(
+            "lock-inputs",
+            "--cpa-manifest", str(cpa_dir / "cpa-custom-archives-manifest.json"),
+            "--expected-manifest-sha256", manifest_sha,
+            "--expected-abi-profile", "glibc-2.17-plugin",
+            "--cpamp-repo", CUSTOM_CPAMP_REPO,
+            "--cpamp-commit", SHA,
+            "--cpamp-version", CUSTOM_BUNDLE_VERSION,
+            "--out", str(lock_out),
+        )
+        self.assertNotEqual(p_lock_bad.returncode, 0)
+        self.assertIn("abi_profile mismatch", p_lock_bad.stderr)
+        self.assertFalse(lock_out.exists(), "input lock must not be generated on abi_profile mismatch")
+
+        # 3. Per-archive cpa-custom-manifest.json abi_profile mismatch fails closed
+        per_arch_dir = self.root / "cpa-per-arch-abi-mismatch"
+        top_per, sha_per = synthesize_cpa_release_dir(
+            per_arch_dir,
+            self.binaries,
+            SAMPLE_CPA_LICENSE,
+            abi_profile="static-no-plugin",
+            per_arch_abi_overrides={"linux/arm64": ("glibc-2.17-plugin", True)},
+        )
+        with self.assertRaisesRegex(ValueError, "per-arch abi_profile mismatch"):
+            cbm.verify_cpa_inputs(
+                cpa_dir=per_arch_dir,
+                expected_manifest_sha256=sha_per,
+                expected_source_repo=CUSTOM_CPA_REPO,
+                expected_source_commit=CUSTOM_CPA_COMMIT,
+                expected_version=CUSTOM_CPA_VERSION,
+                expected_abi_profile="static-no-plugin",
+                expected_archive_sha256={
+                    plat: top_per["platforms"][plat]["archive_sha256"] for plat in cbm.PLATFORMS
+                },
+                expected_executable_sha256={
+                    plat: top_per["platforms"][plat]["executable_sha256"] for plat in cbm.PLATFORMS
+                },
+                expected_license_sha256=top_per["license_sha256"],
+            )
+
+        # 4. Dynamically linked ELF64 (with PT_INTERP) masquerading as static-no-plugin fails closed
+        dyn_bins = {
+            "linux/amd64": make_elf64(62, b"dynamic-cpa-amd64", include_pt_interp=True),
+            "linux/arm64": self.binaries["linux/arm64"],
+        }
+        dyn_dir = self.root / "cpa-dynamic-masquerade"
+        top_dyn, sha_dyn = synthesize_cpa_release_dir(
+            dyn_dir, dyn_bins, SAMPLE_CPA_LICENSE, abi_profile="static-no-plugin"
+        )
+        with self.assertRaisesRegex(ValueError, "PT_INTERP"):
+            cbm.verify_cpa_inputs(
+                cpa_dir=dyn_dir,
+                expected_manifest_sha256=sha_dyn,
+                expected_source_repo=CUSTOM_CPA_REPO,
+                expected_source_commit=CUSTOM_CPA_COMMIT,
+                expected_version=CUSTOM_CPA_VERSION,
+                expected_abi_profile="static-no-plugin",
+                expected_archive_sha256={
+                    plat: top_dyn["platforms"][plat]["archive_sha256"] for plat in cbm.PLATFORMS
+                },
+                expected_executable_sha256={
+                    plat: top_dyn["platforms"][plat]["executable_sha256"] for plat in cbm.PLATFORMS
+                },
+                expected_license_sha256=top_dyn["license_sha256"],
+            )
+
+        # 5. Tampered cpa_manifest_sha256 fails closed
+        with self.assertRaisesRegex(ValueError, "cpa-custom-archives-manifest.json sha256 mismatch"):
+            cbm.verify_cpa_inputs(
+                cpa_dir=cpa_dir,
+                expected_manifest_sha256="0" * 64,
+                expected_source_repo=CUSTOM_CPA_REPO,
+                expected_source_commit=CUSTOM_CPA_COMMIT,
+                expected_version=CUSTOM_CPA_VERSION,
+                expected_abi_profile="static-no-plugin",
+                expected_archive_sha256={plat: top_manifest["platforms"][plat]["archive_sha256"] for plat in cbm.PLATFORMS},
+                expected_executable_sha256={plat: top_manifest["platforms"][plat]["executable_sha256"] for plat in cbm.PLATFORMS},
+                expected_license_sha256=top_manifest["license_sha256"],
+            )
+
+    def test_build_receipt_requires_passed_compat_report_and_verifies_remote_digests(self) -> None:
+        out_dir = self.root / "receipt-negative"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = out_dir / "custom-input-lock.json"
+        lock_path.write_bytes(cbm.canonical_bytes(self.input_lock))
+
+        per_plat = {
+            plat: make_custom_cpamp_files(plat, self.binaries[plat], SAMPLE_CPA_LICENSE, self.input_lock)
+            for plat in cbm.PLATFORMS
+        }
+        oci_path = out_dir / "full-custom.oci.tar"
+        build_synthetic_multiarch_oci(oci_path, per_plat, self.input_lock)
+        summary = cbm.verify_custom_oci_archive(
+            oci_path, self.input_lock, root_license=ROOT_LICENSE, expected_source_inventory=SOURCE_BYTES
+        )
+        summary_path = out_dir / "oci-summary.json"
+        summary_path.write_bytes(cbm.canonical_bytes(summary))
+        compose_path = out_dir / "docker-compose.custom.yml"
+        receipt_path = out_dir / "custom-release-receipt.json"
+        image_ref = f"{CUSTOM_IMAGE_REPO}:{CUSTOM_BUNDLE_VERSION}@{summary['manifestDigest']}"
+
+        # 1. Omitting --compat-report must fail non-zero and write no receipt
+        p_missing_flag = run_manifest_cli(
+            "build-receipt",
+            "--input-lock", str(lock_path),
+            "--oci-summary", str(summary_path),
+            "--image-repo", CUSTOM_IMAGE_REPO,
+            "--image-tag", CUSTOM_BUNDLE_VERSION,
+            "--compose-out", str(compose_path),
+            "--receipt-out", str(receipt_path),
+        )
+        self.assertNotEqual(p_missing_flag.returncode, 0)
+        self.assertIn("--compat-report", p_missing_flag.stderr)
+        self.assertFalse(receipt_path.exists())
+
+        # 2. Non-existent --compat-report file must fail non-zero
+        p_missing_file = run_manifest_cli(
+            "build-receipt",
+            "--input-lock", str(lock_path),
+            "--oci-summary", str(summary_path),
+            "--compat-report", str(out_dir / "does-not-exist.json"),
+            "--image-repo", CUSTOM_IMAGE_REPO,
+            "--image-tag", CUSTOM_BUNDLE_VERSION,
+            "--compose-out", str(compose_path),
+            "--receipt-out", str(receipt_path),
+        )
+        self.assertNotEqual(p_missing_file.returncode, 0)
+        self.assertFalse(receipt_path.exists())
+
+        # 3. Compat report with status != "passed" must fail non-zero
+        for bad_report in (
+            {"status": "failed", "imageRef": image_ref, "manifestDigest": summary["manifestDigest"]},
+            {"status": "skipped", "imageRef": image_ref, "manifestDigest": summary["manifestDigest"]},
+            {
+                "status": "passed",
+                "imageRef": image_ref,
+                "manifestDigest": summary["manifestDigest"],
+                "checks": {"excludedModelsIsolation": {"status": "failed"}},
+            },
+            {
+                "status": "passed",
+                "imageRef": f"{CUSTOM_IMAGE_REPO}:9.9.9-custom.1@sha256:{'c' * 64}",
+                "manifestDigest": summary["manifestDigest"],
+            },
+        ):
+            bad_path = out_dir / "bad-compat.json"
+            bad_path.write_bytes(cbm.canonical_bytes(bad_report))
+            p_bad = run_manifest_cli(
+                "build-receipt",
+                "--input-lock", str(lock_path),
+                "--oci-summary", str(summary_path),
+                "--compat-report", str(bad_path),
+                "--image-repo", CUSTOM_IMAGE_REPO,
+                "--image-tag", CUSTOM_BUNDLE_VERSION,
+                "--compose-out", str(compose_path),
+                "--receipt-out", str(receipt_path),
+            )
+            self.assertNotEqual(p_bad.returncode, 0, f"expected failure for {bad_report!r}")
+            self.assertFalse(receipt_path.exists())
+
+        # 4. verify_remote_index rejects mismatched remote index or platform digest
+        with tarfile.open(oci_path, mode="r:*") as tf:
+            idx_raw = tf.extractfile("blobs/sha256/" + summary["manifestDigest"][7:]).read()
+        with self.assertRaisesRegex(ValueError, "remote multi-arch index digest mismatch"):
+            cbm.verify_remote_index(
+                oci_summary=summary,
+                remote_index_raw=idx_raw + b" ",
+                image_repository=CUSTOM_IMAGE_REPO,
+                image_tag=CUSTOM_BUNDLE_VERSION,
+            )
+
+        # 5. previous_receipt_sha256 without previous_image_ref fails closed
+        good_compat = out_dir / "good-compat.json"
+        good_compat.write_bytes(cbm.canonical_bytes({
+            "status": "passed",
+            "imageRef": image_ref,
+            "manifestDigest": summary["manifestDigest"],
+        }))
+        p_bad_rollback = run_manifest_cli(
+            "build-receipt",
+            "--input-lock", str(lock_path),
+            "--oci-summary", str(summary_path),
+            "--compat-report", str(good_compat),
+            "--image-repo", CUSTOM_IMAGE_REPO,
+            "--image-tag", CUSTOM_BUNDLE_VERSION,
+            "--compose-out", str(compose_path),
+            "--receipt-out", str(receipt_path),
+            "--previous-receipt-sha256", f"sha256:{'d' * 64}",
+        )
+        self.assertNotEqual(p_bad_rollback.returncode, 0)
+        self.assertIn("previousReceiptSha256 requires previousImageRef", p_bad_rollback.stderr)
+
+    def test_build_custom_bundle_workflow_enforces_r01_and_r02_contracts(self) -> None:
+        wf_path = ROOT / ".github/workflows/build-custom-bundle.yml"
+        wf_text = wf_path.read_text(encoding="utf-8")
+
+        # R02: No fabricated cpa-manifest.json with hardcoded glibc-2.17-plugin
+        self.assertNotIn("cpa-manifest.json", wf_text)
+        self.assertIn("cpa_abi_profile:", wf_text)
+        self.assertIn("default: 'static-no-plugin'", wf_text)
+        self.assertIn("cpa_manifest_sha256:", wf_text)
+        self.assertIn("previous_image_ref:", wf_text)
+        self.assertIn("previous_receipt_sha256:", wf_text)
+        self.assertIn("cpa-custom-archives-manifest.json", wf_text)
+        self.assertIn("verify-cpa-inputs", wf_text)
+        self.assertIn("lock-inputs", wf_text)
+
+        # R01: Minimal permissions, verified OCI push via skopeo, remote digest check, live compat gate & receipt binding
+        self.assertIn("packages: write", wf_text)
+        self.assertIn("docker/login-action@", wf_text)
+        self.assertIn("skopeo copy --all --preserve-digests", wf_text)
+        self.assertIn("skopeo inspect --raw", wf_text)
+        self.assertIn("verify-remote-index", wf_text)
+        self.assertIn("render-compose", wf_text)
+        self.assertIn("--compat-report", wf_text)
+        self.assertIn("--remote-digests", wf_text)
+        for cap in cbm.RUNTIME_COMPAT_REQUIRED_CAPABILITIES:
+            self.assertIn(cap, wf_text)
+
+        # Compile every inline Python heredoc inside the workflow to verify syntax and indentation.
+        blocks = re.findall(r"<<'PY'\n(.*?)\n\s*PY\b", wf_text, re.DOTALL)
+        self.assertGreaterEqual(len(blocks), 2, "expected inline Python blocks in build-custom-bundle.yml")
+        for idx, block in enumerate(blocks):
+            lines = block.splitlines()
+            indents = [len(line) - len(line.lstrip(" ")) for line in lines if line.strip()]
+            strip_n = min(indents) if indents else 0
+            dedented = "\n".join(line[strip_n:] if len(line) >= strip_n else "" for line in lines) + "\n"
+            compile(dedented, f"build-custom-bundle.yml#python-block-{idx}", "exec")
 
 
 if __name__ == "__main__":

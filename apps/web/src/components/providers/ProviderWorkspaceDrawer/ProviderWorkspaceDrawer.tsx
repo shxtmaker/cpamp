@@ -30,6 +30,7 @@ import { useConfigStore, useNotificationStore } from '@/stores';
 import { useAuthStore as useDirectAuthStore } from '@/stores/useAuthStore';
 import { copyToClipboard } from '@/utils/clipboard';
 import { useMonotonicScopeGeneration } from '@/utils/connectionScopeGeneration';
+import { hasSubscriptionSessionHeadersCapability } from '@/utils/subscriptionSessionHeader';
 import { getProviderKindIcon, PROVIDER_KIND_LABELS } from '../ProviderTable/kindMeta';
 import type {
   CodexTargetDegradationSummary,
@@ -105,6 +106,7 @@ export interface ProviderWorkspaceDrawerProps {
   extensionWritable?: boolean;
   extensionTrialHold?: boolean;
   supportsKeyHeaders?: boolean;
+  supportsSubscriptionSessionHeaders?: boolean;
   supportsGroupRouting?: boolean;
   onQuotaRefreshStart?: (rowKey: string) => number | void;
   onQuotaConfigSaved?: (rowKey: string) => void;
@@ -177,6 +179,7 @@ export function ProviderWorkspaceDrawer({
   extensionWritable = false,
   extensionTrialHold = false,
   supportsKeyHeaders = false,
+  supportsSubscriptionSessionHeaders,
   supportsGroupRouting = false,
   onQuotaRefreshStart,
   onQuotaConfigSaved,
@@ -496,6 +499,10 @@ export function ProviderWorkspaceDrawer({
       t,
     ]
   );
+
+  const effectiveSupportsSubscriptionSessionHeaders =
+    supportsSubscriptionSessionHeaders ??
+    hasSubscriptionSessionHeadersCapability(extensionCapabilities);
 
   const tabsIdPrefix = useId();
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -1009,6 +1016,7 @@ export function ProviderWorkspaceDrawer({
                 saving={editor.saving}
                 v8AliasSupported={v8AliasSupported}
                 supportsKeyHeaders={supportsKeyHeaders}
+                supportsSubscriptionSessionHeaders={effectiveSupportsSubscriptionSessionHeaders}
                 scopeKey={`${openEpoch}:${currentRowSessionToken}:${mode}:${row?.key ?? activeKind}`}
                 groupBindingSlot={
                   <ProviderGroupBindingField

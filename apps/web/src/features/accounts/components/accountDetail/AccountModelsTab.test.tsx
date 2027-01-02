@@ -3,6 +3,10 @@ import type { ComponentProps } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Input } from '@/components/ui/Input';
 import type { AccountRow } from '@/features/accounts/model/accountRows';
+import {
+  resetExtensionCapabilitiesCacheForTests,
+  setExtensionCapabilitiesSnapshotForTests,
+} from '@/components/providers/hooks/useExtensionCapabilities';
 import type { UseAuthFileConfigurationEditorResult } from '@/features/authFiles/hooks/useAuthFileConfigurationEditor';
 import type { AuthFileConfigurationDraft } from '@/features/authFiles/model/authFileConfiguration';
 import { AccountModelsTab } from './AccountModelsTab';
@@ -16,6 +20,7 @@ vi.mock('@/stores/useAuthStore', () => ({
 }));
 beforeEach(() => {
   mockAuthState.serverVersion = 'v8.0.13';
+  resetExtensionCapabilitiesCacheForTests();
 });
 
 vi.mock('react-i18next', async (importOriginal) => {
@@ -86,7 +91,13 @@ const makeRow = (overrides: Partial<AccountRow> = {}): AccountRow =>
     updatedAtMs: null,
     authenticationAtMs: 0,
     rawCredentialStatusSuperseded: false,
-    raw: { name: 'credential.json', type: 'codex', provider: 'codex' },
+    raw: {
+      name: 'credential.json',
+      type: 'codex',
+      provider: 'codex',
+      auth_kind: 'oauth',
+      inherits_oauth_excluded_models: true,
+    },
     ...overrides,
   }) as AccountRow;
 
@@ -95,6 +106,18 @@ const makeEditor = ({
   originalRules = rules,
   prefix = '',
   originalPrefix = prefix,
+  useSiwc = false,
+  originalUseSiwc = useSiwc,
+  record = { type: 'codex', auth_kind: 'oauth', access_token: 'oauth-token' } as Record<
+    string,
+    unknown
+  >,
+  authFile = {
+    name: 'credential.json',
+    type: 'codex',
+    auth_kind: 'oauth',
+    inherits_oauth_excluded_models: true,
+  } as AccountRow['raw'],
   dirty = false,
   canSave = false,
 }: {
@@ -102,19 +125,27 @@ const makeEditor = ({
   originalRules?: string;
   prefix?: string;
   originalPrefix?: string;
+  useSiwc?: boolean;
+  originalUseSiwc?: boolean;
+  record?: Record<string, unknown>;
+  authFile?: AccountRow['raw'];
   dirty?: boolean;
   canSave?: boolean;
 } = {}): UseAuthFileConfigurationEditorResult => {
-  const originalDraft = makeDraft({ excludedModelsText: originalRules, prefix: originalPrefix });
-  const draft = makeDraft({ excludedModelsText: rules, prefix });
+  const originalDraft = makeDraft({
+    excludedModelsText: originalRules,
+    prefix: originalPrefix,
+    useSiwc: originalUseSiwc,
+  });
+  const draft = makeDraft({ excludedModelsText: rules, prefix, useSiwc });
   return {
     state: {
-      authFile: { name: 'credential.json', type: 'codex' },
+      authFile,
       fileName: 'credential.json',
       loading: false,
       saving: false,
       error: '',
-      record: { type: 'codex' },
+      record,
       recordIndex: null,
       providerKey: 'codex',
       originalDraft,
@@ -914,5 +945,222 @@ describe('AccountModelsTab', () => {
 
     expect(bareRow.props['data-model-scope']).toBe('credential');
     expect(prefixedRow.props['data-model-scope']).toBe('credential');
+  });
+
+  it('isolates file-based API key credentials from OAuth global exclusions and never copies global rules (F01)', () => {
+    mockAuthState.serverVersion = 'custom';
+    setExtensionCapabilitiesSnapshotForTests({
+      resolutionState: 'error',
+    });
+    const apiKeyFile = {
+      name: 'codex-apikey.json',
+      type: 'codex',
+      provider: 'codex',
+      auth_kind: 'apikey',
+      inherits_oauth_excluded_models: false,
+    };
+    const editor = makeEditor({
+      authFile: apiKeyFile,
+      record: { type: 'codex', auth_kind: 'apikey', api_key: 'sk-codex' },
+    });
+    const { renderer } = renderTab({
+      row: makeRow({ fileName: 'codex-apikey.json', raw: apiKeyFile }),
+      fileName: 'codex-apikey.json',
+      editor,
+      models: [{ id: 'gpt-6-luna' }, { id: 'gpt-6.1-sol' }],
+      modelDefinitions: [{ id: 'gpt-6-luna' }, { id: 'gpt-6.1-sol' }],
+      globalExcluded: { codex: ['gpt-6-luna'] },
+      globalExcludedState: 'error',
+    });
+
+    const text = readText(renderer.toJSON());
+    expect(text).not.toContain('accounts.model_precedence_unknown');
+    expect(text).not.toContain('accounts.model_global_rules_unavailable');
+    expect(text).not.toContain('accounts.model_change_stops_inheriting_global');
+
+    const lunaRow = findModelRow(renderer, 'gpt-6-luna');
+    const solRow = findModelRow(renderer, 'gpt-6.1-sol');
+    expect(lunaRow.props['data-model-scope']).toBe('available');
+    expect(solRow.props['data-model-scope']).toBe('available');
+
+    const disableSol = findButtonByText(solRow, 'accounts.model_disable_for_credential');
+    expect(disableSol.props.disabled).toBe(false);
+    act(() => {
+      disableSol.props.onClick();
+    });
+
+    // File-based API key writes ONLY [B], leaving A available.
+    expect(editor.updateField).toHaveBeenCalledWith('excludedModelsText', 'gpt-6.1-sol');
+  });
+
+  it('keeps unprovable file records strictly read-only and never copies global exclusions (F01)', () => {
+    mockAuthState.serverVersion = 'v8.1.29';
+    const bareFile = { name: 'bare.json', type: 'codex', provider: 'codex' };
+    const editor = makeEditor({
+      authFile: bareFile,
+      record: { type: 'codex' },
+    });
+    const { renderer } = renderTab({
+      row: makeRow({ fileName: 'bare.json', raw: bareFile }),
+      fileName: 'bare.json',
+      editor,
+      models: [{ id: 'gpt-6-luna' }, { id: 'gpt-6.1-sol' }],
+      globalExcluded: { codex: ['gpt-6-luna'] },
+    });
+
+    expect(findModelRow(renderer, 'gpt-6-luna').props['data-model-scope']).toBe('unknown');
+    const disableSol = findButtonByText(
+      findModelRow(renderer, 'gpt-6.1-sol'),
+      'accounts.model_disable_for_credential'
+    );
+    expect(disableSol.props.disabled).toBe(true);
+    act(() => {
+      disableSol.props.onClick();
+    });
+    expect(editor.updateField).not.toHaveBeenCalled();
+  });
+
+  it('unlocks OAuth edits via excluded_models_override_v1 capability and blocks on loading/error states (F06/F07)', () => {
+    // Capability ready + excluded_models_override_v1 overrides unknown/conflicting version string.
+    mockAuthState.serverVersion = 'custom';
+    setExtensionCapabilitiesSnapshotForTests({
+      resolutionState: 'ready',
+      capabilities: ['excluded_models_override_v1'],
+    });
+    const onManageGlobalRules = vi.fn();
+    const editor = makeEditor();
+    const readyTab = renderTab({
+      editor,
+      models: [{ id: 'gpt-6-luna' }, { id: 'gpt-6.1-sol' }],
+      globalExcluded: { codex: ['gpt-6-luna'] },
+      onManageGlobalRules,
+    });
+
+    // Global-only hit preserves "Manage global rules" guidance on OAuth credentials.
+    act(() => {
+      findButtonByText(
+        findModelRow(readyTab.renderer, 'gpt-6-luna'),
+        'accounts.model_manage_global_rules'
+      ).props.onClick();
+    });
+    expect(onManageGlobalRules).toHaveBeenCalledTimes(1);
+
+    // Disabling B on OAuth under override precedence preserves global A -> [A, B].
+    act(() => {
+      findButtonByText(
+        findModelRow(readyTab.renderer, 'gpt-6.1-sol'),
+        'accounts.model_disable_for_credential'
+      ).props.onClick();
+    });
+    expect(editor.updateField).toHaveBeenCalledWith(
+      'excludedModelsText',
+      'gpt-6-luna\ngpt-6.1-sol'
+    );
+
+    // Capability loading or error keeps OAuth read-only even on v8.1.29.
+    mockAuthState.serverVersion = 'v8.1.29';
+    for (const capState of ['loading', 'error'] as const) {
+      setExtensionCapabilitiesSnapshotForTests({ resolutionState: capState });
+      const blockedEditor = makeEditor();
+      const blocked = renderTab({
+        editor: blockedEditor,
+        models: [{ id: 'gpt-6.1-sol' }],
+        globalExcluded: { codex: ['gpt-6-luna'] },
+      });
+      const btn = findButtonByText(
+        findModelRow(blocked.renderer, 'gpt-6.1-sol'),
+        'accounts.model_disable_for_credential'
+      );
+      expect(btn.props.disabled).toBe(true);
+    }
+
+    // Controlled 12-hex custom version unlocks when capability endpoint is unsupported.
+    mockAuthState.serverVersion = '8.1.29-custom.9fa89aa419c4';
+    setExtensionCapabilitiesSnapshotForTests({ resolutionState: 'unsupported' });
+    const fallbackEditor = makeEditor();
+    const fallbackTab = renderTab({
+      editor: fallbackEditor,
+      models: [{ id: 'gpt-6-luna' }, { id: 'gpt-6.1-sol' }],
+      globalExcluded: { codex: ['gpt-6-luna'] },
+    });
+    act(() => {
+      findButtonByText(
+        findModelRow(fallbackTab.renderer, 'gpt-6.1-sol'),
+        'accounts.model_disable_for_credential'
+      ).props.onClick();
+    });
+    expect(fallbackEditor.updateField).toHaveBeenCalledWith(
+      'excludedModelsText',
+      'gpt-6-luna\ngpt-6.1-sol'
+    );
+  });
+
+  it('recalculates inheritance immediately when Codex SIWC is toggled on or off (F01)', () => {
+    mockAuthState.serverVersion = '8.1.29-custom.9fa89aa419c4';
+    const apiKeySiwcFile = {
+      name: 'codex-siwc.json',
+      type: 'codex',
+      provider: 'codex',
+      auth_kind: 'apikey',
+      inherits_oauth_excluded_models: false,
+      use_siwc: false,
+      siwc_bound: true,
+    };
+    // Toggling useSiwc from false -> true in the draft switches to OAuth inheritance.
+    const toggledOnEditor = makeEditor({
+      authFile: apiKeySiwcFile,
+      record: { type: 'codex', auth_kind: 'apikey', api_key: 'sk-1', use_siwc: false },
+      originalUseSiwc: false,
+      useSiwc: true,
+    });
+    const toggledOn = renderTab({
+      row: makeRow({ fileName: 'codex-siwc.json', raw: apiKeySiwcFile }),
+      fileName: 'codex-siwc.json',
+      editor: toggledOnEditor,
+      models: [{ id: 'gpt-6-luna' }, { id: 'gpt-6.1-sol' }],
+      globalExcluded: { codex: ['gpt-6-luna'] },
+    });
+    expect(findModelRow(toggledOn.renderer, 'gpt-6-luna').props['data-model-scope']).toBe('global');
+    act(() => {
+      findButtonByText(
+        findModelRow(toggledOn.renderer, 'gpt-6.1-sol'),
+        'accounts.model_disable_for_credential'
+      ).props.onClick();
+    });
+    expect(toggledOnEditor.updateField).toHaveBeenCalledWith(
+      'excludedModelsText',
+      'gpt-6-luna\ngpt-6.1-sol'
+    );
+
+    // Toggling useSiwc from true -> false returns to API key isolation.
+    const oauthSiwcFile = {
+      ...apiKeySiwcFile,
+      auth_kind: 'oauth',
+      inherits_oauth_excluded_models: true,
+      use_siwc: true,
+    };
+    const toggledOffEditor = makeEditor({
+      authFile: oauthSiwcFile,
+      record: { type: 'codex', auth_kind: 'apikey', api_key: 'sk-1', use_siwc: true },
+      originalUseSiwc: true,
+      useSiwc: false,
+    });
+    const toggledOff = renderTab({
+      row: makeRow({ fileName: 'codex-siwc.json', raw: oauthSiwcFile }),
+      fileName: 'codex-siwc.json',
+      editor: toggledOffEditor,
+      models: [{ id: 'gpt-6-luna' }, { id: 'gpt-6.1-sol' }],
+      globalExcluded: { codex: ['gpt-6-luna'] },
+    });
+    expect(findModelRow(toggledOff.renderer, 'gpt-6-luna').props['data-model-scope']).toBe(
+      'available'
+    );
+    act(() => {
+      findButtonByText(
+        findModelRow(toggledOff.renderer, 'gpt-6.1-sol'),
+        'accounts.model_disable_for_credential'
+      ).props.onClick();
+    });
+    expect(toggledOffEditor.updateField).toHaveBeenCalledWith('excludedModelsText', 'gpt-6.1-sol');
   });
 });

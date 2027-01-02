@@ -95,6 +95,7 @@ import {
   usePersistedViewMode,
 } from '@/hooks';
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
+import { useExtensionCapabilities } from '@/components/providers/hooks/useExtensionCapabilities';
 import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import { useIsRouteActive } from '@/router/routeActivity';
 import {
@@ -287,9 +288,10 @@ import { getClaudeResetsRemaining } from '@/utils/quota/claudeReset';
 import {
   buildAccountModelRuleDiff,
   buildAccountModelRuleProjection,
-  getAccountModelExclusionPriority,
+  resolveAccountModelExclusionPriority,
   type AccountModelRuleProjection,
 } from '@/features/accounts/model/accountModelRules';
+import { resolveAuthFileConfigurationInheritsOAuthExclusions } from '@/features/authFiles/model/authFileConfiguration';
 import {
   ACCOUNT_SORT_DEFAULT_DIRECTIONS,
   ACCOUNT_SORT_FIELD_OPTIONS,
@@ -1658,6 +1660,7 @@ export function AccountsPage() {
     [activeLocale, apiBase, pluginCatalog, resolvedTheme]
   );
   const featureAvailability = usePanelFeatureAvailability();
+  const extensionCapabilities = useExtensionCapabilities();
   const [initialWorkspaceUiState] = useState<AccountsWorkspaceUiState>(() =>
     readAccountsWorkspaceUiState()
   );
@@ -1734,6 +1737,7 @@ export function AccountsPage() {
     reconcileAuthFileSource,
   } = useAuthFilesData({
     connectionFingerprint,
+    capabilityScopeToken: extensionCapabilities.scopeToken || undefined,
     requestScope: authFilesRequestScope,
     onCredentialMutation: handleCredentialMutation,
   });
@@ -5452,6 +5456,7 @@ export function AccountsPage() {
     disableControls,
     sourceMemberCount: selectedSourceMemberCount,
     connectionKey: connectionFingerprint,
+    capabilityScopeToken: extensionCapabilities.scopeToken || undefined,
     requestScope: authFilesRequestScope,
     reconcileSource: reconcileAuthFileSource,
     onSaved: handleConfigurationSaved,
@@ -5472,6 +5477,9 @@ export function AccountsPage() {
       refreshModels(selectedRow.raw),
       loadOauthExcluded(),
       loadOauthModelAlias(),
+      ...(extensionCapabilities.resolutionState === 'error'
+        ? [extensionCapabilities.refresh()]
+        : []),
       ...(!configurationDirty && !configurationSaving && !selectedRow.runtimeOnly
         ? [configurationReload()]
         : []),
@@ -5480,6 +5488,7 @@ export function AccountsPage() {
     configurationDirty,
     configurationReload,
     configurationSaving,
+    extensionCapabilities,
     loadOauthExcluded,
     loadOauthModelAlias,
     refreshModels,
@@ -5867,11 +5876,39 @@ export function AccountsPage() {
     selectedModelsTargetKey && modelsTargetKey === selectedModelsTargetKey
   );
   const selectedModelExclusionPriority = useMemo(
-    () => getAccountModelExclusionPriority(serverVersion),
-    [serverVersion]
+    () =>
+      resolveAccountModelExclusionPriority({
+        serverVersion,
+        capabilityState: extensionCapabilities.resolutionState,
+        capabilities: extensionCapabilities.capabilities,
+      }),
+    [extensionCapabilities.capabilities, extensionCapabilities.resolutionState, serverVersion]
   );
+  const selectedInheritsOAuthExclusions = useMemo(() => {
+    if (!selectedRow) return 'unknown' as const;
+    const effectiveFile = configurationEditor.state?.authFile
+      ? { ...configurationEditor.state.authFile, ...selectedRow.raw }
+      : selectedRow.raw;
+    return resolveAuthFileConfigurationInheritsOAuthExclusions({
+      file: effectiveFile,
+      record: configurationEditor.state?.record ?? null,
+      provider: configurationEditor.state?.providerKey || modelsFileType || selectedRow.provider,
+      originalDraft: configurationEditor.state?.originalDraft ?? null,
+      draft: configurationEditor.draft ?? null,
+    });
+  }, [
+    configurationEditor.draft,
+    configurationEditor.state?.authFile,
+    configurationEditor.state?.originalDraft,
+    configurationEditor.state?.providerKey,
+    configurationEditor.state?.record,
+    modelsFileType,
+    selectedRow,
+  ]);
   const selectedModelPreview = useMemo(() => {
     if (!selectedRow || !selectedModelsTargetMatches) return null;
+    const effectiveGlobalRulesKnown =
+      selectedInheritsOAuthExclusions === false ? true : oauthState.excludedError === 'ready';
     return buildAccountModelRuleProjection({
       provider: modelsFileType || selectedRow.provider,
       runtimeModels: modelsList,
@@ -5879,11 +5916,17 @@ export function AccountsPage() {
       credentialRules: parseExcludedModelsText(
         configurationEditor.draft?.excludedModelsText ?? ''
       ),
-      globalRules: oauthState.excludedError === 'ready' ? oauthState.excluded : {},
-      globalRulesKnown: oauthState.excludedError === 'ready',
+      globalRules:
+        selectedInheritsOAuthExclusions === false
+          ? {}
+          : oauthState.excludedError === 'ready'
+            ? oauthState.excluded
+            : {},
+      globalRulesKnown: effectiveGlobalRulesKnown,
       credentialRulesShared: configurationEditor.sharedSourceReadOnly,
       credentialPrefix: configurationEditor.state?.originalDraft?.prefix ?? '',
       exclusionPriority: selectedModelExclusionPriority,
+      inheritsOAuthExclusions: selectedInheritsOAuthExclusions,
     });
   }, [
     configurationEditor.draft?.excludedModelsText,
@@ -5894,6 +5937,7 @@ export function AccountsPage() {
     modelsList,
     oauthState.excluded,
     oauthState.excludedError,
+    selectedInheritsOAuthExclusions,
     selectedModelExclusionPriority,
     selectedModelsTargetMatches,
     selectedRow,
@@ -17260,6 +17304,8 @@ export function AccountsPage() {
             row={selectedRow}
             disableControls={disableControls}
             editor={configurationEditor}
+            capabilityState={extensionCapabilities.resolutionState}
+            capabilities={extensionCapabilities.capabilities}
             onCopyText={copyTextWithNotification}
             hideInlineActions
           />
@@ -17289,6 +17335,8 @@ export function AccountsPage() {
             globalExcludedState={oauthState.excludedError}
             aliases={oauthState.modelAlias}
             editor={configurationEditor}
+            capabilityState={extensionCapabilities.resolutionState}
+            capabilities={extensionCapabilities.capabilities}
             onRefresh={() => void handleAccountModelsRefresh()}
             onManageGlobalRules={() => void changeActiveView('oauth')}
             onOpenAdvancedRules={() => void openAccountDetail(selectedRow, 'config')}

@@ -31,7 +31,11 @@ import {
   IconX,
 } from '@/components/ui/icons';
 import type { AccountRow } from '@/features/accounts/model/accountRows';
-import { getAccountModelExclusionPriority } from '@/features/accounts/model/accountModelRules';
+import { resolveAccountModelExclusionPriority } from '@/features/accounts/model/accountModelRules';
+import {
+  useExtensionCapabilitiesSnapshot,
+  type ExtensionCapabilitiesResolutionState,
+} from '@/components/providers/hooks/useExtensionCapabilities';
 import { getProviderLabel } from '@/features/accounts/model/accountsPagePresentation';
 import type { UseAuthFileConfigurationEditorResult } from '@/features/authFiles/hooks/useAuthFileConfigurationEditor';
 import {
@@ -39,10 +43,12 @@ import {
   XAI_OFFICIAL_API_BASE_URL,
   createEmptyModelAliasDraft,
   getAuthFileConfigurationCapabilities,
+  resolveAuthFileConfigurationInheritsOAuthExclusions,
   type AuthFileConfigurationErrorKey,
   type AuthFileModelAliasDraft,
   type XaiRoutingMode,
 } from '@/features/authFiles/model/authFileConfiguration';
+import type { ExtensionCapabilityKey } from '@/types';
 import { useAuthStore } from '@/stores/useAuthStore';
 import styles from '@/features/accounts/AccountsPage.module.scss';
 
@@ -50,6 +56,8 @@ type AccountConfigurationTabProps = {
   row: AccountRow;
   disableControls: boolean;
   editor: UseAuthFileConfigurationEditorResult;
+  capabilityState?: ExtensionCapabilitiesResolutionState;
+  capabilities?: ReadonlySet<ExtensionCapabilityKey>;
   onCopyText: (text: string) => void | Promise<void>;
   hideInlineActions?: boolean;
 };
@@ -180,13 +188,19 @@ export function AccountConfigurationTab({
   row,
   disableControls,
   editor,
+  capabilityState,
+  capabilities: extensionCapabilities,
   onCopyText,
   hideInlineActions = false,
 }: AccountConfigurationTabProps) {
   const { t } = useTranslation();
-  const exclusionPriority = getAccountModelExclusionPriority(
-    useAuthStore((authState) => authState.serverVersion)
-  );
+  const serverVersion = useAuthStore((authState) => authState.serverVersion);
+  const capabilitySnapshot = useExtensionCapabilitiesSnapshot();
+  const exclusionPriority = resolveAccountModelExclusionPriority({
+    serverVersion,
+    capabilityState: capabilityState ?? capabilitySnapshot.resolutionState,
+    capabilities: extensionCapabilities ?? capabilitySnapshot.capabilities,
+  });
   const reloadButtonId = useId();
   const {
     state,
@@ -202,6 +216,14 @@ export function AccountConfigurationTab({
     file: state?.authFile ? { ...row.raw, ...state.authFile } : row.raw,
     record: state?.record,
   });
+  const effectiveFileForInheritance = state?.authFile ? { ...state.authFile, ...row.raw } : row.raw;
+  const inheritsOAuthExclusions = resolveAuthFileConfigurationInheritsOAuthExclusions({
+    file: effectiveFileForInheritance,
+    record: state?.record ?? null,
+    provider: state?.providerKey || row.provider,
+    originalDraft: state?.originalDraft ?? null,
+    draft: draft ?? null,
+  });
   const providerLabel = getProviderLabel(state?.providerKey || row.provider, t);
   const disabled =
     disableControls ||
@@ -209,9 +231,13 @@ export function AccountConfigurationTab({
     Boolean(state?.error) ||
     state?.saving === true ||
     state?.loading === true;
-  // Unknown CPA precedence only blocks the credential exclusion list; every other
-  // configuration field stays editable.
-  const excludedModelsDisabled = disabled || exclusionPriority === 'unknown';
+  // Unknown CPA precedence only blocks OAuth credential exclusion lists; file-based API
+  // keys do not inherit OAuth global exclusions and remain editable, while unprovable
+  // credential types stay read-only. Every other configuration field stays editable.
+  const excludedModelsDisabled =
+    disabled ||
+    inheritsOAuthExclusions === 'unknown' ||
+    (inheritsOAuthExclusions === true && exclusionPriority === 'unknown');
   const reloadAndRestoreFocus = () => {
     void editor.reload().then(() => {
       if (typeof window === 'undefined') return;
@@ -607,10 +633,12 @@ export function AccountConfigurationTab({
                 : 'accounts.config_excluded_models_hint'
             )}
           </div>
-          {!sharedSourceReadOnly && exclusionPriority !== 'merge' ? (
+          {!sharedSourceReadOnly &&
+          (inheritsOAuthExclusions === 'unknown' ||
+            (inheritsOAuthExclusions === true && exclusionPriority !== 'merge')) ? (
             <div className="hint" role="note">
               {t(
-                exclusionPriority === 'override'
+                inheritsOAuthExclusions === true && exclusionPriority === 'override'
                   ? 'accounts.config_excluded_models_override_hint'
                   : 'accounts.config_excluded_models_precedence_unknown_hint'
               )}

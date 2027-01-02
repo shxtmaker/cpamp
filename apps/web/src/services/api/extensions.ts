@@ -351,8 +351,20 @@ export const extensionsApi = {
         makeAxiosConfig(url, managementKey, { signal })
       );
       const data = response.data;
-      if (!isRecord(data)) {
-        return { ...UNSUPPORTED_CAPABILITIES_RESPONSE };
+      if (
+        !isRecord(data) ||
+        (data.capabilities !== undefined && !Array.isArray(data.capabilities)) ||
+        (Array.isArray(data.capabilities) &&
+          data.capabilities.some((item) => typeof item !== 'string')) ||
+        (typeof data.supported !== 'boolean' &&
+          !Array.isArray(data.capabilities) &&
+          typeof data.status !== 'string')
+      ) {
+        const err = new Error('Malformed extension capabilities response') as ExtensionsApiError;
+        err.name = 'ExtensionsApiError';
+        err.code = 'malformed_capabilities_response';
+        err.details = data;
+        throw err;
       }
       return {
         ...data,
@@ -775,8 +787,18 @@ export const extensionsApi = {
         '/extensions/capabilities',
         { signal }
       );
-      if (!isRecord(data)) {
-        return { ...UNSUPPORTED_CAPABILITIES_RESPONSE };
+      if (
+        !isRecord(data) ||
+        (data.capabilities !== undefined && !Array.isArray(data.capabilities)) ||
+        (Array.isArray(data.capabilities) &&
+          data.capabilities.some((item) => typeof item !== 'string')) ||
+        (!Array.isArray(data.capabilities) && typeof data.contract_version !== 'string')
+      ) {
+        const err = new Error('Malformed extension capabilities response') as ExtensionsApiError;
+        err.name = 'ExtensionsApiError';
+        err.code = 'malformed_capabilities_response';
+        err.details = data;
+        throw err;
       }
       const caps = Array.isArray(data.capabilities) ? data.capabilities : [];
       const identityPersisted = data.identity_persisted !== false;

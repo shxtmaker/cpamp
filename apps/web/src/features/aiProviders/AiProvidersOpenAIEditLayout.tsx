@@ -37,6 +37,7 @@ import {
 import type { ModelInfo } from '@/utils/models';
 import { normalizeAuthIndex } from '@/utils/authIndex';
 import { buildHeaderObject, headersToEntries, normalizeHeaderEntries } from '@/utils/headers';
+import { hasSubscriptionSessionHeadersCapability } from '@/utils/subscriptionSessionHeader';
 import { areKeyValueEntriesEqual, areModelEntriesEqual } from '@/utils/compare';
 import { buildApiKeyEntry, toCommittedOpenAIProviderSnapshot } from '@/components/providers/utils';
 import {
@@ -87,6 +88,7 @@ export type OpenAIEditOutletContext = {
   handleSave: () => Promise<void>;
   mergeDiscoveredModels: (selectedModels: ModelInfo[]) => void;
   supportsKeyHeaders?: boolean;
+  supportsSubscriptionSessionHeaders?: boolean;
   groupBindingSlot?: ReactNode;
   pendingGroupRetry?: boolean;
   saveButtonLabel?: string;
@@ -832,6 +834,9 @@ export function AiProvidersOpenAIEditLayout() {
           handleSave,
           mergeDiscoveredModels,
           supportsKeyHeaders: extensionCaps.hasKeyHeadersV1,
+          supportsSubscriptionSessionHeaders: hasSubscriptionSessionHeadersCapability(
+            extensionCaps.capabilities
+          ),
           groupBindingSlot,
           pendingGroupRetry: isRetryingGroupOnly,
           saveButtonLabel,

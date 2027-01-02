@@ -19,7 +19,12 @@ import {
 import { apiClient, createScopedApiRequestConfig } from '@/services/api/client';
 import { useNotificationStore } from '@/stores';
 import { useAuthStore } from '@/stores/useAuthStore';
-import { getAccountModelExclusionPriority } from '@/features/accounts/model/accountModelRules';
+import { getLatestCapabilitySnapshot } from '@/components/providers/hooks/useExtensionCapabilities';
+import {
+  resolveAccountInheritsOAuthExclusions,
+  resolveAccountModelExclusionPriority,
+  type AccountModelExclusionPriority,
+} from '@/features/accounts/model/accountModelRules';
 import type { AuthFileItem, AuthFilesResponse } from '@/types';
 import { formatFileSize } from '@/utils/format';
 import { MAX_AUTH_FILE_SIZE } from '@/utils/constants';
@@ -815,16 +820,46 @@ const probeStoredAuthFile = async (
   }
 };
 
-const matchesStoredCredentialExclusions = (
+const isPlainRecordObject = (value: unknown): value is Record<string, unknown> =>
+  Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+const isProvenNonInheritingCredentialValue = (
+  value: unknown,
+  file?: AuthFileItem | null
+): boolean => {
+  if (Array.isArray(value)) {
+    return (
+      value.length > 0 &&
+      value.every(
+        (entry) =>
+          isPlainRecordObject(entry) &&
+          resolveAccountInheritsOAuthExclusions(file, entry) === false
+      )
+    );
+  }
+  if (!isPlainRecordObject(value)) return false;
+  return resolveAccountInheritsOAuthExclusions(file, value) === false;
+};
+
+const isWritableStoredCredentialExclusions = (
   text: string,
   incomingValue: unknown,
-  incomingSignature: string | null
+  incomingSignature: string | null,
+  listedFile?: AuthFileItem | null
 ): boolean => {
   let currentValue: unknown;
   try {
     currentValue = JSON.parse(text) as unknown;
   } catch {
     return false;
+  }
+  // File-based API keys never inherit OAuth global exclusions, so editing their
+  // exclusion lists does not depend on OAuth precedence negotiation.
+  if (
+    isProvenNonInheritingCredentialValue(currentValue, listedFile) &&
+    isProvenNonInheritingCredentialValue(incomingValue, listedFile)
+  ) {
+    return true;
   }
   const currentSignature = buildCredentialExclusionSignature(currentValue);
   return (
@@ -840,6 +875,8 @@ type ExistingAuthFileNames = {
   exactNames: Set<string>;
   // Case-folded alias index; only used to find candidates, never to pick the probe target.
   byLowerName: Map<string, string[]>;
+  // Single-entry metadata lookup for exact physical file names (omits ambiguous multi-member files).
+  singleEntryByExactName: Map<string, AuthFileItem | null>;
 };
 
 const collectExistingAuthFileNames = async (
@@ -848,8 +885,14 @@ const collectExistingAuthFileNames = async (
 ): Promise<ExistingAuthFileNames | null> => {
   const exactNames = new Set<string>();
   const byLowerName = new Map<string, string[]>();
-  const remember = (file: { name?: unknown } | null | undefined) => {
+  const singleEntryByExactName = new Map<string, AuthFileItem | null>();
+  const remember = (file: AuthFileItem | null | undefined) => {
     if (typeof file?.name !== 'string' || !file.name.trim()) return;
+    if (!singleEntryByExactName.has(file.name)) {
+      singleEntryByExactName.set(file.name, file);
+    } else if (singleEntryByExactName.get(file.name) !== file) {
+      singleEntryByExactName.set(file.name, null);
+    }
     if (exactNames.has(file.name)) return;
     exactNames.add(file.name);
     const variants = byLowerName.get(file.name.toLowerCase());
@@ -860,7 +903,7 @@ const collectExistingAuthFileNames = async (
   try {
     const response = scope ? await authFilesApi.list(scope) : await authFilesApi.list();
     assertValidAuthFileInventoryResponse(response).forEach(remember);
-    return { exactNames, byLowerName };
+    return { exactNames, byLowerName, singleEntryByExactName };
   } catch {
     // Without a server list a new file cannot be told apart from an overwrite.
     return null;
@@ -955,6 +998,7 @@ export const prepareAuthFilesForUpload = async (files: File[]): Promise<Prepared
 
 type UseAuthFilesDataOptions = {
   connectionFingerprint?: string | null;
+  capabilityScopeToken?: string;
   requestScope?: AuthFilesApiRequestScope;
   onCredentialMutation?: (mutation: AuthFilesCredentialMutation) => void;
 };
@@ -963,6 +1007,10 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
   const { t } = useTranslation();
   const { showNotification, showConfirmation } = useNotificationStore();
   const serverVersion = useAuthStore((state) => state.serverVersion);
+  const serverVersionRef = useRef(serverVersion);
+  serverVersionRef.current = serverVersion;
+  const capabilityScopeTokenRef = useRef(options.capabilityScopeToken);
+  capabilityScopeTokenRef.current = options.capabilityScopeToken;
   const connectionFingerprint = options.connectionFingerprint?.trim() ?? '';
   const requestScope = options.requestScope;
   const onCredentialMutation = options.onCredentialMutation;
@@ -1448,15 +1496,53 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
     fileInputRef.current?.click();
   }, []);
 
-  // Raw JSON paste and file upload bypass the configuration editor, so an unrecognized CPA
-  // version must be blocked here before an existing credential's exclusions are overwritten.
+  const captureExpectedCapabilityScopeToken = useCallback((): string | undefined => {
+    if (capabilityScopeTokenRef.current !== undefined) {
+      return capabilityScopeTokenRef.current;
+    }
+    const snapshot = getLatestCapabilitySnapshot();
+    return snapshot.scopeToken || undefined;
+  }, []);
+
+  const resolveLiveExclusionPriority = useCallback(
+    (
+      expectedScopeToken?: string
+    ): { priority: AccountModelExclusionPriority; scopeMatched: boolean } => {
+      const snapshot = getLatestCapabilitySnapshot(expectedScopeToken);
+      if (!snapshot.scopeMatched) {
+        return { priority: 'unknown', scopeMatched: false };
+      }
+      const liveServerVersion =
+        typeof useAuthStore.getState === 'function'
+          ? useAuthStore.getState().serverVersion
+          : serverVersionRef.current;
+      return {
+        priority: resolveAccountModelExclusionPriority({
+          serverVersion: liveServerVersion,
+          capabilityState: snapshot.resolutionState,
+          capabilities: snapshot.capabilities,
+        }),
+        scopeMatched: true,
+      };
+    },
+    []
+  );
+
+  // Raw JSON paste and file upload bypass the configuration editor, so OAuth
+  // exclusion overwrites must be blocked whenever capability state is loading/error,
+  // connection scope changed, or CPA version precedence is unrecognized.
   const assertCredentialExclusionsWritable = useCallback(
-    async (incoming: { fileName: string; value: unknown }[]) => {
-      if (getAccountModelExclusionPriority(serverVersion) !== 'unknown' || incoming.length === 0) {
+    async (
+      incoming: { fileName: string; value: unknown }[],
+      expectedCapabilityScopeToken?: string
+    ) => {
+      if (incoming.length === 0) return;
+      const initialCheck = resolveLiveExclusionPriority(expectedCapabilityScopeToken);
+      if (initialCheck.priority !== 'unknown') {
         return;
       }
 
-      const existingFileNames = await collectExistingAuthFileNames(files, requestScope);
+      const existingFileNames = await collectExistingAuthFileNames(filesRef.current, requestScope);
 
       const changedFileNames: string[] = [];
       const batchSignatures = new Map<string, string | null>();
@@ -1496,15 +1582,17 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
         // sibling credential never has to match. Case variants only matter while existence is
         // ambiguous, because the backend may resolve them to that same file.
         const exactProbe = await probeAuthFileOnce(fileName);
+        const exactListedFile = existingFileNames?.singleEntryByExactName.get(fileName) ?? null;
         let rejected = false;
         let confirmedDistinct = false;
         if (exactProbe.kind === 'failed') {
           rejected = true;
         } else if (exactProbe.kind === 'found') {
-          rejected = !matchesStoredCredentialExclusions(
+          rejected = !isWritableStoredCredentialExclusions(
             exactProbe.text,
             item.value,
-            incomingSignature
+            incomingSignature,
+            exactListedFile
           );
           // A listed exact name whose download succeeded cannot be an alias of another listing.
           confirmedDistinct = !rejected && existingFileNames?.exactNames.has(fileName) === true;
@@ -1517,9 +1605,16 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
           for (const variant of existingFileNames.byLowerName.get(normalizedName) ?? []) {
             if (variant === fileName) continue;
             const variantProbe = await probeAuthFileOnce(variant);
+            const variantListedFile =
+              existingFileNames.singleEntryByExactName.get(variant) ?? null;
             if (
               variantProbe.kind !== 'found' ||
-              !matchesStoredCredentialExclusions(variantProbe.text, item.value, incomingSignature)
+              !isWritableStoredCredentialExclusions(
+                variantProbe.text,
+                item.value,
+                incomingSignature,
+                variantListedFile
+              )
             ) {
               rejected = true;
               break;
@@ -1550,8 +1645,25 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       if (changedFileNames.length > 0) {
         throw new CredentialExclusionLockedError(changedFileNames);
       }
+
+      // Synchronous post-probe capability verification before writing.
+      const postProbeCheck = resolveLiveExclusionPriority(expectedCapabilityScopeToken);
+      if (!postProbeCheck.scopeMatched) {
+        const lockedNames = incoming
+          .filter(
+            (item) =>
+              !isProvenNonInheritingCredentialValue(
+                item.value,
+                existingFileNames?.singleEntryByExactName.get(item.fileName.trim()) ?? null
+              )
+          )
+          .map((item) => item.fileName);
+        if (lockedNames.length > 0) {
+          throw new CredentialExclusionLockedError(lockedNames);
+        }
+      }
     },
-    [files, requestScope, serverVersion]
+    [requestScope, resolveLiveExclusionPriority]
   );
 
   const handleFileChange = useCallback(
@@ -1565,6 +1677,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       const oversizedFiles: string[] = [];
       const operationGeneration = authFilesOperationGenerationRef.current;
       const operationSwrScopeKey = swrScopeKey;
+      const expectedCapabilityScopeToken = captureExpectedCapabilityScopeToken();
       const operationToken = Symbol('auth-file-upload');
       const isCurrentOperation = () =>
         authFilesOperationGenerationRef.current === operationGeneration;
@@ -1601,16 +1714,25 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       try {
         const prepared = await prepareAuthFilesForUpload(validFiles);
         if (!isCurrentOperation()) return;
-        await assertCredentialExclusionsWritable(
-          await Promise.all(
-            prepared.files.map(async (file) => ({
-              fileName: file.name,
-              value: await readUploadedJsonValue(file),
-            }))
-          )
+        const incomingUploads = await Promise.all(
+          prepared.files.map(async (file) => ({
+            fileName: file.name,
+            value: await readUploadedJsonValue(file),
+          }))
         );
+        if (!isCurrentOperation()) return;
+        await assertCredentialExclusionsWritable(incomingUploads, expectedCapabilityScopeToken);
         // The guard awaits list()/downloadText(), so a connection switch must abort before writing.
         if (!isCurrentOperation()) return;
+        const preUploadCapCheck = resolveLiveExclusionPriority(expectedCapabilityScopeToken);
+        if (!preUploadCapCheck.scopeMatched) {
+          const lockedNames = incomingUploads
+            .filter((item) => !isProvenNonInheritingCredentialValue(item.value))
+            .map((item) => item.fileName);
+          if (lockedNames.length > 0) {
+            throw new CredentialExclusionLockedError(lockedNames);
+          }
+        }
         const result =
           prepared.files.length > 0
             ? requestScope
@@ -1675,10 +1797,12 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
     },
     [
       assertCredentialExclusionsWritable,
+      captureExpectedCapabilityScopeToken,
       clearInspectionOwnershipForFile,
       loadFiles,
       notifySourceFilesChanged,
       requestScope,
+      resolveLiveExclusionPriority,
       showNotification,
       swrScopeKey,
       t,
@@ -1692,6 +1816,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       }
       const operationGeneration = authFilesOperationGenerationRef.current;
       const operationSwrScopeKey = swrScopeKey;
+      const expectedCapabilityScopeToken = captureExpectedCapabilityScopeToken();
       const operationToken = Symbol('auth-json-paste');
       const isCurrentOperation = () =>
         authFilesOperationGenerationRef.current === operationGeneration &&
@@ -1702,10 +1827,24 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       try {
         const payloads = buildPastedAuthJsonPayloads(type, fileName.trim(), jsonText);
         const savedFileNames = payloads.map((payload) => payload.fileName);
+        const incomingPayloads = payloads.map((payload) => ({
+          fileName: payload.fileName,
+          value: payload.authJson,
+        }));
         try {
           await assertCredentialExclusionsWritable(
-            payloads.map((payload) => ({ fileName: payload.fileName, value: payload.authJson }))
+            incomingPayloads,
+            expectedCapabilityScopeToken
           );
+          const prePasteCapCheck = resolveLiveExclusionPriority(expectedCapabilityScopeToken);
+          if (!prePasteCapCheck.scopeMatched) {
+            const lockedNames = incomingPayloads
+              .filter((item) => !isProvenNonInheritingCredentialValue(item.value))
+              .map((item) => item.fileName);
+            if (lockedNames.length > 0) {
+              throw new CredentialExclusionLockedError(lockedNames);
+            }
+          }
         } catch (guardError: unknown) {
           if (guardError instanceof CredentialExclusionLockedError) {
             throw new Error(
@@ -1840,10 +1979,12 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
     },
     [
       assertCredentialExclusionsWritable,
+      captureExpectedCapabilityScopeToken,
       clearInspectionOwnershipForFile,
       loadFiles,
       notifySourceFilesChanged,
       requestScope,
+      resolveLiveExclusionPriority,
       showNotification,
       swrScopeKey,
       t,
@@ -2772,13 +2913,36 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       const normalizedTargets = normalizeBatchPatchTargets(targets);
       if (normalizedTargets.length === 0) return null;
       if (Object.keys(fields).length === 0) return null;
-      // Same lock as the raw JSON import: an unrecognized version cannot merge exclusions.
-      if (
-        getAccountModelExclusionPriority(serverVersion) === 'unknown' &&
-        CREDENTIAL_EXCLUSION_PATCH_FIELDS.some((field) => field in fields)
-      ) {
-        showNotification(t('auth_files.patch_error_exclusions_locked'), 'error');
-        return null;
+      const touchesExclusions = CREDENTIAL_EXCLUSION_PATCH_FIELDS.some((field) => field in fields);
+      const expectedCapabilityScopeToken = captureExpectedCapabilityScopeToken();
+      const areAllTargetsProvenNonInheriting = (
+        inventory: AuthFileItem[],
+        patchTargets: AuthFilePatchTarget[]
+      ): boolean =>
+        patchTargets.length > 0 &&
+        patchTargets.every((target) => {
+          const resolution = resolveAuthFileStatusMutationTarget(inventory, target);
+          if (
+            !resolution.target ||
+            resolution.failure !== null ||
+            resolution.scope === 'ambiguous'
+          ) {
+            return false;
+          }
+          return resolveAccountInheritsOAuthExclusions(resolution.target, null) === false;
+        });
+
+      // Same lock as raw JSON import: OAuth exclusion writes require a verified capability
+      // snapshot or known CPA version; proven file-based API keys stay editable.
+      if (touchesExclusions) {
+        const preflightCheck = resolveLiveExclusionPriority(expectedCapabilityScopeToken);
+        if (
+          preflightCheck.priority === 'unknown' &&
+          !areAllTargetsProvenNonInheriting(filesRef.current, normalizedTargets)
+        ) {
+          showNotification(t('auth_files.patch_error_exclusions_locked'), 'error');
+          return null;
+        }
       }
 
       const singleTarget = normalizedTargets.length === 1 ? normalizedTargets[0] : null;
@@ -2836,6 +3000,19 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
           }
           resolvedTargets.push(getAuthFilePatchTarget(resolution.target));
         });
+
+        // Synchronous pre-submit capability & scopeToken verification against fresh inventory.
+        if (touchesExclusions) {
+          const preSubmitCheck = resolveLiveExclusionPriority(expectedCapabilityScopeToken);
+          const allResolvedNonInheriting = areAllTargetsProvenNonInheriting(
+            currentFiles,
+            resolvedTargets
+          );
+          if (preSubmitCheck.priority === 'unknown' && !allResolvedNonInheriting) {
+            showNotification(t('auth_files.patch_error_exclusions_locked'), 'error');
+            return null;
+          }
+        }
 
         const executableGroups: Array<
           AuthFilePatchTargetGroup & { sourceIdentities: AuthFilePatchTarget[] }
@@ -3009,13 +3186,14 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       }
     },
     [
+      captureExpectedCapabilityScopeToken,
       commitMutationFiles,
       deselectAll,
       listFullInventoryStrict,
       loadFiles,
       lookupFiles,
       requestScope,
-      serverVersion,
+      resolveLiveExclusionPriority,
       showNotification,
       swrScopeKey,
       t,

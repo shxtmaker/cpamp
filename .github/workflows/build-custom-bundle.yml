@@ -1,6 +1,6 @@
 name: Build Custom Paired Bundle (full-custom)
 
-# Trusted manual dispatch only: untrusted pull requests cannot override custom CPA pins.
+# Trusted manual dispatch only: untrusted pull requests cannot override custom CPA pins or push packages.
 on:
   workflow_dispatch:
     inputs:
@@ -9,7 +9,7 @@ on:
         required: true
         type: string
       cpa_version:
-        description: 'Pinned custom CPA archive version'
+        description: 'Pinned custom CPA archive version (e.g. 8.1.29-custom.<12hex>)'
         required: true
         type: string
       cpa_source_repo:
@@ -21,8 +21,20 @@ on:
         description: 'Exact 40-hex commit SHA of custom CLIProxyAPI'
         required: true
         type: string
+      cpa_abi_profile:
+        description: 'Expected custom CPA Linux ABI profile (must match real CPA archive manifests)'
+        required: true
+        default: 'static-no-plugin'
+        type: choice
+        options:
+          - static-no-plugin
+          - glibc-2.17-plugin
       cpa_archive_base_url:
-        description: 'HTTPS base URL hosting immutable dual-arch custom CPA archives'
+        description: 'HTTPS base URL hosting immutable dual-arch custom CPA archives, checksums.txt, and cpa-custom-archives-manifest.json'
+        required: true
+        type: string
+      cpa_manifest_sha256:
+        description: 'Exact 64-hex SHA-256 of cpa-custom-archives-manifest.json'
         required: true
         type: string
       cpa_archive_sha256_amd64:
@@ -46,9 +58,19 @@ on:
         required: true
         type: string
       custom_image_repo:
-        description: 'Independent container repository for full-custom images (never seakee/cpamp)'
+        description: 'Independent GHCR container repository for full-custom images (never seakee/cpamp)'
         required: true
         default: 'ghcr.io/shxtmaker/cpamp-custom'
+        type: string
+      previous_image_ref:
+        description: 'Optional previous full-custom image reference (<repo>:<tag>@sha256:<digest>) for rollback verification and receipt binding'
+        required: false
+        default: ''
+        type: string
+      previous_receipt_sha256:
+        description: 'Optional previous custom-release-receipt.json SHA-256 (sha256:<64-hex>) for rollback binding'
+        required: false
+        default: ''
         type: string
 
 permissions:
@@ -57,6 +79,9 @@ permissions:
 jobs:
   build-full-custom:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -77,12 +102,15 @@ jobs:
         with:
           go-version-file: apps/manager-server/go.mod
 
-      - name: Generate Layer 1 pre-build input lock
+      - name: Download and verify real CPA custom archives and generate Layer 1 input lock
         env:
           BUNDLE_VERSION: ${{ inputs.version }}
           CPA_VERSION: ${{ inputs.cpa_version }}
           CPA_SOURCE_REPO: ${{ inputs.cpa_source_repo }}
           CPA_SOURCE_COMMIT: ${{ inputs.cpa_source_commit }}
+          CPA_ABI_PROFILE: ${{ inputs.cpa_abi_profile }}
+          CPA_ARCHIVE_BASE_URL: ${{ inputs.cpa_archive_base_url }}
+          CPA_MANIFEST_SHA256: ${{ inputs.cpa_manifest_sha256 }}
           CPA_ARCHIVE_SHA256_AMD64: ${{ inputs.cpa_archive_sha256_amd64 }}
           CPA_ARCHIVE_SHA256_ARM64: ${{ inputs.cpa_archive_sha256_arm64 }}
           CPA_EXECUTABLE_SHA256_AMD64: ${{ inputs.cpa_executable_sha256_amd64 }}
@@ -92,54 +120,54 @@ jobs:
         run: |
           set -euo pipefail
           out_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/cpamp-full-custom.XXXXXX")"
-          echo "CUSTOM_OUT_DIR=$out_dir" >> "$GITHUB_ENV"
+          cpa_dir="${out_dir}/cpa-inputs"
+          mkdir -p "${cpa_dir}"
+          echo "CUSTOM_OUT_DIR=${out_dir}" >> "$GITHUB_ENV"
           echo "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
-          python3 - "$out_dir" <<'PY'
-          import hashlib, json, os
-          from pathlib import Path
-          out_dir = Path(os.sys.argv[1])
-          cpa_ver = os.environ["CPA_VERSION"]
-          amd_name = f"CLIProxyAPI-custom_{cpa_ver}_linux_amd64.tar.gz"
-          arm_name = f"CLIProxyAPI-custom_{cpa_ver}_linux_aarch64.tar.gz"
-          lines = sorted([
-              (amd_name, os.environ["CPA_ARCHIVE_SHA256_AMD64"]),
-              (arm_name, os.environ["CPA_ARCHIVE_SHA256_ARM64"]),
-          ])
-          chk = "".join(f"{d}  {n}\n" for n, d in lines).encode("utf-8")
-          cpa_manifest = {
-              "schema_version": 1,
-              "source_type": "custom-pinned",
-              "source_repo": os.environ["CPA_SOURCE_REPO"],
-              "source_commit": os.environ["CPA_SOURCE_COMMIT"],
-              "upstream_base_commit": "c4aacbfdb7c41613685b4f5be3c5f8c1686c6708",
-              "version": cpa_ver,
-              "abi_profile": "glibc-2.17-plugin",
-              "license_sha256": os.environ["CPA_LICENSE_SHA256"],
-              "checksums_sha256": hashlib.sha256(chk).hexdigest(),
-              "required_capabilities": ["lease_guard_v1", "diagnostic_binding_v1", "group_binding_guard_v1"],
-              "platforms": {
-                  "linux/amd64": {
-                      "archive_name": amd_name,
-                      "archive_sha256": os.environ["CPA_ARCHIVE_SHA256_AMD64"],
-                      "executable_sha256": os.environ["CPA_EXECUTABLE_SHA256_AMD64"],
-                      "license_sha256": os.environ["CPA_LICENSE_SHA256"],
-                  },
-                  "linux/arm64": {
-                      "archive_name": arm_name,
-                      "archive_sha256": os.environ["CPA_ARCHIVE_SHA256_ARM64"],
-                      "executable_sha256": os.environ["CPA_EXECUTABLE_SHA256_ARM64"],
-                      "license_sha256": os.environ["CPA_LICENSE_SHA256"],
-                  },
-              },
-          }
-          (out_dir / "cpa-manifest.json").write_text(json.dumps(cpa_manifest, indent=2) + "\n", encoding="utf-8")
-          PY
-          python3 bin/release/custom-bundle-manifest.py build-input-lock \
-            --cpa-manifest "$out_dir/cpa-manifest.json" \
-            --cpamp-repo "$CPAMP_REPO" \
-            --cpamp-commit "$GITHUB_SHA" \
-            --cpamp-version "$BUNDLE_VERSION" \
-            --out "$out_dir/custom-input-lock.json"
+
+          case "${CPA_ARCHIVE_BASE_URL}" in
+            https://*) ;;
+            *) echo "STOP: cpa_archive_base_url must use https://" >&2; exit 1 ;;
+          esac
+
+          base_url="${CPA_ARCHIVE_BASE_URL%/}"
+          amd_archive="CLIProxyAPI-custom_${CPA_VERSION}_linux_amd64.tar.gz"
+          arm_archive="CLIProxyAPI-custom_${CPA_VERSION}_linux_aarch64.tar.gz"
+
+          for asset in \
+            "cpa-custom-archives-manifest.json" \
+            "checksums.txt" \
+            "${amd_archive}" \
+            "${arm_archive}"; do
+            curl --fail --silent --show-error --location \
+              --retry 3 --retry-delay 2 \
+              --output "${cpa_dir}/${asset}" \
+              "${base_url}/${asset}"
+          done
+
+          # Fail closed before lock generation on any manifest, ABI, checksum, archive, or binary mismatch.
+          python3 bin/release/custom-bundle-manifest.py verify-cpa-inputs \
+            --cpa-dir "${cpa_dir}" \
+            --expected-manifest-sha256 "${CPA_MANIFEST_SHA256}" \
+            --expected-source-repo "${CPA_SOURCE_REPO}" \
+            --expected-source-commit "${CPA_SOURCE_COMMIT}" \
+            --expected-version "${CPA_VERSION}" \
+            --expected-abi-profile "${CPA_ABI_PROFILE}" \
+            --expected-archive-sha256-amd64 "${CPA_ARCHIVE_SHA256_AMD64}" \
+            --expected-archive-sha256-arm64 "${CPA_ARCHIVE_SHA256_ARM64}" \
+            --expected-executable-sha256-amd64 "${CPA_EXECUTABLE_SHA256_AMD64}" \
+            --expected-executable-sha256-arm64 "${CPA_EXECUTABLE_SHA256_ARM64}" \
+            --expected-license-sha256 "${CPA_LICENSE_SHA256}" \
+            --out "${out_dir}/cpa-inputs-verified.json"
+
+          python3 bin/release/custom-bundle-manifest.py lock-inputs \
+            --cpa-manifest "${cpa_dir}/cpa-custom-archives-manifest.json" \
+            --expected-manifest-sha256 "${CPA_MANIFEST_SHA256}" \
+            --expected-abi-profile "${CPA_ABI_PROFILE}" \
+            --cpamp-repo "${CPAMP_REPO}" \
+            --cpamp-commit "${GITHUB_SHA}" \
+            --cpamp-version "${BUNDLE_VERSION}" \
+            --out "${out_dir}/custom-input-lock.json"
 
       - name: Build dual-arch full-custom OCI archive
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
@@ -165,31 +193,721 @@ jobs:
             CPA_CUSTOM_LICENSE_SHA256=${{ inputs.cpa_license_sha256 }}
           outputs: type=oci,dest=${{ env.CUSTOM_OUT_DIR }}/full-custom.oci.tar
 
-      - name: Verify full-custom OCI evidence and generate Layer 2 receipt + Compose
-        env:
-          CUSTOM_IMAGE_REPO: ${{ inputs.custom_image_repo }}
-          BUNDLE_VERSION: ${{ inputs.version }}
+      - name: Verify full-custom OCI archive offline
         run: |
           set -euo pipefail
           python3 bin/release/custom-bundle-manifest.py verify-oci \
-            --oci "$CUSTOM_OUT_DIR/full-custom.oci.tar" \
-            --input-lock "$CUSTOM_OUT_DIR/custom-input-lock.json" \
-            --out "$CUSTOM_OUT_DIR/oci-summary.json"
-          python3 bin/release/custom-bundle-manifest.py build-receipt \
-            --input-lock "$CUSTOM_OUT_DIR/custom-input-lock.json" \
-            --oci-summary "$CUSTOM_OUT_DIR/oci-summary.json" \
-            --image-repo "$CUSTOM_IMAGE_REPO" \
-            --image-tag "$BUNDLE_VERSION" \
-            --compose-out "$CUSTOM_OUT_DIR/docker-compose.custom.yml" \
-            --receipt-out "$CUSTOM_OUT_DIR/custom-release-receipt.json"
+            --oci "${CUSTOM_OUT_DIR}/full-custom.oci.tar" \
+            --input-lock "${CUSTOM_OUT_DIR}/custom-input-lock.json" \
+            --out "${CUSTOM_OUT_DIR}/oci-summary.json"
+          manifest_digest="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["manifestDigest"])' "${CUSTOM_OUT_DIR}/oci-summary.json")"
+          echo "MANIFEST_DIGEST=${manifest_digest}" >> "$GITHUB_ENV"
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push verified OCI archive to GHCR and verify remote multi-arch digests
+        env:
+          CUSTOM_IMAGE_REPO: ${{ inputs.custom_image_repo }}
+          BUNDLE_VERSION: ${{ inputs.version }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          case "${CUSTOM_IMAGE_REPO}" in
+            ghcr.io/*/*) ;;
+            *) echo "STOP: custom_image_repo must target ghcr.io/<owner>/<repo>, got ${CUSTOM_IMAGE_REPO}" >&2; exit 1 ;;
+          esac
+          lower_repo="$(printf '%s' "${CUSTOM_IMAGE_REPO}" | tr '[:upper:]' '[:lower:]')"
+          case "${lower_repo}" in
+            seakee/cpamp|docker.io/seakee/cpamp|ghcr.io/cpamp-hq/cpamp)
+              echo "STOP: custom_image_repo must never target official repository ${CUSTOM_IMAGE_REPO}" >&2
+              exit 1
+              ;;
+          esac
+
+          if ! command -v skopeo >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends skopeo
+          fi
+          skopeo --version
+
+          authfile="$(mktemp "${RUNNER_TEMP:-/tmp}/cpamp-ghcr-auth.XXXXXX")"
+          trap 'rm -f "${authfile}"' EXIT
+          chmod 0600 "${authfile}"
+          python3 - "${authfile}" <<'PY'
+          import base64, json, os, sys
+          user = os.environ.get("GHCR_USERNAME", "")
+          token = os.environ.get("GHCR_TOKEN", "")
+          if not user or not token:
+              raise SystemExit("STOP: GHCR_USERNAME and GHCR_TOKEN are required")
+          creds = base64.b64encode(f"{user}:{token}".encode("utf-8")).decode("ascii")
+          with open(sys.argv[1], "w", encoding="utf-8") as handle:
+              json.dump({"auths": {"ghcr.io": {"auth": creds}}}, handle)
+          PY
+
+          # Push the exact verified OCI archive without rebuilding (zero digest drift).
+          skopeo copy --all --preserve-digests --retry-times 3 \
+            --authfile "${authfile}" \
+            "oci-archive:${CUSTOM_OUT_DIR}/full-custom.oci.tar" \
+            "docker://${CUSTOM_IMAGE_REPO}:${BUNDLE_VERSION}"
+
+          skopeo inspect --raw --retry-times 3 \
+            --authfile "${authfile}" \
+            "docker://${CUSTOM_IMAGE_REPO}:${BUNDLE_VERSION}" \
+            > "${CUSTOM_OUT_DIR}/remote-index.raw.json"
+
+          amd64_digest="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["platforms"]["linux/amd64"]["manifestDigest"])' "${CUSTOM_OUT_DIR}/oci-summary.json")"
+          arm64_digest="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["platforms"]["linux/arm64"]["manifestDigest"])' "${CUSTOM_OUT_DIR}/oci-summary.json")"
+
+          skopeo inspect --raw --retry-times 3 \
+            --authfile "${authfile}" \
+            "docker://${CUSTOM_IMAGE_REPO}@${amd64_digest}" \
+            > "${CUSTOM_OUT_DIR}/remote-amd64.raw.json"
+          skopeo inspect --raw --retry-times 3 \
+            --authfile "${authfile}" \
+            "docker://${CUSTOM_IMAGE_REPO}@${arm64_digest}" \
+            > "${CUSTOM_OUT_DIR}/remote-arm64.raw.json"
+
+          python3 bin/release/custom-bundle-manifest.py verify-remote-index \
+            --oci-summary "${CUSTOM_OUT_DIR}/oci-summary.json" \
+            --remote-index-raw "${CUSTOM_OUT_DIR}/remote-index.raw.json" \
+            --platform-raw-amd64 "${CUSTOM_OUT_DIR}/remote-amd64.raw.json" \
+            --platform-raw-arm64 "${CUSTOM_OUT_DIR}/remote-arm64.raw.json" \
+            --image-repo "${CUSTOM_IMAGE_REPO}" \
+            --image-tag "${BUNDLE_VERSION}" \
+            --out "${CUSTOM_OUT_DIR}/remote-digests.json"
+
+      - name: Run live container compatibility gate against remote immutable digest
+        env:
+          CUSTOM_IMAGE_REPO: ${{ inputs.custom_image_repo }}
+          BUNDLE_VERSION: ${{ inputs.version }}
+          CPA_VERSION: ${{ inputs.cpa_version }}
+          CPA_SOURCE_REPO: ${{ inputs.cpa_source_repo }}
+          CPA_SOURCE_COMMIT: ${{ inputs.cpa_source_commit }}
+          CPA_EXECUTABLE_SHA256_AMD64: ${{ inputs.cpa_executable_sha256_amd64 }}
+          PREVIOUS_IMAGE_REF: ${{ inputs.previous_image_ref }}
+          PREVIOUS_RECEIPT_SHA256: ${{ inputs.previous_receipt_sha256 }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 bin/release/custom-bundle-manifest.py render-compose \
+            --oci-summary "${CUSTOM_OUT_DIR}/oci-summary.json" \
+            --image-repo "${CUSTOM_IMAGE_REPO}" \
+            --image-tag "${BUNDLE_VERSION}" \
+            --out "${CUSTOM_OUT_DIR}/docker-compose.custom.yml"
+
+          python3 - <<'PY'
+          import base64
+          import hashlib
+          import json
+          import os
+          import re
+          import secrets
+          import subprocess
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          out_dir = Path(os.environ["CUSTOM_OUT_DIR"])
+          repo = os.environ["CUSTOM_IMAGE_REPO"]
+          tag = os.environ["BUNDLE_VERSION"]
+          manifest_digest = os.environ["MANIFEST_DIGEST"]
+          cpa_version = os.environ["CPA_VERSION"]
+          cpa_source_repo = os.environ["CPA_SOURCE_REPO"]
+          cpa_source_commit = os.environ["CPA_SOURCE_COMMIT"]
+          expected_cpa_sha = os.environ["CPA_EXECUTABLE_SHA256_AMD64"]
+          expected_cpa_artifact_id = f"sha256:{expected_cpa_sha}"
+          prev_image_ref = os.environ.get("PREVIOUS_IMAGE_REF", "").strip()
+          prev_receipt_sha = os.environ.get("PREVIOUS_RECEIPT_SHA256", "").strip()
+          remote_image_ref = f"{repo}:{tag}@{manifest_digest}"
+          compose_path = out_dir / "docker-compose.custom.yml"
+          report_path = out_dir / "compat-report.json"
+
+          required_caps = [
+              "lease_guard_v1",
+              "diagnostic_binding_v1",
+              "group_binding_guard_v1",
+              "excluded_models_override_v1",
+              "subscription_session_headers_v1",
+          ]
+          integrity_failure_reasons = {
+              "custom_bundle_binary_mismatch",
+              "custom_bundle_capability_missing",
+              "custom_bundle_integrity_unverified",
+          }
+
+          def run_cmd(*args, check=True, input_text=None, redact=False):
+              proc = subprocess.run(
+                  args,
+                  input=input_text,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  text=True,
+              )
+              if check and proc.returncode != 0:
+                  cmd_desc = "<redacted-command>" if redact else " ".join(args)
+                  out_desc = "<redacted>" if redact else proc.stdout
+                  raise RuntimeError(
+                      f"command failed ({proc.returncode}): {cmd_desc}\n"
+                      f"stdout:\n{out_desc}\nstderr:\n{proc.stderr}"
+                  )
+              return proc
+
+          def http_json(url, method="GET", body=None, token=None, scheme="Bearer"):
+              headers = {}
+              data = None
+              if body is not None:
+                  data = json.dumps(body).encode("utf-8")
+                  headers["Content-Type"] = "application/json"
+              if token is not None:
+                  headers["Authorization"] = f"{scheme} {token}"
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+              try:
+                  with opener.open(req, timeout=20) as resp:
+                      raw = resp.read().decode("utf-8", errors="replace")
+                      try:
+                          parsed = json.loads(raw) if raw.strip() else None
+                      except json.JSONDecodeError:
+                          parsed = raw
+                      return resp.status, parsed
+              except urllib.error.HTTPError as exc:
+                  raw = exc.read().decode("utf-8", errors="replace")
+                  try:
+                      parsed = json.loads(raw) if raw.strip() else None
+                  except json.JSONDecodeError:
+                      parsed = raw
+                  return exc.code, parsed
+
+          def wait_for(predicate, description, timeout_s=90, interval_s=0.5):
+              deadline = time.monotonic() + timeout_s
+              last_err = None
+              while time.monotonic() < deadline:
+                  try:
+                      val = predicate()
+                      if val:
+                          return val
+                  except Exception as exc:
+                      last_err = exc
+                  time.sleep(interval_s)
+              raise RuntimeError(f"timed out waiting for {description}; last_err={last_err}")
+
+          def read_runtime_status(ctr):
+              script = (
+                  'set -eu\n'
+                  'token="$(cat /data/runtime-secret/token)"\n'
+                  'wget -qO- --header="Authorization: Bearer ${token}" '
+                  '--header="X-CPAMP-Runtime-Features: active-gateway-artifact-v1" '
+                  'http://127.0.0.1:9081/v1/runtime/status\n'
+              )
+              return json.loads(run_cmd("docker", "exec", ctr, "sh", "-ec", script).stdout)
+
+          def direct_cpa_get(ctr, cpa_key, path):
+              script = (
+                  'set -eu\n'
+                  'IFS= read -r CHECK_KEY\n'
+                  'IFS= read -r TARGET_PATH\n'
+                  'url="http://127.0.0.1:8317${TARGET_PATH}"\n'
+                  'body="$(wget -S -O - --header="Authorization: Bearer ${CHECK_KEY}" "$url" 2>/tmp/cpa_hdr || true)"\n'
+                  'code="$(awk \'/^  HTTP\\//{c=$2} END{print c+0}\' /tmp/cpa_hdr)"\n'
+                  'rm -f /tmp/cpa_hdr\n'
+                  'printf \'%s\\n%s\' "$code" "$body"\n'
+              )
+              proc = run_cmd(
+                  "docker", "exec", "-i", ctr, "sh", "-ec", script,
+                  input_text=f"{cpa_key}\n{path}\n",
+                  redact=True,
+              )
+              lines = proc.stdout.split("\n", 1)
+              code = int(lines[0].strip())
+              body_text = lines[1] if len(lines) > 1 else ""
+              parsed = json.loads(body_text) if body_text.strip() else None
+              return code, parsed
+
+          def model_ids_from_resp(resp):
+              if not isinstance(resp, dict) or not isinstance(resp.get("models"), list):
+                  return set()
+              return {m["id"] for m in resp["models"] if isinstance(m, dict) and isinstance(m.get("id"), str)}
+
+          suffix = secrets.token_hex(4)
+          ctr = f"cpamp-custom-compat-{suffix}"
+          data_vol = f"cpamp-custom-compat-data-{suffix}"
+          authfile_fd, authfile_path = tempfile.mkstemp(prefix="cpamp-compat-auth-")
+          os.close(authfile_fd)
+          os.chmod(authfile_path, 0o600)
+
+          report = {
+              "schemaVersion": 1,
+              "suite": "stage6-full-custom-live-compat-v1",
+              "status": "failed",
+              "executedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "imageRef": remote_image_ref,
+              "manifestDigest": manifest_digest,
+              "checks": {},
+          }
+
+          try:
+              creds = base64.b64encode(
+                  f"{os.environ['GHCR_USERNAME']}:{os.environ['GHCR_TOKEN']}".encode("utf-8")
+              ).decode("ascii")
+              Path(authfile_path).write_text(
+                  json.dumps({"auths": {"ghcr.io": {"auth": creds}}}),
+                  encoding="utf-8",
+              )
+
+              # Check 4a: Compose syntax + remote image pullability + optional rollback target check.
+              compose_cfg_out = run_cmd(
+                  "docker", "compose", "-f", str(compose_path), "config", "--format", "json"
+              ).stdout
+              compose_cfg = json.loads(compose_cfg_out)
+              rendered_img = compose_cfg.get("services", {}).get("cpamp", {}).get("image")
+              if rendered_img != remote_image_ref:
+                  raise RuntimeError(f"compose rendered image {rendered_img!r} != {remote_image_ref!r}")
+
+              run_cmd("docker", "pull", remote_image_ref)
+              img_meta = json.loads(run_cmd("docker", "image", "inspect", remote_image_ref).stdout)[0]
+              repo_digests = img_meta.get("RepoDigests") or []
+              expected_repo_digest = f"{repo}@{manifest_digest}"
+              if expected_repo_digest not in repo_digests:
+                  raise RuntimeError(f"pulled image RepoDigests {repo_digests!r} missing {expected_repo_digest!r}")
+              report["checks"]["composeAndRemotePull"] = {
+                  "status": "passed",
+                  "composeImage": rendered_img,
+                  "pulledDigest": expected_repo_digest,
+              }
+
+              if prev_image_ref:
+                  prev_match = re.fullmatch(
+                      r"^([A-Za-z0-9][A-Za-z0-9._/-]*/[A-Za-z0-9._-]+):([A-Za-z0-9][A-Za-z0-9._+-]{0,127})@(sha256:[0-9a-f]{64})$",
+                      prev_image_ref,
+                  )
+                  if not prev_match:
+                      raise RuntimeError(f"invalid previous_image_ref: {prev_image_ref!r}")
+                  prev_digest = prev_match.group(3)
+                  prev_raw = subprocess.run(
+                      ["skopeo", "inspect", "--raw", "--retry-times", "3", "--authfile", authfile_path, f"docker://{prev_image_ref}"],
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.PIPE,
+                      check=False,
+                  )
+                  if prev_raw.returncode != 0 or not prev_raw.stdout:
+                      raise RuntimeError(f"previous_image_ref is not reachable remotely: {prev_raw.stderr.decode('utf-8', 'replace')}")
+                  actual_prev_digest = "sha256:" + hashlib.sha256(prev_raw.stdout).hexdigest()
+                  if actual_prev_digest != prev_digest:
+                      raise RuntimeError(
+                          f"previous_image_ref remote digest mismatch: got {actual_prev_digest}, want {prev_digest}"
+                      )
+                  report["checks"]["rollbackTarget"] = {
+                      "status": "passed",
+                      "optional": True,
+                      "previousImageRef": prev_image_ref,
+                      "previousReceiptSha256": prev_receipt_sha or None,
+                      "verifiedRemoteDigest": actual_prev_digest,
+                  }
+              elif prev_receipt_sha:
+                  raise RuntimeError("previous_receipt_sha256 was provided without previous_image_ref")
+              else:
+                  report["checks"]["rollbackTarget"] = {
+                      "status": "not_applicable",
+                      "optional": True,
+                      "previousImageRef": None,
+                      "previousReceiptSha256": None,
+                  }
+
+              # Check 1: Boot container by remote immutable digest and verify healthy startup + CPA binary integrity.
+              run_cmd("docker", "volume", "create", data_vol)
+              run_cmd(
+                  "docker", "run", "--rm", "--network", "none", "--entrypoint", "sh",
+                  "-v", f"{data_vol}:/data", remote_image_ref,
+                  "-ec", "chown 10002:10002 /data && chmod 0750 /data",
+              )
+              init_out = run_cmd(
+                  "docker", "run", "--rm", "--network", "none", "-u", "10002:10002",
+                  "--entrypoint", "cpamp", "-v", f"{data_vol}:/data",
+                  remote_image_ref, "initialize",
+              ).stdout.strip()
+              if "#handoff=" not in init_out:
+                  raise RuntimeError("cpamp initialize did not emit #handoff fragment")
+              payload = init_out.split("#handoff=", 1)[1].strip().splitlines()[0]
+              handoff = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+
+              run_cmd(
+                  "docker", "run", "-d", "--name", ctr,
+                  "-p", "127.0.0.1:0:18317",
+                  "-v", f"{data_vol}:/data",
+                  "--stop-timeout", "150",
+                  "-e", "CPAMP_UPDATE_CHECK_ENABLED=false",
+                  remote_image_ref,
+              )
+              host_port = run_cmd("docker", "port", ctr, "18317/tcp").stdout.strip().splitlines()[0].rsplit(":", 1)[1]
+              origin = f"http://127.0.0.1:{host_port}"
+
+              wait_for(lambda: http_json(f"{origin}/.well-known/cpamp-bootstrap")[0] == 200, "bootstrap discovery")
+              wait_for(
+                  lambda: (read_runtime_status(ctr).get("activeGatewayArtifact") or {}).get("artifactId"),
+                  "supervisor runtime status",
+              )
+
+              bs_api = f"{origin}/.well-known/cpamp-bootstrap/api/v2/"
+              code, session = http_json(
+                  bs_api + "claim/exchange",
+                  method="POST",
+                  body={k: handoff[k] for k in ("identity", "claimGeneration", "token")},
+              )
+              if code != 200 or not isinstance(session, dict) or not session.get("token"):
+                  raise RuntimeError(f"claim/exchange failed: {code} {session}")
+              session_token = session["token"]
+
+              code, gen = http_json(bs_api + "admin/generate", method="POST", body={}, token=session_token, scheme="Fresh")
+              if code != 200 or not isinstance(gen, dict) or not gen.get("key"):
+                  raise RuntimeError(f"admin/generate failed: {code} {gen}")
+              admin_key = gen["key"]
+
+              for resource, body in (
+                  ("admin/commit", {"identity": handoff["identity"], "commitId": secrets.token_hex(16), "key": admin_key}),
+                  ("routing/prepare", {"identity": handoff["identity"], "target": "/control", "inferenceTarget": "/infer", "sharedEntry": False}),
+                  ("routing/activate", {"identity": handoff["identity"]}),
+              ):
+                  code, op_state = http_json(bs_api + resource, method="POST", body=body, token=session_token, scheme="Fresh")
+                  if code != 200 or not isinstance(op_state, dict):
+                      raise RuntimeError(f"bootstrap {resource} failed: {code} {op_state}")
+
+              rt_status = read_runtime_status(ctr)
+              if (rt_status.get("activeGatewayArtifact") or {}).get("artifactId") != expected_cpa_artifact_id:
+                  raise RuntimeError(f"supervisor activeGatewayArtifact mismatch: {rt_status.get('activeGatewayArtifact')}")
+
+              api_base = f"{origin}/control/api/v2/"
+              for _ in range(6):
+                  code, op_state = http_json(
+                      api_base + "strategy",
+                      method="POST",
+                      body={
+                          "identity": op_state["identity"],
+                          "expectedRevision": op_state["revision"],
+                          "strategy": "new_managed",
+                          "expectedRuntimeIdentity": rt_status["runtimeIdentity"],
+                          "expectedRuntimeGeneration": rt_status["runtimeGeneration"],
+                          "expectedArtifactId": expected_cpa_artifact_id,
+                      },
+                      token=admin_key,
+                  )
+                  if code != 200 or not isinstance(op_state, dict):
+                      raise RuntimeError(f"strategy new_managed failed: {code} {op_state}")
+                  if (op_state.get("strategy") or {}).get("stage") == "committed":
+                      break
+                  time.sleep(0.5)
+              if (op_state.get("strategy") or {}).get("stage") != "committed":
+                  raise RuntimeError(f"strategy new_managed not committed: {op_state}")
+
+              code, completed = http_json(
+                  api_base + "complete",
+                  method="POST",
+                  body={"identity": op_state["identity"], "expectedRevision": op_state["revision"]},
+                  token=admin_key,
+              )
+              if code != 200 or not isinstance(completed, dict) or completed.get("productComplete") is not True:
+                  raise RuntimeError(f"fresh complete failed: {code} {completed}")
+
+              wait_for(lambda: read_runtime_status(ctr).get("state") == "ready", "embedded CPA ready")
+              health_code, health_body = wait_for(
+                  lambda: (lambda r: r if r[0] == 200 else None)(http_json(f"{origin}/health")),
+                  "public /health 200",
+              )
+              if health_code != 200 or not isinstance(health_body, dict) or health_body.get("service") != "cpamp":
+                  raise RuntimeError(f"unexpected /health response: {health_code} {health_body}")
+              wait_for(
+                  lambda: (json.loads(run_cmd("docker", "inspect", ctr).stdout)[0]["State"].get("Health") or {}).get("Status") == "healthy",
+                  "docker container healthy",
+                  timeout_s=60,
+              )
+
+              artifact_json = json.loads(
+                  run_cmd("docker", "exec", ctr, "cat", "/usr/local/share/cpamp/runtime/cpa-artifact.json").stdout
+              )
+              if (
+                  artifact_json.get("sourceType") != "custom-pinned"
+                  or artifact_json.get("sourceRepo") != cpa_source_repo
+                  or artifact_json.get("sourceCommit") != cpa_source_commit
+                  or artifact_json.get("version") != cpa_version
+                  or artifact_json.get("artifactId") != expected_cpa_artifact_id
+              ):
+                  raise RuntimeError(f"cpa-artifact.json mismatch: {artifact_json}")
+
+              disk_cpa_sha = run_cmd("docker", "exec", ctr, "sha256sum", "/usr/local/bin/cli-proxy-api").stdout.split()[0]
+              if disk_cpa_sha != expected_cpa_sha:
+                  raise RuntimeError(f"/usr/local/bin/cli-proxy-api sha256 mismatch: {disk_cpa_sha} != {expected_cpa_sha}")
+
+              live_proc_info = run_cmd(
+                  "docker", "exec", "--user", "10001:10001", ctr, "sh", "-ec",
+                  'for p in /proc/[0-9]*; do '
+                  '[ -r "$p/comm" ] || continue; '
+                  '[ "$(cat "$p/comm")" = cli-proxy-api ] || continue; '
+                  'sha256sum "$p/exe"; '
+                  'sed -n \'/^Uid:/p; /^Gid:/p\' "$p/status"; '
+                  'exit 0; '
+                  'done; exit 1',
+              ).stdout
+              live_exe_sha = live_proc_info.split()[0]
+              if live_exe_sha != expected_cpa_sha or "Uid:\t10001\t10001\t10001\t10001" not in live_proc_info:
+                  raise RuntimeError(f"live cli-proxy-api integrity check failed: {live_proc_info!r}")
+
+              report["checks"]["startupAndBinaryIntegrity"] = {
+                  "status": "passed",
+                  "healthService": health_body.get("service"),
+                  "containerHealth": "healthy",
+                  "cpaArtifactId": expected_cpa_artifact_id,
+                  "liveProcessSha256": live_exe_sha,
+                  "cpaVersion": cpa_version,
+              }
+
+              # Check 2a: Manager /api/v2/extensions/capabilities.
+              def read_manager_caps():
+                  c, b = http_json(api_base + "extensions/capabilities", token=admin_key)
+                  if c == 200 and isinstance(b, dict) and b.get("supported") is True:
+                      return b
+                  return None
+
+              mgr_caps_body = wait_for(read_manager_caps, "Manager /api/v2/extensions/capabilities supported=true", timeout_s=45)
+              mgr_caps = mgr_caps_body.get("capabilities") or []
+              missing_mgr_caps = [cap for cap in required_caps if cap not in mgr_caps]
+              if missing_mgr_caps:
+                  raise RuntimeError(f"Manager /api/v2/extensions/capabilities missing {missing_mgr_caps}: got {mgr_caps}")
+              mgr_ro_reasons = set(mgr_caps_body.get("read_only_reasons") or [])
+              if mgr_caps_body.get("read_only_reason"):
+                  mgr_ro_reasons.add(mgr_caps_body["read_only_reason"])
+              if mgr_ro_reasons & integrity_failure_reasons:
+                  raise RuntimeError(f"Manager reported custom bundle integrity failure: {mgr_caps_body}")
+
+              # Check 3: Inject global OAuth exclusion [A], one file-based OAuth credential, and one file-based API Key credential.
+              bridge = api_base + "cpamp/v8/management/"
+              oauth_name = "compat-codex-oauth.json"
+              apikey_name = "compat-codex-apikey.json"
+              code, resp = http_json(
+                  bridge + f"credentials?name={urllib.parse.quote(oauth_name)}",
+                  method="POST",
+                  body={"type": "codex", "auth_kind": "oauth"},
+                  token=admin_key,
+              )
+              if code != 200:
+                  raise RuntimeError(f"upload OAuth credential failed: {code} {resp}")
+              code, resp = http_json(
+                  bridge + f"credentials?name={urllib.parse.quote(apikey_name)}",
+                  method="POST",
+                  body={"type": "codex", "auth_kind": "apikey", "api_key": "sk-compat-dummy-key"},
+                  token=admin_key,
+              )
+              if code != 200:
+                  raise RuntimeError(f"upload API Key credential failed: {code} {resp}")
+
+              def find_cred_meta():
+                  c, b = http_json(bridge + "credentials", token=admin_key)
+                  if c != 200 or not isinstance(b, dict):
+                      return None
+                  by_name = {f.get("name"): f for f in (b.get("files") or []) if isinstance(f, dict)}
+                  if oauth_name in by_name and apikey_name in by_name:
+                      return by_name
+                  return None
+
+              creds_by_name = wait_for(find_cred_meta, "uploaded credentials visible in /v8/management/credentials", timeout_s=30)
+              oauth_entry = creds_by_name[oauth_name]
+              apikey_entry = creds_by_name[apikey_name]
+              if oauth_entry.get("auth_kind") != "oauth" or oauth_entry.get("inherits_oauth_excluded_models") is not True:
+                  raise RuntimeError(f"unexpected OAuth credential metadata: {oauth_entry}")
+              if apikey_entry.get("auth_kind") != "apikey" or apikey_entry.get("inherits_oauth_excluded_models") is not False:
+                  raise RuntimeError(f"unexpected API Key credential metadata: {apikey_entry}")
+
+              def read_models_pair():
+                  c1, b1 = http_json(bridge + f"credentials/models?name={urllib.parse.quote(oauth_name)}", token=admin_key)
+                  c2, b2 = http_json(bridge + f"credentials/models?name={urllib.parse.quote(apikey_name)}", token=admin_key)
+                  if c1 != 200 or c2 != 200:
+                      return None
+                  m1, m2 = model_ids_from_resp(b1), model_ids_from_resp(b2)
+                  if len(m1 & m2) >= 2:
+                      return m1, m2
+                  return None
+
+              init_oauth_models, init_apikey_models = wait_for(
+                  read_models_pair, "initial Codex models registered for both credentials", timeout_s=30
+              )
+              common_models = sorted(init_oauth_models & init_apikey_models)
+              if "gpt-6-luna" in common_models and "gpt-6.1-sol" in common_models:
+                  model_a, model_b = "gpt-6-luna", "gpt-6.1-sol"
+              else:
+                  model_a, model_b = common_models[0], common_models[1]
+
+              code, resp = http_json(
+                  bridge + "config/oauth/excluded-models/codex",
+                  method="PUT",
+                  body=[model_a],
+                  token=admin_key,
+              )
+              if code != 200:
+                  raise RuntimeError(f"PUT global oauth excluded-models failed: {code} {resp}")
+
+              def global_exclusion_applied():
+                  c1, b1 = http_json(bridge + f"credentials/models?name={urllib.parse.quote(oauth_name)}", token=admin_key)
+                  c2, b2 = http_json(bridge + f"credentials/models?name={urllib.parse.quote(apikey_name)}", token=admin_key)
+                  if c1 != 200 or c2 != 200:
+                      return None
+                  m1, m2 = model_ids_from_resp(b1), model_ids_from_resp(b2)
+                  if (model_a not in m1) and (model_b in m1) and (model_a in m2) and (model_b in m2):
+                      return True
+                  return None
+
+              wait_for(global_exclusion_applied, "global OAuth exclusion [A] applied to OAuth only", timeout_s=30)
+
+              # PATCH excluding [B] using credential-type isolation: OAuth writes [A, B], API Key writes [B].
+              code, resp = http_json(
+                  bridge + "credentials/fields",
+                  method="PATCH",
+                  body={"name": oauth_name, "excluded_models": [model_a, model_b]},
+                  token=admin_key,
+              )
+              if code != 200:
+                  raise RuntimeError(f"PATCH OAuth excluded_models failed: {code} {resp}")
+              code, resp = http_json(
+                  bridge + "credentials/fields",
+                  method="PATCH",
+                  body={"name": apikey_name, "excluded_models": [model_b]},
+                  token=admin_key,
+              )
+              if code != 200:
+                  raise RuntimeError(f"PATCH API Key excluded_models failed: {code} {resp}")
+
+              # Full stop -> offline management key export -> cold container start (real disk reload!).
+              run_cmd("docker", "stop", "-t", "150", ctr)
+              cpa_mgmt_key = run_cmd(
+                  "docker", "run", "--rm", "--network", "none", "-u", "10002:10002",
+                  "--entrypoint", "cpamp", "-v", f"{data_vol}:/data:ro",
+                  remote_image_ref, "export-cpa-management-key", "--stdout",
+                  redact=True,
+              ).stdout.strip()
+              if not re.fullmatch(r"^[0-9a-f]{64}$", cpa_mgmt_key):
+                  raise RuntimeError("exported CPA management key is not a valid 64-hex key")
+
+              run_cmd("docker", "start", ctr)
+              host_port = run_cmd("docker", "port", ctr, "18317/tcp").stdout.strip().splitlines()[0].rsplit(":", 1)[1]
+              origin = f"http://127.0.0.1:{host_port}"
+              api_base = f"{origin}/control/api/v2/"
+              bridge = api_base + "cpamp/v8/management/"
+
+              wait_for(lambda: read_runtime_status(ctr).get("state") == "ready", "embedded CPA ready after cold reload")
+              wait_for(lambda: http_json(f"{origin}/health")[0] == 200, "public /health 200 after cold reload")
+
+              # Check 2b: Direct CPA /v8/management/extensions/capabilities.
+              cpa_cap_code, cpa_caps_body = direct_cpa_get(ctr, cpa_mgmt_key, "/v8/management/extensions/capabilities")
+              if cpa_cap_code != 200 or not isinstance(cpa_caps_body, dict):
+                  raise RuntimeError(f"direct CPA /v8/management/extensions/capabilities failed: {cpa_cap_code}")
+              cpa_caps = cpa_caps_body.get("capabilities") or []
+              missing_cpa_caps = [cap for cap in required_caps if cap not in cpa_caps]
+              if missing_cpa_caps:
+                  raise RuntimeError(f"direct CPA /v8/management/extensions/capabilities missing {missing_cpa_caps}: got {cpa_caps}")
+
+              report["checks"]["capabilities"] = {
+                  "status": "passed",
+                  "required": required_caps,
+                  "cpaCapabilities": cpa_caps,
+                  "managerCapabilities": mgr_caps,
+                  "managerReadOnlyReason": mgr_caps_body.get("read_only_reason", ""),
+              }
+
+              # Check 3b: Verify persisted OAuth vs file-based API Key model availability AFTER full cold reload.
+              def verify_post_reload_models():
+                  c1, b1 = http_json(bridge + f"credentials/models?name={urllib.parse.quote(oauth_name)}", token=admin_key)
+                  c2, b2 = http_json(bridge + f"credentials/models?name={urllib.parse.quote(apikey_name)}", token=admin_key)
+                  d1, db1 = direct_cpa_get(ctr, cpa_mgmt_key, f"/v8/management/credentials/models?name={urllib.parse.quote(oauth_name)}")
+                  d2, db2 = direct_cpa_get(ctr, cpa_mgmt_key, f"/v8/management/credentials/models?name={urllib.parse.quote(apikey_name)}")
+                  if c1 != 200 or c2 != 200 or d1 != 200 or d2 != 200:
+                      return None
+                  mo, ma = model_ids_from_resp(b1), model_ids_from_resp(b2)
+                  dmo, dma = model_ids_from_resp(db1), model_ids_from_resp(db2)
+                  if not (mo == dmo and ma == dma):
+                      return None
+                  oauth_has_a, oauth_has_b = (model_a in mo), (model_b in mo)
+                  apikey_has_a, apikey_has_b = (model_a in ma), (model_b in ma)
+                  if (oauth_has_a, oauth_has_b) == (False, False) and (apikey_has_a, apikey_has_b) == (True, False):
+                      return {
+                          "oauth": {"modelA": oauth_has_a, "modelB": oauth_has_b},
+                          "apikey": {"modelA": apikey_has_a, "modelB": apikey_has_b},
+                      }
+                  return None
+
+              post_reload = wait_for(
+                  verify_post_reload_models,
+                  "post-reload OAuth excludes [A,B] while file-based API Key excludes only [B] (A remains available)",
+                  timeout_s=30,
+              )
+              report["checks"]["excludedModelsIsolation"] = {
+                  "status": "passed",
+                  "modelA": model_a,
+                  "modelB": model_b,
+                  "oauthAuthKind": oauth_entry.get("auth_kind"),
+                  "oauthInheritsGlobal": oauth_entry.get("inherits_oauth_excluded_models"),
+                  "apikeyAuthKind": apikey_entry.get("auth_kind"),
+                  "apikeyInheritsGlobal": apikey_entry.get("inherits_oauth_excluded_models"),
+                  "postReloadAvailability": post_reload,
+              }
+
+              report["status"] = "passed"
+          except Exception as exc:
+              report["status"] = "failed"
+              report["error"] = str(exc)
+              raise
+          finally:
+              report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+              run_cmd("docker", "rm", "-f", ctr, check=False)
+              run_cmd("docker", "volume", "rm", "-f", data_vol, check=False)
+              if os.path.exists(authfile_path):
+                  os.remove(authfile_path)
+          print(json.dumps(report, indent=2, sort_keys=True))
+          PY
+
+      - name: Generate Layer 2 release receipt from verified compatibility report
+        env:
+          CUSTOM_IMAGE_REPO: ${{ inputs.custom_image_repo }}
+          BUNDLE_VERSION: ${{ inputs.version }}
+          PREVIOUS_IMAGE_REF: ${{ inputs.previous_image_ref }}
+          PREVIOUS_RECEIPT_SHA256: ${{ inputs.previous_receipt_sha256 }}
+        run: |
+          set -euo pipefail
+          receipt_args=(
+            --input-lock "${CUSTOM_OUT_DIR}/custom-input-lock.json"
+            --oci-summary "${CUSTOM_OUT_DIR}/oci-summary.json"
+            --compat-report "${CUSTOM_OUT_DIR}/compat-report.json"
+            --remote-digests "${CUSTOM_OUT_DIR}/remote-digests.json"
+            --image-repo "${CUSTOM_IMAGE_REPO}"
+            --image-tag "${BUNDLE_VERSION}"
+            --compose-out "${CUSTOM_OUT_DIR}/docker-compose.custom.yml"
+            --receipt-out "${CUSTOM_OUT_DIR}/custom-release-receipt.json"
+          )
+          if [[ -n "${PREVIOUS_IMAGE_REF}" ]]; then
+            receipt_args+=(--previous-image-ref "${PREVIOUS_IMAGE_REF}")
+          fi
+          if [[ -n "${PREVIOUS_RECEIPT_SHA256}" ]]; then
+            receipt_args+=(--previous-receipt-sha256 "${PREVIOUS_RECEIPT_SHA256}")
+          fi
+          python3 bin/release/custom-bundle-manifest.py build-receipt "${receipt_args[@]}"
 
       - name: Upload verified custom bundle evidence artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: cpamp-full-custom-evidence-${{ inputs.version }}
           path: |
+            ${{ env.CUSTOM_OUT_DIR }}/cpa-inputs-verified.json
             ${{ env.CUSTOM_OUT_DIR }}/custom-input-lock.json
             ${{ env.CUSTOM_OUT_DIR }}/oci-summary.json
+            ${{ env.CUSTOM_OUT_DIR }}/remote-digests.json
+            ${{ env.CUSTOM_OUT_DIR }}/compat-report.json
             ${{ env.CUSTOM_OUT_DIR }}/custom-release-receipt.json
             ${{ env.CUSTOM_OUT_DIR }}/docker-compose.custom.yml
           if-no-files-found: error

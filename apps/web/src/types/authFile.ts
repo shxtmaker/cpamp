@@ -24,6 +24,14 @@ export interface AuthFileItem {
   name: string;
   type?: AuthFileType | string;
   provider?: string;
+  auth_kind?: string;
+  authKind?: string;
+  inherits_oauth_excluded_models?: boolean;
+  inheritsOAuthExcludedModels?: boolean;
+  account_type?: string;
+  accountType?: string;
+  oauth_provider?: string;
+  oauthProvider?: string;
   size?: number;
   authIndex?: string | number | null;
   runtimeOnly?: boolean | string;

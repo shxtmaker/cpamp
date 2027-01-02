@@ -11,6 +11,10 @@ export {
 } from './ProviderWorkspaceDrawer';
 export { ProviderHealthCheckDrawer } from './ProviderHealthCheckDrawer';
 export { CoolingPolicySelect } from './CoolingPolicySelect';
+export {
+  SubscriptionSessionHeaderNotice,
+  type SubscriptionSessionHeaderNoticeProps,
+} from './SubscriptionSessionHeaderNotice';
 export type {
   ProviderHealthCheckApplyAction,
   ProviderHealthCheckItem,

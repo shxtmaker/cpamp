@@ -800,3 +800,108 @@ func TestControllerCapabilitiesConnectionEpochZeroSafeIntBoundaryAndOldCPAGroupG
 		t.Fatalf("guarded CPA with group_binding_guard_v1 must advertise group_write, got %v", rawBig["allowed_actions"])
 	}
 }
+
+func TestControllerCapabilitiesPassthroughExcludedModelsAndSubscriptionSessionHeaders(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+	defer db.Close()
+	if err := sqlite.MigrateExtCPAWave1(db); err != nil {
+		t.Fatalf("MigrateExtCPAWave1: %v", err)
+	}
+	if err := sqlite.MigrateExtCPAWave3(db); err != nil {
+		t.Fatalf("MigrateExtCPAWave3: %v", err)
+	}
+
+	curNow := time.Date(2027, 1, 2, 10, 0, 0, 0, time.UTC)
+	expectedCaps := []string{
+		cpaext.CapGroupRoutingV1,
+		cpaext.CapGroupBindingGuardV1,
+		cpaext.CapRuntimeLeaseV1,
+		cpaext.CapLeaseGuardV1,
+		cpaext.CapQuotaReadV1,
+		cpaext.CapDiagnosticRunV1,
+		cpaext.CapDiagnosticBindingV1,
+		cpaext.CapKeyHeadersV1,
+		cpaext.CapOAuthExtensionsV1,
+		cpaext.CapExcludedModelsOverrideV1,
+		cpaext.CapSubscriptionSessionHeadersV1,
+	}
+
+	cpaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(cpaext.HeaderServerID, "srv-cap-f06")
+		if r.URL.Path == cpaext.CapabilitiesPath {
+			_ = json.NewEncoder(w).Encode(cpaext.CapabilitiesDTO{
+				ServerID:          "srv-cap-f06",
+				IdentityPersisted: true,
+				BootID:            "boot-cap-f06",
+				ContractVersion:   "v1",
+				AppliedRev:        3,
+				Capabilities:      expectedCaps,
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer cpaSrv.Close()
+
+	repo := repoext.New(db)
+	vault, _ := providerquota.NewSecretVault(repo, []byte("0123456789abcdef0123456789abcdef"))
+
+	for _, tc := range []struct {
+		name   string
+		policy cpaext.WritePolicy
+	}{
+		{name: "observe", policy: cpaext.DefaultWritePolicy()},
+		{name: "guarded", policy: cpaext.AllGuardedWritePolicy()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			auth := cpaext.NewStaticManagedAuthority(
+				"inst-f06",
+				"conn-f06",
+				cpaSrv.URL,
+				"mgmt-secret",
+				1,
+				cpaSrv.Client(),
+			).WithWritePolicy(tc.policy)
+			svc := providerquota.NewService(auth, repo, vault, providerquota.ServiceOptions{
+				HTTPClient: cpaSrv.Client(),
+				NowFunc:    func() time.Time { return curNow },
+			})
+			rt := &extmount.Router{QuotaHandler: NewHandler(auth, repo, svc)}
+
+			req := httptest.NewRequest(http.MethodGet, "/api/v2/extensions/capabilities", nil)
+			rec := httptest.NewRecorder()
+			rt.ServeSubpath(rec, req, "capabilities", true)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /capabilities = %d body=%s", rec.Code, rec.Body.String())
+			}
+
+			var resp ExtensionCapabilitiesResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode capabilities response: %v", err)
+			}
+			if resp.Status != "ok" || !resp.Supported {
+				t.Fatalf("expected status=ok supported=true, got %+v", resp)
+			}
+
+			gotSet := make(map[string]bool, len(resp.Capabilities))
+			for _, capKey := range resp.Capabilities {
+				gotSet[capKey] = true
+			}
+			for _, required := range []string{
+				cpaext.CapExcludedModelsOverrideV1,
+				cpaext.CapSubscriptionSessionHeadersV1,
+			} {
+				if !gotSet[required] {
+					t.Fatalf("missing passthrough capability %q in %v", required, resp.Capabilities)
+				}
+			}
+			if len(resp.Capabilities) != len(expectedCaps) {
+				t.Fatalf("capabilities count = %d (%v), want %d (%v)", len(resp.Capabilities), resp.Capabilities, len(expectedCaps), expectedCaps)
+			}
+		})
+	}
+}

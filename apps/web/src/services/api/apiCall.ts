@@ -12,6 +12,8 @@ export interface ApiCallRequest {
   url: string;
   header?: Record<string, string>;
   data?: string;
+  sessionProbe?: boolean;
+  probeId?: string;
 }
 
 export interface ApiCallResult<T = unknown> {
@@ -114,12 +116,23 @@ export const apiCallApi = {
     payload: ApiCallRequest,
     config?: AxiosRequestConfig
   ): Promise<ApiCallResult> => {
-    const { proxyUrl, ...requestPayload } = payload;
+    const { proxyUrl, sessionProbe, probeId, ...requestPayload } = payload;
     const trimmedProxyUrl = proxyUrl?.trim();
+    const trimmedProbeId = probeId?.trim();
+    const wirePayload: Record<string, unknown> = {
+      ...requestPayload,
+      ...(trimmedProxyUrl ? { proxy_url: trimmedProxyUrl } : {}),
+      ...(sessionProbe
+        ? {
+            session_probe: true,
+            ...(trimmedProbeId ? { probe_id: trimmedProbeId } : {}),
+          }
+        : {}),
+    };
     const response = await v8FirstPost<Record<string, unknown>>(
       '/requests/api-call',
       '/api-call',
-      trimmedProxyUrl ? { ...requestPayload, proxy_url: trimmedProxyUrl } : requestPayload,
+      wirePayload,
       config
     );
     const rawStatusCode = response?.status_code ?? response?.statusCode;

@@ -1,0 +1,555 @@
+{
+  "version": 1,
+  "base_urls": [
+    {
+      "name": "opencode_inference_go_root",
+      "url": "https://opencode.ai/inference/go",
+      "matched": true,
+      "provider": "opencode",
+      "header_name": "x-opencode-session"
+    },
+    {
+      "name": "opencode_inference_go_trailing_slash",
+      "url": "https://opencode.ai/inference/go/",
+      "matched": true,
+      "provider": "opencode",
+      "header_name": "x-opencode-session"
+    },
+    {
+      "name": "opencode_inference_go_openai_v1",
+      "url": "https://opencode.ai/inference/go/openai/v1",
+      "matched": true,
+      "provider": "opencode",
+      "header_name": "x-opencode-session"
+    },
+    {
+      "name": "opencode_inference_go_anthropic",
+      "url": "https://opencode.ai/inference/go/anthropic",
+      "matched": true,
+      "provider": "opencode",
+      "header_name": "x-opencode-session"
+    },
+    {
+      "name": "opencode_inference_go_anthropic_v1",
+      "url": "https://opencode.ai/inference/go/anthropic/v1",
+      "matched": true,
+      "provider": "opencode",
+      "header_name": "x-opencode-session"
+    },
+    {
+      "name": "opencode_inference_go_v1_uppercase_host_and_port",
+      "url": "https://OPENCODE.AI:443/inference/go/v1",
+      "matched": true,
+      "provider": "opencode",
+      "header_name": "x-opencode-session"
+    },
+    {
+      "name": "opencode_zen_go_root",
+      "url": "https://opencode.ai/zen/go",
+      "matched": true,
+      "provider": "opencode",
+      "header_name": "x-opencode-session"
+    },
+    {
+      "name": "opencode_zen_go_v1",
+      "url": "https://opencode.ai/zen/go/v1",
+      "matched": true,
+      "provider": "opencode",
+      "header_name": "x-opencode-session"
+    },
+    {
+      "name": "opencode_zen_root",
+      "url": "https://opencode.ai/zen",
+      "matched": true,
+      "provider": "opencode",
+      "header_name": "x-opencode-session"
+    },
+    {
+      "name": "opencode_zen_v1",
+      "url": "https://opencode.ai/zen/v1",
+      "matched": true,
+      "provider": "opencode",
+      "header_name": "x-opencode-session"
+    },
+    {
+      "name": "opencode_wss_inference_go",
+      "url": "wss://opencode.ai/inference/go/openai/v1",
+      "matched": true,
+      "provider": "opencode",
+      "header_name": "x-opencode-session"
+    },
+    {
+      "name": "opencode_reject_zenith_prefix_collision",
+      "url": "https://opencode.ai/zenith",
+      "matched": false
+    },
+    {
+      "name": "opencode_reject_zenith_v1",
+      "url": "https://opencode.ai/zenith/v1",
+      "matched": false
+    },
+    {
+      "name": "opencode_reject_subdomain",
+      "url": "https://api.opencode.ai/inference/go/v1",
+      "matched": false
+    },
+    {
+      "name": "opencode_reject_wildcard_subdomain",
+      "url": "https://zen.opencode.ai/zen/v1",
+      "matched": false
+    },
+    {
+      "name": "opencode_reject_root",
+      "url": "https://opencode.ai/",
+      "matched": false
+    },
+    {
+      "name": "opencode_reject_api_go_status",
+      "url": "https://opencode.ai/api/go/status",
+      "matched": false
+    },
+    {
+      "name": "opencode_reject_zen_go_usage",
+      "url": "https://opencode.ai/zen/go/v1/usage",
+      "matched": false
+    },
+    {
+      "name": "opencode_reject_systemone_base",
+      "url": "https://opencode.ai/inference/go/systemone",
+      "matched": false
+    },
+    {
+      "name": "commandcode_root",
+      "url": "https://api.commandcode.ai",
+      "matched": true,
+      "provider": "commandcode",
+      "header_name": "CommandCode-Session-Id"
+    },
+    {
+      "name": "commandcode_root_slash",
+      "url": "https://api.commandcode.ai/",
+      "matched": true,
+      "provider": "commandcode",
+      "header_name": "CommandCode-Session-Id"
+    },
+    {
+      "name": "commandcode_provider",
+      "url": "https://api.commandcode.ai/provider",
+      "matched": true,
+      "provider": "commandcode",
+      "header_name": "CommandCode-Session-Id"
+    },
+    {
+      "name": "commandcode_provider_v1",
+      "url": "https://api.commandcode.ai/provider/v1",
+      "matched": true,
+      "provider": "commandcode",
+      "header_name": "CommandCode-Session-Id"
+    },
+    {
+      "name": "commandcode_v1",
+      "url": "https://api.commandcode.ai/v1",
+      "matched": true,
+      "provider": "commandcode",
+      "header_name": "CommandCode-Session-Id"
+    },
+    {
+      "name": "commandcode_reject_apex_domain",
+      "url": "https://commandcode.ai/provider/v1",
+      "matched": false
+    },
+    {
+      "name": "commandcode_reject_other_subdomain",
+      "url": "https://staging.api.commandcode.ai/provider/v1",
+      "matched": false
+    },
+    {
+      "name": "commandcode_reject_billing_credits",
+      "url": "https://api.commandcode.ai/alpha/billing/credits",
+      "matched": false
+    },
+    {
+      "name": "commandcode_reject_providers_typo",
+      "url": "https://api.commandcode.ai/providers/v1",
+      "matched": false
+    },
+    {
+      "name": "reject_ftp_scheme",
+      "url": "ftp://opencode.ai/inference/go",
+      "matched": false
+    }
+  ],
+  "inference_endpoints": [
+    {
+      "name": "opencode_inference_go_openai_chat_completions",
+      "url": "https://opencode.ai/inference/go/openai/v1/chat/completions",
+      "matched": true,
+      "provider": "opencode",
+      "header_name": "x-opencode-session"
+    },
+    {
+      "name": "opencode_inference_go_openai_responses",
+      "url": "https://opencode.ai/inference/go/openai/v1/responses",
+      "matched": true,
+      "provider": "opencode",
+      "header_name": "x-opencode-session"
+    },
+    {
+      "name": "opencode_inference_go_openai_responses_compact",
+      "url": "https://opencode.ai/inference/go/openai/v1/responses/compact",
+      "matched": true,
+      "provider": "opencode",
+      "header_name": "x-opencode-session"
+    },
+    {
+      "name": "opencode_inference_go_wss_responses",
+      "url": "wss://opencode.ai/inference/go/openai/v1/responses",
+      "matched": true,
+      "provider": "opencode",
+      "header_name": "x-opencode-session"
+    },
+    {
+      "name": "opencode_inference_go_anthropic_v1_messages",
+      "url": "https://opencode.ai/inference/go/anthropic/v1/messages",
+      "matched": true,
+      "provider": "opencode",
+      "header_name": "x-opencode-session"
+    },
+    {
+      "name": "opencode_inference_go_anthropic_messages",
+      "url": "https://opencode.ai/inference/go/anthropic/messages",
+      "matched": true,
+      "provider": "opencode",
+      "header_name": "x-opencode-session"
+    },
+    {
+      "name": "opencode_inference_go_direct_chat_completions",
+      "url": "https://opencode.ai/inference/go/chat/completions",
+      "matched": true,
+      "provider": "opencode",
+      "header_name": "x-opencode-session"
+    },
+    {
+      "name": "opencode_zen_go_v1_chat_completions",
+      "url": "https://opencode.ai/zen/go/v1/chat/completions",
+      "matched": true,
+      "provider": "opencode",
+      "header_name": "x-opencode-session"
+    },
+    {
+      "name": "opencode_zen_go_v1_responses",
+      "url": "https://opencode.ai/zen/go/v1/responses",
+      "matched": true,
+      "provider": "opencode",
+      "header_name": "x-opencode-session"
+    },
+    {
+      "name": "opencode_zen_go_v1_messages",
+      "url": "https://opencode.ai/zen/go/v1/messages",
+      "matched": true,
+      "provider": "opencode",
+      "header_name": "x-opencode-session"
+    },
+    {
+      "name": "opencode_zen_v1_chat_completions",
+      "url": "https://opencode.ai/zen/v1/chat/completions",
+      "matched": true,
+      "provider": "opencode",
+      "header_name": "x-opencode-session"
+    },
+    {
+      "name": "opencode_zen_v1_responses_compact",
+      "url": "https://opencode.ai/zen/v1/responses/compact",
+      "matched": true,
+      "provider": "opencode",
+      "header_name": "x-opencode-session"
+    },
+    {
+      "name": "opencode_zen_v1_messages_with_query",
+      "url": "https://OPENCODE.AI:8443/zen/v1/messages?beta=true",
+      "matched": true,
+      "provider": "opencode",
+      "header_name": "x-opencode-session"
+    },
+    {
+      "name": "opencode_exclude_models",
+      "url": "https://opencode.ai/inference/go/openai/v1/models",
+      "matched": false
+    },
+    {
+      "name": "opencode_exclude_zen_models",
+      "url": "https://opencode.ai/zen/v1/models",
+      "matched": false
+    },
+    {
+      "name": "opencode_exclude_embeddings",
+      "url": "https://opencode.ai/inference/go/openai/v1/embeddings",
+      "matched": false
+    },
+    {
+      "name": "opencode_exclude_images_generations",
+      "url": "https://opencode.ai/inference/go/openai/v1/images/generations",
+      "matched": false
+    },
+    {
+      "name": "opencode_exclude_images_edits",
+      "url": "https://opencode.ai/zen/v1/images/edits",
+      "matched": false
+    },
+    {
+      "name": "opencode_exclude_systemone",
+      "url": "https://opencode.ai/inference/go/systemone",
+      "matched": false
+    },
+    {
+      "name": "opencode_exclude_systemone_chat",
+      "url": "https://opencode.ai/inference/go/systemone/chat/completions",
+      "matched": false
+    },
+    {
+      "name": "opencode_exclude_zen_go_usage",
+      "url": "https://opencode.ai/zen/go/v1/usage",
+      "matched": false
+    },
+    {
+      "name": "opencode_exclude_api_go_status",
+      "url": "https://opencode.ai/api/go/status",
+      "matched": false
+    },
+    {
+      "name": "opencode_exclude_zenith_chat",
+      "url": "https://opencode.ai/zenith/v1/chat/completions",
+      "matched": false
+    },
+    {
+      "name": "opencode_exclude_subdomain_chat",
+      "url": "https://go.opencode.ai/inference/go/openai/v1/chat/completions",
+      "matched": false
+    },
+    {
+      "name": "opencode_exclude_count_tokens",
+      "url": "https://opencode.ai/inference/go/anthropic/v1/messages/count_tokens",
+      "matched": false
+    },
+    {
+      "name": "opencode_exclude_base_only",
+      "url": "https://opencode.ai/inference/go/openai/v1",
+      "matched": false
+    },
+    {
+      "name": "commandcode_provider_v1_chat_completions",
+      "url": "https://api.commandcode.ai/provider/v1/chat/completions",
+      "matched": true,
+      "provider": "commandcode",
+      "header_name": "CommandCode-Session-Id"
+    },
+    {
+      "name": "commandcode_provider_v1_responses",
+      "url": "https://api.commandcode.ai/provider/v1/responses",
+      "matched": true,
+      "provider": "commandcode",
+      "header_name": "CommandCode-Session-Id"
+    },
+    {
+      "name": "commandcode_provider_v1_responses_compact",
+      "url": "https://api.commandcode.ai/provider/v1/responses/compact",
+      "matched": true,
+      "provider": "commandcode",
+      "header_name": "CommandCode-Session-Id"
+    },
+    {
+      "name": "commandcode_provider_v1_messages",
+      "url": "https://api.commandcode.ai/provider/v1/messages",
+      "matched": true,
+      "provider": "commandcode",
+      "header_name": "CommandCode-Session-Id"
+    },
+    {
+      "name": "commandcode_v1_chat_completions",
+      "url": "https://api.commandcode.ai/v1/chat/completions",
+      "matched": true,
+      "provider": "commandcode",
+      "header_name": "CommandCode-Session-Id"
+    },
+    {
+      "name": "commandcode_v1_responses",
+      "url": "wss://api.commandcode.ai/v1/responses",
+      "matched": true,
+      "provider": "commandcode",
+      "header_name": "CommandCode-Session-Id"
+    },
+    {
+      "name": "commandcode_v1_responses_compact",
+      "url": "https://api.commandcode.ai/v1/responses/compact",
+      "matched": true,
+      "provider": "commandcode",
+      "header_name": "CommandCode-Session-Id"
+    },
+    {
+      "name": "commandcode_v1_messages",
+      "url": "https://api.commandcode.ai/v1/messages",
+      "matched": true,
+      "provider": "commandcode",
+      "header_name": "CommandCode-Session-Id"
+    },
+    {
+      "name": "commandcode_exclude_models",
+      "url": "https://api.commandcode.ai/provider/v1/models",
+      "matched": false
+    },
+    {
+      "name": "commandcode_exclude_v1_models",
+      "url": "https://api.commandcode.ai/v1/models",
+      "matched": false
+    },
+    {
+      "name": "commandcode_exclude_images",
+      "url": "https://api.commandcode.ai/provider/v1/images/generations",
+      "matched": false
+    },
+    {
+      "name": "commandcode_exclude_embeddings",
+      "url": "https://api.commandcode.ai/provider/v1/embeddings",
+      "matched": false
+    },
+    {
+      "name": "commandcode_exclude_billing_credits",
+      "url": "https://api.commandcode.ai/alpha/billing/credits",
+      "matched": false
+    },
+    {
+      "name": "commandcode_exclude_decision_endpoint",
+      "url": "https://api.commandcode.ai/provider/v1/decision",
+      "matched": false
+    },
+    {
+      "name": "commandcode_exclude_subdomain",
+      "url": "https://sub.api.commandcode.ai/provider/v1/chat/completions",
+      "matched": false
+    }
+  ],
+  "header_values": [
+    {
+      "name": "empty_length_0",
+      "input": "",
+      "valid": false
+    },
+    {
+      "name": "whitespace_only",
+      "input": "   \t\r\n  ",
+      "valid": false
+    },
+    {
+      "name": "min_length_1",
+      "input": "a",
+      "valid": true,
+      "normalized": "a"
+    },
+    {
+      "name": "trimmed_valid_ses",
+      "input": "  ses_0123456789abcdef0123456789  ",
+      "valid": true,
+      "normalized": "ses_0123456789abcdef0123456789"
+    },
+    {
+      "name": "valid_uuid",
+      "input": "550e8400-e29b-41d4-a716-446655440000",
+      "valid": true,
+      "normalized": "550e8400-e29b-41d4-a716-446655440000"
+    },
+    {
+      "name": "valid_internal_space",
+      "input": "session 123",
+      "valid": true,
+      "normalized": "session 123"
+    },
+    {
+      "name": "max_length_256",
+      "repeat_char": "x",
+      "repeat_count": 256,
+      "valid": true
+    },
+    {
+      "name": "exceed_length_257",
+      "repeat_char": "x",
+      "repeat_count": 257,
+      "valid": false
+    },
+    {
+      "name": "blacklist_null_lower",
+      "input": "null",
+      "valid": false
+    },
+    {
+      "name": "blacklist_null_upper_padded",
+      "input": "  NULL ",
+      "valid": false
+    },
+    {
+      "name": "blacklist_undefined_mixed",
+      "input": "Undefined",
+      "valid": false
+    },
+    {
+      "name": "blacklist_none",
+      "input": "none",
+      "valid": false
+    },
+    {
+      "name": "blacklist_nil",
+      "input": "NIL",
+      "valid": false
+    },
+    {
+      "name": "blacklist_object_object",
+      "input": "[object Object]",
+      "valid": false
+    },
+    {
+      "name": "reject_dollar_cpa_session_id",
+      "input": "$CPA-SESSION-ID",
+      "valid": false
+    },
+    {
+      "name": "reject_dollar_custom_var",
+      "input": "$X-Session-Id",
+      "valid": false
+    },
+    {
+      "name": "allow_non_leading_dollar",
+      "input": "sess$123",
+      "valid": true,
+      "normalized": "sess$123"
+    },
+    {
+      "name": "reject_tab_control",
+      "input": "abc\tdef",
+      "valid": false
+    },
+    {
+      "name": "reject_lf_control",
+      "input": "abc\ndef",
+      "valid": false
+    },
+    {
+      "name": "reject_cr_control",
+      "input": "abc\rdef",
+      "valid": false
+    },
+    {
+      "name": "reject_nul_control",
+      "input": "abc\u0000def",
+      "valid": false
+    },
+    {
+      "name": "reject_del_0x7f",
+      "input": "abc\u007fdef",
+      "valid": false
+    },
+    {
+      "name": "reject_non_ascii_utf8",
+      "input": "会话-123",
+      "valid": false
+    }
+  ]
+}

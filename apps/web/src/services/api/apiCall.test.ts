@@ -92,6 +92,79 @@ describe('apiCallApi', () => {
     ).rejects.toBe(badRequest);
     expect(mocks.post).toHaveBeenCalledTimes(3);
   });
+
+  it('serializes sessionProbe and probeId as session_probe and probe_id on v8 and preserves pre-expanded headers on /v0 fallback', async () => {
+    mocks.post
+      .mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }))
+      .mockResolvedValueOnce({ status_code: 200, body: { ok: true } });
+
+    const res = await apiCallApi.request(
+      {
+        method: 'POST',
+        url: 'https://opencode.ai/inference/go/openai/v1/chat/completions',
+        header: {
+          'Content-Type': 'application/json',
+          'x-opencode-session': 'ses_0123456789abcdef0123456789',
+          'X-Trace': 'probe-probe-123',
+        },
+        data: JSON.stringify({ model: 'gpt-5', messages: [{ role: 'user', content: 'Hi' }] }),
+        sessionProbe: true,
+        probeId: '  probe-123  ',
+      },
+      { baseURL: 'http://cpa.local:8317/v0/management', headers: { Authorization: 'Bearer k' } }
+    );
+
+    expect(res.statusCode).toBe(200);
+    expect(mocks.post).toHaveBeenNthCalledWith(
+      1,
+      '/requests/api-call',
+      expect.objectContaining({
+        method: 'POST',
+        url: 'https://opencode.ai/inference/go/openai/v1/chat/completions',
+        session_probe: true,
+        probe_id: 'probe-123',
+        header: {
+          'Content-Type': 'application/json',
+          'x-opencode-session': 'ses_0123456789abcdef0123456789',
+          'X-Trace': 'probe-probe-123',
+        },
+      }),
+      {
+        baseURL: 'http://cpa.local:8317/v8/management',
+        headers: { Authorization: 'Bearer k' },
+        cpampV8Namespace: true,
+      }
+    );
+    expect(mocks.post.mock.calls[0]?.[1]).not.toHaveProperty('sessionProbe');
+    expect(mocks.post.mock.calls[0]?.[1]).not.toHaveProperty('probeId');
+
+    expect(mocks.post).toHaveBeenNthCalledWith(
+      2,
+      '/api-call',
+      expect.objectContaining({
+        method: 'POST',
+        url: 'https://opencode.ai/inference/go/openai/v1/chat/completions',
+        header: {
+          'Content-Type': 'application/json',
+          'x-opencode-session': 'ses_0123456789abcdef0123456789',
+          'X-Trace': 'probe-probe-123',
+        },
+      }),
+      { baseURL: 'http://cpa.local:8317/v0/management', headers: { Authorization: 'Bearer k' } }
+    );
+    expect(JSON.stringify(mocks.post.mock.calls[1]?.[1])).not.toContain('$CPA-SESSION-ID');
+  });
+
+  it('omits session_probe and probe_id when sessionProbe is not enabled', async () => {
+    await apiCallApi.request({
+      method: 'GET',
+      url: 'https://opencode.ai/inference/go/openai/v1/models',
+      probeId: 'ignored-without-flag',
+    });
+
+    expect(mocks.post.mock.calls[0]?.[1]).not.toHaveProperty('session_probe');
+    expect(mocks.post.mock.calls[0]?.[1]).not.toHaveProperty('probe_id');
+  });
 });
 
 const buildResult = (overrides: Partial<ApiCallResult> = {}): ApiCallResult => ({

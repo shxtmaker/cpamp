@@ -5230,4 +5230,460 @@ describe('ProviderWorkspaceDrawer', () => {
     expect(mocks.extensionsApi.saveGroupPolicy).toHaveBeenCalledTimes(0);
     expect(onSavedAborted).not.toHaveBeenCalled();
   });
+
+  it('shows 4-state subscription session header notices across OpenAI, Claude, and Codex drawer config tabs when capability is active', async () => {
+    const subCaps = {
+      supported: true,
+      writable: true,
+      capabilities: ['key_headers_v1', 'subscription_session_headers_v1'] as const,
+    };
+
+    // 1. OpenAI-compat: auto -> partial per-key dynamic (#2) -> invalid -> hidden when capability absent
+    const openAIRowAuto = buildProviderRows({
+      gemini: [],
+      codex: [],
+      claude: [],
+      vertex: [],
+      openai: [
+        {
+          name: 'OpenCode Go',
+          baseUrl: 'https://opencode.ai/inference/go/openai/v1',
+          headers: {},
+          apiKeyEntries: [{ apiKey: 'sk-oc-1' }, { apiKey: 'sk-oc-2' }],
+        },
+      ],
+      usageByProvider: emptyUsageByProvider,
+    })[0];
+
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(
+        <ProviderWorkspaceDrawer
+          open
+          mode="view-edit"
+          row={openAIRowAuto}
+          initialTab="config"
+          usageByProvider={emptyUsageByProvider}
+          supportsKeyHeaders
+          extensionCapabilities={{
+            ...subCaps,
+            capabilities: [...subCaps.capabilities],
+          }}
+          onClose={vi.fn()}
+          onSaved={vi.fn()}
+        />
+      );
+    });
+    renderers.push(renderer);
+    await flush();
+
+    expect(
+      renderer.root.findByProps({ 'data-subscription-header-state': 'auto' }).props[
+        'data-subscription-header-name'
+      ]
+    ).toBe('x-opencode-session');
+
+    // OpenAI-compat with partial Key #2 dynamic override (mixed case)
+    const openAIRowPartialDynamic = buildProviderRows({
+      gemini: [],
+      codex: [],
+      claude: [],
+      vertex: [],
+      openai: [
+        {
+          name: 'OpenCode Go Dynamic',
+          baseUrl: 'https://opencode.ai/inference/go/openai/v1',
+          headers: {},
+          apiKeyEntries: [
+            { apiKey: 'sk-oc-1' },
+            { apiKey: 'sk-oc-2', headers: { 'X-OPENCODE-SESSION': '$CPA-SESSION-ID' } },
+          ],
+        },
+      ],
+      usageByProvider: emptyUsageByProvider,
+    })[0];
+
+    let dynamicRenderer!: ReactTestRenderer;
+    await act(async () => {
+      dynamicRenderer = create(
+        <ProviderWorkspaceDrawer
+          open
+          mode="view-edit"
+          row={openAIRowPartialDynamic}
+          initialTab="config"
+          usageByProvider={emptyUsageByProvider}
+          supportsKeyHeaders
+          extensionCapabilities={{
+            ...subCaps,
+            capabilities: [...subCaps.capabilities],
+          }}
+          onClose={vi.fn()}
+          onSaved={vi.fn()}
+        />
+      );
+    });
+    renderers.push(dynamicRenderer);
+    await flush();
+
+    const dynNotice = dynamicRenderer.root.findByProps({
+      'data-testid': 'subscription-session-header-notice',
+    });
+    expect(
+      dynNotice.findByProps({ 'data-subscription-header-state': 'dynamic' })
+    ).toBeDefined();
+    expect(extractText(dynNotice)).toContain('#2');
+    expect(extractText(dynNotice)).toContain('$CPA-SESSION-ID');
+
+    // Claude with static CommandCode override
+    const claudeRowStatic = buildProviderRows({
+      gemini: [],
+      codex: [],
+      claude: [
+        {
+          name: 'CommandCode Claude',
+          apiKey: 'sk-cc-1',
+          baseUrl: 'https://api.commandcode.ai/provider/v1',
+          headers: { 'commandcode-session-id': '550e8400-e29b-41d4-a716-446655440000' },
+        },
+      ],
+      vertex: [],
+      openai: [],
+      usageByProvider: emptyUsageByProvider,
+    })[0];
+
+    let claudeRenderer!: ReactTestRenderer;
+    await act(async () => {
+      claudeRenderer = create(
+        <ProviderWorkspaceDrawer
+          open
+          mode="view-edit"
+          row={claudeRowStatic}
+          initialTab="config"
+          usageByProvider={emptyUsageByProvider}
+          extensionCapabilities={{
+            ...subCaps,
+            capabilities: [...subCaps.capabilities],
+          }}
+          onClose={vi.fn()}
+          onSaved={vi.fn()}
+        />
+      );
+    });
+    renderers.push(claudeRenderer);
+    await flush();
+
+    expect(
+      claudeRenderer.root.findByProps({ 'data-subscription-header-state': 'static' }).props[
+        'data-subscription-header-name'
+      ]
+    ).toBe('CommandCode-Session-Id');
+
+    // Codex with invalid explicit header (`null`)
+    const codexRowInvalid = buildProviderRows({
+      gemini: [],
+      codex: [
+        {
+          name: 'OpenCode Codex',
+          apiKey: 'sk-codex-1',
+          baseUrl: 'https://opencode.ai/zen/go/v1',
+          headers: { 'X-OpenCode-Session': 'null' },
+        },
+      ],
+      claude: [],
+      vertex: [],
+      openai: [],
+      usageByProvider: emptyUsageByProvider,
+    })[0];
+
+    let codexRenderer!: ReactTestRenderer;
+    await act(async () => {
+      codexRenderer = create(
+        <ProviderWorkspaceDrawer
+          open
+          mode="view-edit"
+          row={codexRowInvalid}
+          initialTab="config"
+          usageByProvider={emptyUsageByProvider}
+          extensionCapabilities={{
+            ...subCaps,
+            capabilities: [...subCaps.capabilities],
+          }}
+          onClose={vi.fn()}
+          onSaved={vi.fn()}
+        />
+      );
+    });
+    renderers.push(codexRenderer);
+    await flush();
+
+    expect(
+      codexRenderer.root.findByProps({ 'data-subscription-header-state': 'invalid' }).props[
+        'data-subscription-header-name'
+      ]
+    ).toBe('x-opencode-session');
+
+    // Hidden when subscription_session_headers_v1 capability is absent
+    let noCapRenderer!: ReactTestRenderer;
+    await act(async () => {
+      noCapRenderer = create(
+        <ProviderWorkspaceDrawer
+          open
+          mode="view-edit"
+          row={codexRowInvalid}
+          initialTab="config"
+          usageByProvider={emptyUsageByProvider}
+          extensionCapabilities={{
+            supported: true,
+            writable: true,
+            capabilities: ['key_headers_v1'],
+          }}
+          onClose={vi.fn()}
+          onSaved={vi.fn()}
+        />
+      );
+    });
+    renderers.push(noCapRenderer);
+    await flush();
+
+    expect(
+      noCapRenderer.root.findAllByProps({ 'data-testid': 'subscription-session-header-notice' })
+    ).toHaveLength(0);
+  });
+
+  it('adapts all 3 drawer inference connectivity probes (OpenAI retry reuse, Claude, Codex) without leaking $CPA-SESSION-ID or touching /models probes', async () => {
+    // 1. OpenAI-compat drawer: automatic max_completion_tokens -> max_tokens retry reuses exact probeId & x-opencode-session
+    const openAIRow = buildProviderRows({
+      gemini: [],
+      codex: [],
+      claude: [],
+      vertex: [],
+      openai: [
+        {
+          name: 'OpenCode OpenAI',
+          baseUrl: 'https://opencode.ai/inference/go/openai/v1',
+          headers: {
+            'X-Trace': '$CPA-SESSION-ID',
+            'X-Unresolvable': '$X-Client-Header',
+          },
+          models: [{ name: 'gpt-5.4', alias: '' }],
+          apiKeyEntries: [{ apiKey: 'sk-oc-1', authIndex: 'auth-oc-1' }],
+        },
+      ],
+      usageByProvider: emptyUsageByProvider,
+    })[0];
+
+    mocks.apiCallRequest
+      .mockResolvedValueOnce({
+        statusCode: 400,
+        hasStatusCode: true,
+        header: {},
+        body: {
+          error: {
+            param: 'max_completion_tokens',
+            code: 'unsupported_parameter',
+            message: "Unsupported parameter: 'max_completion_tokens'",
+          },
+        },
+        bodyText: '',
+      })
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        hasStatusCode: true,
+        header: {},
+        body: { ok: true },
+        bodyText: '{"ok":true}',
+      });
+
+    let openAIRenderer!: ReactTestRenderer;
+    await act(async () => {
+      openAIRenderer = create(
+        <ProviderWorkspaceDrawer
+          open
+          mode="view-edit"
+          row={openAIRow}
+          initialTab="connectivity"
+          usageByProvider={emptyUsageByProvider}
+          onClose={vi.fn()}
+          onSaved={vi.fn()}
+        />
+      );
+    });
+    renderers.push(openAIRenderer);
+    await flush();
+
+    const singleOpenAIKeyBtn = findButtonByText(
+      openAIRenderer.root,
+      i18n.t('ai_providers.test_single_key_btn', { defaultValue: '测试' })
+    );
+    expect(singleOpenAIKeyBtn).toBeDefined();
+    await act(async () => {
+      await singleOpenAIKeyBtn!.props.onClick();
+    });
+    await flush();
+
+    expect(mocks.apiCallRequest).toHaveBeenCalledTimes(2);
+    const firstCall = mocks.apiCallRequest.mock.calls[0][0];
+    const secondCall = mocks.apiCallRequest.mock.calls[1][0];
+    expect(firstCall.sessionProbe).toBe(true);
+    expect(secondCall.sessionProbe).toBe(true);
+    expect(firstCall.probeId).toBeTruthy();
+    expect(secondCall.probeId).toBe(firstCall.probeId);
+    expect(firstCall.header['x-opencode-session']).toMatch(/^ses_[0-9a-f]{26}$/);
+    expect(secondCall.header['x-opencode-session']).toBe(firstCall.header['x-opencode-session']);
+    expect(firstCall.header['X-Trace']).toBe(`probe-${firstCall.probeId}`);
+    expect(firstCall.header.Authorization).toBe('Bearer $TOKEN$');
+    expect(firstCall.header).not.toHaveProperty('X-Unresolvable');
+    expect(JSON.stringify(firstCall.header)).not.toContain('$CPA-SESSION-ID');
+
+    // 2. Claude drawer: CommandCode /provider/v1/messages injects UUIDv4 and expands $CPA-SESSION-ID
+    mocks.apiCallRequest.mockReset();
+    mocks.apiCallRequest.mockResolvedValueOnce({
+      statusCode: 200,
+      hasStatusCode: true,
+      header: {},
+      body: { id: 'msg_1' },
+      bodyText: '{"id":"msg_1"}',
+    });
+
+    const claudeRow = buildProviderRows({
+      gemini: [],
+      codex: [],
+      claude: [
+        {
+          name: 'CommandCode Claude',
+          apiKey: 'sk-cc-claude',
+          baseUrl: 'https://api.commandcode.ai/provider/v1',
+          headers: { 'X-Debug': '$CPA-SESSION-ID' },
+          models: [{ name: 'claude-sonnet-4-5', alias: 'claude-sonnet-4-5' }],
+        },
+      ],
+      vertex: [],
+      openai: [],
+      usageByProvider: emptyUsageByProvider,
+    })[0];
+
+    let claudeRenderer!: ReactTestRenderer;
+    await act(async () => {
+      claudeRenderer = create(
+        <ProviderWorkspaceDrawer
+          open
+          mode="view-edit"
+          row={claudeRow}
+          initialTab="connectivity"
+          usageByProvider={emptyUsageByProvider}
+          onClose={vi.fn()}
+          onSaved={vi.fn()}
+        />
+      );
+    });
+    renderers.push(claudeRenderer);
+    await flush();
+
+    const claudeProbeBtn = findButtonByText(
+      claudeRenderer.root,
+      i18n.t('ai_providers.send_test_request_btn', { defaultValue: '发送测试请求' })
+    );
+    expect(claudeProbeBtn).toBeDefined();
+    await act(async () => {
+      await claudeProbeBtn!.props.onClick();
+    });
+    await flush();
+
+    expect(mocks.apiCallRequest).toHaveBeenCalledTimes(1);
+    const claudeCall = mocks.apiCallRequest.mock.calls[0][0];
+    expect(claudeCall.url).toBe('https://api.commandcode.ai/provider/v1/messages');
+    expect(claudeCall.sessionProbe).toBe(true);
+    expect(claudeCall.probeId).toBeTruthy();
+    expect(claudeCall.header['CommandCode-Session-Id']).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+    );
+    expect(claudeCall.header['X-Debug']).toBe(`probe-${claudeCall.probeId}`);
+    expect(JSON.stringify(claudeCall.header)).not.toContain('$CPA-SESSION-ID');
+
+    // 3. Codex drawer: OpenCode /inference/go/openai/v1/responses injects ses_<26-hex>
+    mocks.apiCallRequest.mockReset();
+    mocks.apiCallRequest.mockResolvedValueOnce({
+      statusCode: 200,
+      hasStatusCode: true,
+      header: {},
+      body: { id: 'resp_1' },
+      bodyText: '{"id":"resp_1"}',
+    });
+
+    const codexRow = buildProviderRows({
+      gemini: [],
+      codex: [
+        {
+          name: 'OpenCode Codex',
+          apiKey: 'sk-oc-codex',
+          baseUrl: 'https://opencode.ai/inference/go/openai/v1',
+          headers: { 'X-Trace': '$CPA-SESSION-ID' },
+          models: [{ name: 'gpt-5-codex', alias: '' }],
+        },
+      ],
+      claude: [],
+      vertex: [],
+      openai: [],
+      usageByProvider: emptyUsageByProvider,
+    })[0];
+
+    let codexRenderer!: ReactTestRenderer;
+    await act(async () => {
+      codexRenderer = create(
+        <ProviderWorkspaceDrawer
+          open
+          mode="view-edit"
+          row={codexRow}
+          initialTab="connectivity"
+          usageByProvider={emptyUsageByProvider}
+          onClose={vi.fn()}
+          onSaved={vi.fn()}
+        />
+      );
+    });
+    renderers.push(codexRenderer);
+    await flush();
+
+    const codexProbeBtn = findButtonByText(
+      codexRenderer.root,
+      i18n.t('ai_providers.send_test_request_btn', { defaultValue: '发送测试请求' })
+    );
+    expect(codexProbeBtn).toBeDefined();
+    await act(async () => {
+      await codexProbeBtn!.props.onClick();
+    });
+    await flush();
+
+    expect(mocks.apiCallRequest).toHaveBeenCalledTimes(1);
+    const codexCall = mocks.apiCallRequest.mock.calls[0][0];
+    expect(codexCall.url).toBe('https://opencode.ai/inference/go/openai/v1/responses');
+    expect(codexCall.sessionProbe).toBe(true);
+    expect(codexCall.probeId).toBeTruthy();
+    expect(codexCall.header['x-opencode-session']).toMatch(/^ses_[0-9a-f]{26}$/);
+    expect(codexCall.header['X-Trace']).toBe(`probe-${codexCall.probeId}`);
+    expect(JSON.stringify(codexCall.header)).not.toContain('$CPA-SESSION-ID');
+
+    // Switching Codex drawer to /models mode uses modelsApi and does NOT call inference apiCallApi.request
+    mocks.apiCallRequest.mockReset();
+    mocks.fetchV1ModelsViaApiCall.mockResolvedValueOnce([{ name: 'gpt-5-codex' }]);
+    const modelsModeBtn = findButtonByText(
+      codexRenderer.root,
+      i18n.t('ai_providers.connectivity_mode_models', { defaultValue: '/models 探活' })
+    );
+    expect(modelsModeBtn).toBeDefined();
+    await act(async () => {
+      modelsModeBtn!.props.onClick();
+    });
+    await flush();
+    const modelsProbeBtn = findButtonByText(
+      codexRenderer.root,
+      i18n.t('ai_providers.send_test_request_btn', { defaultValue: '发送测试请求' })
+    );
+    await act(async () => {
+      await modelsProbeBtn!.props.onClick();
+    });
+    await flush();
+    expect(mocks.fetchV1ModelsViaApiCall).toHaveBeenCalledTimes(1);
+    expect(mocks.apiCallRequest).not.toHaveBeenCalled();
+  });
 });

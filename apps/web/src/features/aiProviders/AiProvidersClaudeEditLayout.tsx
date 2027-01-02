@@ -36,6 +36,7 @@ import {
 import type { ModelInfo } from '@/utils/models';
 import type { ModelEntry, ProviderFormState } from '@/components/providers/types';
 import { buildHeaderObject, headersToEntries, normalizeHeaderEntries } from '@/utils/headers';
+import { hasSubscriptionSessionHeadersCapability } from '@/utils/subscriptionSessionHeader';
 import { normalizeAuthIndex } from '@/utils/authIndex';
 import {
   areJsonLikeValuesEqual,
@@ -83,6 +84,7 @@ export type ClaudeEditOutletContext = {
   handleBack: () => void;
   handleSave: () => Promise<void>;
   mergeDiscoveredModels: (selectedModels: ModelInfo[]) => void;
+  supportsSubscriptionSessionHeaders?: boolean;
   groupBindingSlot?: ReactNode;
   pendingGroupRetry?: boolean;
   saveButtonLabel?: string;
@@ -859,6 +861,9 @@ export function AiProvidersClaudeEditLayout() {
           handleBack,
           handleSave,
           mergeDiscoveredModels,
+          supportsSubscriptionSessionHeaders: hasSubscriptionSessionHeadersCapability(
+            extensionCaps.capabilities
+          ),
           groupBindingSlot,
           pendingGroupRetry: isRetryingGroupOnly,
           saveButtonLabel,

@@ -66,7 +66,10 @@ const flush = async () => {
     await Promise.resolve();
   });
 };
-const renderPage = async (overrides: Partial<ProviderFormState> = {}) => {
+const renderPage = async (
+  overrides: Partial<ProviderFormState> = {},
+  contextOverrides: Partial<ClaudeEditOutletContext> = {}
+) => {
   function Wrapper() {
     const [form, setForm] = useState({ ...emptyForm(), ...overrides });
     const [testModel, setTestModel] = useState('claude-test');
@@ -92,6 +95,7 @@ const renderPage = async (overrides: Partial<ProviderFormState> = {}) => {
       handleBack: mocks.navigate,
       handleSave: async () => undefined,
       mergeDiscoveredModels: () => undefined,
+      ...contextOverrides,
     };
     useEffect(() => {
       mocks.context = context;
@@ -243,5 +247,62 @@ describe('Claude edit page connectivity authentication', () => {
     await testConnection(renderer);
     expect(mocks.context?.testStatus).toBe('error');
     expect(mocks.context?.testMessage).toBe(message);
+  });
+
+  it('renders 4-state subscription session header notice on Claude standalone edit page when capability is active', async () => {
+    const states: Array<{
+      headers: ProviderFormState['headers'];
+      expected: 'auto' | 'static' | 'dynamic' | 'invalid';
+    }> = [
+      { headers: [], expected: 'auto' },
+      { headers: [{ key: 'commandcode-session-id', value: '550e8400-e29b-41d4-a716-446655440000' }], expected: 'static' },
+      { headers: [{ key: 'CommandCode-Session-Id', value: '$CPA-SESSION-ID' }], expected: 'dynamic' },
+      { headers: [{ key: 'COMMANDCODE-SESSION-ID', value: 'undefined' }], expected: 'invalid' },
+    ];
+
+    for (const { headers, expected } of states) {
+      const renderer = await renderPage(
+        { baseUrl: 'https://api.commandcode.ai/provider/v1', headers },
+        { supportsSubscriptionSessionHeaders: true }
+      );
+      expect(
+        renderer.root.findByProps({ 'data-subscription-header-state': expected }).props[
+          'data-subscription-header-name'
+        ]
+      ).toBe('CommandCode-Session-Id');
+    }
+
+    const hiddenRenderer = await renderPage(
+      { baseUrl: 'https://api.commandcode.ai/provider/v1', headers: [] },
+      { supportsSubscriptionSessionHeaders: false }
+    );
+    expect(
+      hiddenRenderer.root.findAllByProps({ 'data-testid': 'subscription-session-header-notice' })
+    ).toHaveLength(0);
+  });
+
+  it('adapts Claude standalone connectivity probe with sessionProbe, probeId, $CPA-SESSION-ID expansion, and CommandCode-Session-Id injection', async () => {
+    const renderer = await renderPage({
+      authIndex: 'auth-cc-1',
+      baseUrl: 'https://api.commandcode.ai/provider/v1',
+      headers: [
+        { key: 'X-Trace', value: '$CPA-SESSION-ID' },
+        { key: 'X-Drop', value: '$X-Client-Only' },
+      ],
+    });
+    await testConnection(renderer);
+
+    expect(mocks.request).toHaveBeenCalledTimes(1);
+    const call = mocks.request.mock.calls[0][0];
+    expect(call.url).toBe('https://api.commandcode.ai/provider/v1/messages');
+    expect(call.sessionProbe).toBe(true);
+    expect(call.probeId).toBeTruthy();
+    expect(call.header.Authorization).toBe('Bearer $TOKEN$');
+    expect(call.header['CommandCode-Session-Id']).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+    );
+    expect(call.header['X-Trace']).toBe(`probe-${call.probeId}`);
+    expect(call.header).not.toHaveProperty('X-Drop');
+    expect(JSON.stringify(call.header)).not.toContain('$CPA-SESSION-ID');
   });
 });

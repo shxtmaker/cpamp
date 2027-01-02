@@ -12,6 +12,7 @@ import { hasOpenDrawer, hasOpenModal } from '@/components/ui/overlayEscapeStack'
 import { SelectionCheckbox } from '@/components/ui/SelectionCheckbox';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import { CoolingPolicySelect } from '@/components/providers/CoolingPolicySelect';
+import { SubscriptionSessionHeaderNotice } from '@/components/providers/SubscriptionSessionHeaderNotice';
 import { useEdgeSwipeBack } from '@/hooks/useEdgeSwipeBack';
 import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import { SecondaryScreenShell } from '@/components/common/SecondaryScreenShell';
@@ -30,6 +31,10 @@ import {
   headersToEntries,
   normalizeHeaderEntries,
 } from '@/utils/headers';
+import {
+  hasSubscriptionSessionHeadersCapability,
+  prepareProviderConnectivityProbe,
+} from '@/utils/subscriptionSessionHeader';
 import { normalizeAuthIndex } from '@/utils/authIndex';
 import {
   areKeyValueEntriesEqual,
@@ -195,6 +200,9 @@ export function AiProvidersCodexEditPage() {
   }, [configs, editIndex]);
 
   const extensionCaps = useExtensionCapabilities();
+  const supportsSubscriptionSessionHeaders = hasSubscriptionSessionHeadersCapability(
+    extensionCaps.capabilities
+  );
   const groupBindingEnabled = extensionCaps.hasGroupRoutingV1 && !extensionCaps.trialHold;
   const canWriteGroupBinding = extensionCaps.canWriteGroupPolicy;
   const stagedSave = useStagedProviderSave(
@@ -493,6 +501,8 @@ export function AiProvidersCodexEditPage() {
       headers.Authorization = keyAuthIndex ? 'Bearer $TOKEN$' : `Bearer ${apiKey}`;
     }
 
+    const probe = prepareProviderConnectivityProbe(endpoint, headers);
+
     setIsTesting(true);
     setTestStatus('loading');
     setTestMessage(t('ai_providers.codex_test_running'));
@@ -503,7 +513,9 @@ export function AiProvidersCodexEditPage() {
           authIndex: keyAuthIndex,
           method: 'POST',
           url: endpoint,
-          header: headers,
+          header: probe.headers,
+          sessionProbe: probe.sessionProbe,
+          probeId: probe.probeId,
           data: JSON.stringify({
             model: modelName,
             input: 'Hi',
@@ -1047,6 +1059,11 @@ export function AiProvidersCodexEditPage() {
               hint={t('ai_providers.model_discovery_proxy_version_hint')}
               disabled={disableControls || saving}
             />
+            <SubscriptionSessionHeaderNotice
+              enabled={supportsSubscriptionSessionHeaders}
+              baseUrl={form.baseUrl}
+              providerHeaders={form.headers}
+            />
             <HeaderInputList
               entries={form.headers}
               onChange={(entries) => setForm((prev) => ({ ...prev, headers: entries }))}
@@ -1057,6 +1074,12 @@ export function AiProvidersCodexEditPage() {
               removeButtonAriaLabel={t('common.delete')}
               disabled={disableControls || saving}
             />
+            <div className={styles.sectionHint}>
+              {t('ai_providers.custom_headers_variable_hint', {
+                defaultValue:
+                  '请求头值支持 $Header-Name（读取入站头）与 $CPA-SESSION-ID。注意：$CPA-SESSION-ID 会输出 CPA 内部原始亲和 ID（含 header: / claude: 等协议前缀），请勿用于 OpenCode / CommandCode 会话头；目标头留空即可走自动适配。',
+              })}
+            </div>
 
             <div className={styles.modelConfigSection}>
               <div className={styles.modelConfigHeader}>

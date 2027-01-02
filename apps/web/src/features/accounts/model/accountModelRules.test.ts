@@ -2,8 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   buildAccountModelRuleDiff,
   buildAccountModelRuleProjection,
+  CAPABILITY_EXCLUDED_MODELS_OVERRIDE_V1,
   getAccountModelExclusionPriority,
   matchesAccountModelRule,
+  resolveAccountInheritsOAuthExclusions,
+  resolveAccountModelExclusionPriority,
   setEffectiveAccountModelExactRule,
   resolveAccountModelRuleIdentity,
   setAccountModelExactRule,
@@ -33,11 +36,282 @@ describe('accountModelRules', () => {
     ['v8.0.32-3-gabc1234', 'unknown'],
     ['v8.0.33-0-gabc1234', 'override'],
     ['v8.0.33-1-gabc1234-dirty', 'override'],
+    ['8.1.29-custom.9fa89aa419c4', 'override'],
+    ['v8.1.29-custom.9FA89AA419C4', 'override'],
+    ['8.0.33-custom.0123456789ab', 'override'],
+    ['8.0.31-custom.9fa89aa419c4', 'merge'],
+    ['8.0.20-custom.9fa89aa419c4', 'merge'],
+    ['6.10.8-custom.9fa89aa419c4', 'merge'],
+    ['8.0.32-custom.9fa89aa419c4', 'unknown'],
+    ['6.10.7-custom.9fa89aa419c4', 'unknown'],
+    ['5.0.0-custom.9fa89aa419c4', 'unknown'],
+    ['8.1.29-custom.x', 'unknown'],
+    ['8.1.29-custom...', 'unknown'],
+    ['8.0.32-custom.dev', 'unknown'],
+    ['8.1.29-custom.9fa89aa419c', 'unknown'],
+    ['8.1.29-custom.9fa89aa419c4a', 'unknown'],
+    ['8.1.29-custom.9fa89aa419c4-dirty', 'unknown'],
     ['v7.1.18-demo', 'unknown'],
     ['v8.0.40-dev', 'unknown'],
     [null, 'unknown'],
   ] as const)('maps CPA %s to %s exclusion precedence', (version, expected) => {
     expect(getAccountModelExclusionPriority(version)).toBe(expected);
+  });
+
+  it('resolves exclusion priority with 4-state capabilities taking precedence over version strings', () => {
+    const overrideCaps = new Set([CAPABILITY_EXCLUDED_MODELS_OVERRIDE_V1]);
+    // Loading and error states always fail closed as unknown even with recognized versions.
+    expect(
+      resolveAccountModelExclusionPriority({
+        serverVersion: 'v8.1.29',
+        capabilityState: 'loading',
+        capabilities: overrideCaps,
+      })
+    ).toBe('unknown');
+    expect(
+      resolveAccountModelExclusionPriority({
+        serverVersion: '8.1.29-custom.9fa89aa419c4',
+        capabilityState: 'error',
+        capabilities: overrideCaps,
+      })
+    ).toBe('unknown');
+
+    // Ready + excluded_models_override_v1 wins even over unknown or conflicting older versions.
+    expect(
+      resolveAccountModelExclusionPriority({
+        serverVersion: 'custom',
+        capabilityState: 'ready',
+        capabilities: overrideCaps,
+      })
+    ).toBe('override');
+    expect(
+      resolveAccountModelExclusionPriority({
+        serverVersion: 'v7.3.3',
+        capabilityState: 'ready',
+        capabilities: overrideCaps,
+      })
+    ).toBe('override');
+    expect(
+      resolveAccountModelExclusionPriority({
+        serverVersion: null,
+        capabilityState: 'ready',
+        capabilities: overrideCaps,
+      })
+    ).toBe('override');
+
+    // Ready without excluded_models_override_v1 and unsupported fall back strictly to version rules.
+    expect(
+      resolveAccountModelExclusionPriority({
+        serverVersion: '8.1.29-custom.9fa89aa419c4',
+        capabilityState: 'ready',
+        capabilities: new Set(['key_headers_v1']),
+      })
+    ).toBe('override');
+    expect(
+      resolveAccountModelExclusionPriority({
+        serverVersion: '8.0.20-custom.9fa89aa419c4',
+        capabilityState: 'unsupported',
+        capabilities: new Set(),
+      })
+    ).toBe('merge');
+    expect(
+      resolveAccountModelExclusionPriority({
+        serverVersion: '8.0.32-custom.9fa89aa419c4',
+        capabilityState: 'unsupported',
+        capabilities: new Set(),
+      })
+    ).toBe('unknown');
+    expect(
+      resolveAccountModelExclusionPriority({
+        serverVersion: '8.1.29-custom.x',
+        capabilityState: 'unsupported',
+        capabilities: new Set(),
+      })
+    ).toBe('unknown');
+  });
+
+  it('resolves credential OAuth exclusion inheritance across v8 explicit fields and legacy fallbacks (F01)', () => {
+    // Priority 1: explicit inherits_oauth_excluded_models boolean wins over conflicting auth_kind.
+    expect(
+      resolveAccountInheritsOAuthExclusions(
+        { name: 'a.json', type: 'codex', inherits_oauth_excluded_models: false, auth_kind: 'oauth' },
+        { type: 'codex', access_token: 'tok' }
+      )
+    ).toBe(false);
+    expect(
+      resolveAccountInheritsOAuthExclusions(
+        { name: 'b.json', type: 'codex', inherits_oauth_excluded_models: true, auth_kind: 'apikey' },
+        { type: 'codex', api_key: 'sk-1' }
+      )
+    ).toBe(true);
+    expect(
+      resolveAccountInheritsOAuthExclusions(null, {
+        type: 'codex',
+        inherits_oauth_excluded_models: false,
+      })
+    ).toBe(false);
+
+    // Priority 2: explicit auth_kind.
+    expect(
+      resolveAccountInheritsOAuthExclusions({ name: 'k.json', type: 'codex', auth_kind: 'apikey' }, null)
+    ).toBe(false);
+    expect(
+      resolveAccountInheritsOAuthExclusions(null, { type: 'codex', auth_kind: 'API_KEY' })
+    ).toBe(false);
+    expect(
+      resolveAccountInheritsOAuthExclusions({ name: 'o.json', type: 'codex', auth_kind: 'oauth' }, null)
+    ).toBe(true);
+
+    // Priority 3: legacy CPA fallback (Codex SIWC, API key, OAuth tokens, unprovable -> 'unknown').
+    expect(
+      resolveAccountInheritsOAuthExclusions(
+        { name: 'codex.json', type: 'codex', use_siwc: true },
+        { type: 'codex', api_key: 'sk-1', use_siwc: true }
+      )
+    ).toBe(true);
+    expect(
+      resolveAccountInheritsOAuthExclusions(
+        { name: 'codex.json', type: 'codex', siwc_bound: true },
+        { type: 'codex' }
+      )
+    ).toBe(true);
+    expect(
+      resolveAccountInheritsOAuthExclusions(
+        { name: 'codex.json', type: 'codex', use_siwc: false, siwc_bound: true },
+        { type: 'codex', api_key: 'sk-1', use_siwc: false }
+      )
+    ).toBe(false);
+    expect(
+      resolveAccountInheritsOAuthExclusions(
+        { name: 'codex-key.json', type: 'codex', account_type: 'api_key' },
+        { type: 'codex' }
+      )
+    ).toBe(false);
+    expect(
+      resolveAccountInheritsOAuthExclusions(
+        { name: 'codex-key.json', type: 'codex' },
+        { type: 'codex', api_key: 'sk-codex-only' }
+      )
+    ).toBe(false);
+    expect(
+      resolveAccountInheritsOAuthExclusions(
+        { name: 'codex-oauth.json', type: 'codex' },
+        { type: 'codex', refresh_token: 'rt-1' }
+      )
+    ).toBe(true);
+    expect(
+      resolveAccountInheritsOAuthExclusions(
+        { name: 'codex-oauth.json', type: 'codex', oauth_provider: 'openai' },
+        { type: 'codex' }
+      )
+    ).toBe(true);
+    expect(
+      resolveAccountInheritsOAuthExclusions(
+        { name: 'codex-oauth.json', type: 'codex', id_token: { sub: 'u1' } },
+        { type: 'codex' }
+      )
+    ).toBe(true);
+    // Unprovable bare file record fails closed as 'unknown'.
+    expect(
+      resolveAccountInheritsOAuthExclusions({ name: 'bare.json', type: 'codex' }, { type: 'codex' })
+    ).toBe('unknown');
+
+    // Codex SIWC toggle in record overrides stale list metadata until reload.
+    expect(
+      resolveAccountInheritsOAuthExclusions(
+        {
+          name: 'codex-key.json',
+          type: 'codex',
+          auth_kind: 'apikey',
+          inherits_oauth_excluded_models: false,
+          use_siwc: false,
+        },
+        { type: 'codex', auth_kind: 'apikey', api_key: 'sk-1', use_siwc: true }
+      )
+    ).toBe(true);
+    expect(
+      resolveAccountInheritsOAuthExclusions(
+        {
+          name: 'codex-key.json',
+          type: 'codex',
+          auth_kind: 'oauth',
+          inherits_oauth_excluded_models: true,
+          use_siwc: true,
+        },
+        { type: 'codex', auth_kind: 'apikey', api_key: 'sk-1', use_siwc: false }
+      )
+    ).toBe(false);
+  });
+
+  it('isolates file-based API key projection and exact edits from OAuth global exclusions (F01)', () => {
+    const a = 'gpt-6-luna';
+    const b = 'gpt-6.1-sol';
+
+    const apiKeyProjection = buildAccountModelRuleProjection({
+      provider: 'codex',
+      runtimeModels: [{ id: a }, { id: b }],
+      modelDefinitions: [{ id: a }, { id: b }],
+      credentialRules: [],
+      globalRules: { codex: [a] },
+      globalRulesKnown: false,
+      exclusionPriority: 'unknown',
+      inheritsOAuthExclusions: false,
+    });
+    expect(apiKeyProjection.globalRules).toEqual([]);
+    expect(apiKeyProjection.advancedGlobalRules).toEqual([]);
+    expect(apiKeyProjection.rows.map((row) => [row.id, row.scope, row.globalPatterns])).toEqual([
+      [a, 'available', []],
+      [b, 'available', []],
+    ]);
+
+    // Disabling B on a file-based API key writes ONLY [B] and never copies global [A].
+    expect(
+      setEffectiveAccountModelExactRule({
+        credentialRules: [],
+        globalRules: [a],
+        exclusionPriority: 'override',
+        inheritsOAuthExclusions: false,
+        modelId: b,
+        excluded: true,
+      })
+    ).toEqual([b]);
+
+    // Restoring A on a file-based API key succeeds even when OAuth global excludes [A].
+    expect(
+      setEffectiveAccountModelExactRule({
+        credentialRules: [a],
+        globalRules: [a],
+        exclusionPriority: 'override',
+        inheritsOAuthExclusions: false,
+        modelId: a,
+        excluded: false,
+      })
+    ).toEqual([]);
+
+    // Unprovable credential type stays read-only and never copies global exclusions.
+    const unknownInheritanceProjection = buildAccountModelRuleProjection({
+      provider: 'codex',
+      runtimeModels: [{ id: a }, { id: b }],
+      modelDefinitions: [{ id: a }, { id: b }],
+      credentialRules: [],
+      globalRules: { codex: [a] },
+      exclusionPriority: 'override',
+      inheritsOAuthExclusions: 'unknown',
+    });
+    expect(unknownInheritanceProjection.rows.map((row) => [row.id, row.scope])).toEqual([
+      [a, 'unknown'],
+      [b, 'available'],
+    ]);
+    expect(
+      setEffectiveAccountModelExactRule({
+        credentialRules: [],
+        globalRules: [a],
+        exclusionPriority: 'override',
+        inheritsOAuthExclusions: 'unknown',
+        modelId: b,
+        excluded: true,
+      })
+    ).toBeNull();
   });
 
   it('shows effective exclusions instead of inactive global matches for newer CPA', () => {

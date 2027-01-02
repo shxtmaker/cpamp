@@ -3,6 +3,10 @@ import { useEffect } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AuthFileItem } from '@/types';
 import {
+  resetExtensionCapabilitiesCacheForTests,
+  setExtensionCapabilitiesSnapshotForTests,
+} from '@/components/providers/hooks/useExtensionCapabilities';
+import {
   useAuthFileConfigurationEditor,
   type UseAuthFileConfigurationEditorResult,
 } from './useAuthFileConfigurationEditor';
@@ -133,11 +137,13 @@ describe('useAuthFileConfigurationEditor', () => {
     enabled = true,
     activeFile = file,
     connectionKey = 'connection-a',
+    capabilityScopeToken,
     sourceMemberCount = 1,
   }: {
     enabled?: boolean;
     activeFile?: AuthFileItem;
     connectionKey?: string;
+    capabilityScopeToken?: string;
     sourceMemberCount?: number;
   }) {
     const editor = useAuthFileConfigurationEditor({
@@ -146,6 +152,7 @@ describe('useAuthFileConfigurationEditor', () => {
       disableControls: false,
       sourceMemberCount,
       connectionKey,
+      capabilityScopeToken,
       reconcileSource: mocks.reconcileSource,
       onSaved: mocks.onSaved,
     });
@@ -158,6 +165,8 @@ describe('useAuthFileConfigurationEditor', () => {
   beforeEach(() => {
     latest = null;
     renderer = null;
+    mockAuthState.serverVersion = 'v8.0.55';
+    resetExtensionCapabilitiesCacheForTests();
     mocks.downloadText.mockReset();
     mocks.list.mockReset();
     mocks.lookup.mockReset();
@@ -375,6 +384,7 @@ describe('useAuthFileConfigurationEditor', () => {
         type: 'xai',
         auth_index: 'auth-1',
         account_id: 'account-1',
+        access_token: 'secret-token',
         excluded_models: ['legacy-model'],
       })
     );
@@ -1604,4 +1614,153 @@ describe('useAuthFileConfigurationEditor', () => {
       expect(latest?.state?.saving).toBe(false);
     }
   );
+
+  it('allows file-based API key exclusion saves even when capability state is error or version is unknown (F01/F06)', async () => {
+    mockAuthState.serverVersion = 'custom';
+    setExtensionCapabilitiesSnapshotForTests({ resolutionState: 'error' });
+    const apiKeyFile = {
+      name: 'codex-apikey.json',
+      id: 'runtime-codex-key',
+      type: 'codex',
+      provider: 'codex',
+      authIndex: 'auth-key-1',
+      auth_kind: 'apikey',
+      inherits_oauth_excluded_models: false,
+    } as AuthFileItem;
+    mocks.lookup.mockResolvedValue([apiKeyFile]);
+    setDownloadedRecord({
+      type: 'codex',
+      auth_index: 'auth-key-1',
+      auth_kind: 'apikey',
+      api_key: 'sk-codex-key',
+    });
+
+    await act(async () => {
+      renderer = create(<Harness activeFile={apiKeyFile} />);
+      await Promise.resolve();
+    });
+    await flush();
+
+    act(() => latest?.updateField('excludedModelsText', 'gpt-6.1-sol'));
+    expect(latest?.dirty).toBe(true);
+    expect(latest?.canSave).toBe(true);
+
+    setDownloadedRecord({
+      type: 'codex',
+      auth_index: 'auth-key-1',
+      auth_kind: 'apikey',
+      api_key: 'sk-codex-key',
+      'excluded-models': ['gpt-6.1-sol'],
+    });
+    await act(async () => {
+      await latest?.save();
+    });
+
+    expect(mocks.patchFieldsWithPluginSourceFallback).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'codex-apikey.json' }),
+      { 'excluded-models': ['gpt-6.1-sol'] },
+      expect.anything()
+    );
+  });
+
+  it('blocks OAuth exclusion save when capability scopeToken changes mid-preflight and recovers after retry (F06)', async () => {
+    mockAuthState.serverVersion = 'custom';
+    const tokenA = setExtensionCapabilitiesSnapshotForTests({
+      scopeToken: 'scope-a',
+      resolutionState: 'ready',
+      capabilities: ['excluded_models_override_v1'],
+    });
+    const deferredLookup = createDeferred<AuthFileItem[]>();
+    mocks.lookup.mockReturnValueOnce(deferredLookup.promise);
+
+    await act(async () => {
+      renderer = create(<Harness capabilityScopeToken={tokenA} />);
+      await Promise.resolve();
+    });
+    await flush();
+
+    act(() => latest?.updateField('excludedModelsText', 'gpt-6.1-sol'));
+    expect(latest?.canSave).toBe(true);
+
+    let savePromise!: Promise<void>;
+    act(() => {
+      savePromise = latest!.save();
+    });
+
+    // Server switches while lookup is in flight -> active capability scopeToken changes.
+    setExtensionCapabilitiesSnapshotForTests({
+      scopeToken: 'scope-b',
+      resolutionState: 'loading',
+    });
+    await act(async () => {
+      deferredLookup.resolve([file]);
+      await savePromise;
+    });
+
+    expect(mocks.patchFieldsWithPluginSourceFallback).not.toHaveBeenCalled();
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      expect.stringContaining('auth_files.patch_error_exclusions_locked'),
+      'error'
+    );
+
+    // Retry on the active server reaches ready -> saving succeeds.
+    const tokenB = setExtensionCapabilitiesSnapshotForTests({
+      scopeToken: 'scope-b',
+      resolutionState: 'ready',
+      capabilities: ['excluded_models_override_v1'],
+    });
+    mocks.lookup.mockResolvedValue([file]);
+    await act(async () => {
+      renderer?.update(<Harness capabilityScopeToken={tokenB} />);
+      await Promise.resolve();
+    });
+    expect(latest?.canSave).toBe(true);
+    setDownloadedRecord({
+      type: 'xai',
+      auth_index: 'auth-1',
+      account_id: 'account-1',
+      access_token: 'secret-token',
+      'excluded-models': ['gpt-6.1-sol'],
+    });
+    await act(async () => {
+      await latest?.save();
+    });
+    expect(mocks.patchFieldsWithPluginSourceFallback).toHaveBeenCalledWith(
+      expect.anything(),
+      { 'excluded-models': ['gpt-6.1-sol'] },
+      expect.anything()
+    );
+  });
+
+  it('blocks exclusion save for unprovable bare file records while keeping unrelated fields savable (F01)', async () => {
+    mockAuthState.serverVersion = 'v8.1.29';
+    const bareFile = {
+      name: 'bare-codex.json',
+      id: 'runtime-bare',
+      type: 'codex',
+      provider: 'codex',
+      authIndex: 'auth-bare',
+    } as AuthFileItem;
+    mocks.lookup.mockResolvedValue([bareFile]);
+    setDownloadedRecord({ type: 'codex', auth_index: 'auth-bare', note: 'old' });
+
+    await act(async () => {
+      renderer = create(<Harness activeFile={bareFile} />);
+      await Promise.resolve();
+    });
+    await flush();
+
+    act(() => latest?.updateField('excludedModelsText', 'gpt-6.1-sol'));
+    expect(latest?.canSave).toBe(false);
+    await act(async () => {
+      await latest?.save();
+    });
+    expect(mocks.patchFieldsWithPluginSourceFallback).not.toHaveBeenCalled();
+
+    act(() => {
+      latest?.reset();
+      latest?.updateField('note', 'updated-note');
+    });
+    expect(latest?.canSave).toBe(true);
+  });
 });
