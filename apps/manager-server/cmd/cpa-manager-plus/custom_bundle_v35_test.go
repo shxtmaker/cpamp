@@ -768,13 +768,20 @@ func TestV35_Scenario6_FreshNewManagedQualificationForCustomBundle(t *testing.T)
 	}, nil)
 
 	op := bootstrap.FreshOperation{
+		Version: bootstrap.FreshContractVersion,
 		Identity: bootstrap.FreshIdentity{
+			AdmissionID:    "adm-custom-fresh",
 			InstallationID: "inst-custom-fresh",
+			Generation:     "gen-custom-fresh",
+			DatabasePath:   "/private/manager.sqlite",
 			OperationID:    "op-custom-fresh",
 		},
 		Revision:         1,
 		AdminInitialized: true,
 		GatewayPending:   true,
+	}
+	if err := op.Validate(); err != nil {
+		t.Fatalf("invalid test FreshOperation fixture: %v", err)
 	}
 	req := freshstrategy.Request{
 		Strategy:                  bootstrap.NewManaged,
@@ -810,5 +817,27 @@ func TestV35_Scenario6_FreshNewManagedQualificationForCustomBundle(t *testing.T)
 	_, err = customSvc.Execute(t.Context(), op, req)
 	if !errors.As(err, &blocker) || blocker.Code != "managed_destination_connection_unavailable" {
 		t.Fatalf("full-custom with valid pinned manifest Execute() = %v, want managed_destination_connection_unavailable (past qualification check)", err)
+	}
+
+	// 4. full-custom mode with valid custom-pinned manifest MUST still reject a stale official artifact.
+	mockRT.setStatus(model.RuntimeObservedStatus{
+		Identity:                "embedded-custom",
+		Generation:              7,
+		ProtocolVersion:         "v1",
+		State:                   model.RuntimeStateOffline,
+		CPAObservedVersion:      "8.1.29",
+		ActiveGatewayArtifact:   &model.ActiveGatewayArtifact{Engine: "cpa", ArtifactID: v35StaleOfficialDigest, Version: "8.1.29"},
+		PinnedGatewayArtifactID: v35PinnedCustomDigest,
+		PinnedGatewayVersion:    v35CustomVersion,
+		SourceType:              model.CPASourceTypeCustomPinned,
+		SourceCommit:            v35CustomCommit,
+		BundleFlavor:            model.BundleFlavorFullCustom,
+		Capabilities:            model.RuntimeCapabilities{model.RuntimeCapabilityStageDestination, model.RuntimeCapabilityStart},
+	}, nil)
+	staleReq := req
+	staleReq.ExpectedArtifactID = v35StaleOfficialDigest
+	_, err = customSvc.Execute(t.Context(), op, staleReq)
+	if !errors.As(err, &blocker) || blocker.Code != "exact_v8_artifact_qualification_required" {
+		t.Fatalf("full-custom with stale official artifact Execute() = %v, want exact_v8_artifact_qualification_required", err)
 	}
 }
