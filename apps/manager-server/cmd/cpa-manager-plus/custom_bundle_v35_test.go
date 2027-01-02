@@ -28,6 +28,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/adminauth"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaext"
 	cpaupdateservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaupdate"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshstrategy"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/providerquota"
 	runtimeservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/runtime"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
@@ -743,5 +744,71 @@ func TestV35_Scenario5_LinuxUserExternalFailClosedReadOnlyCompatibility(t *testi
 		ExpectedConnectionEpoch: cpaext.Uint64Ptr(1),
 	}, cpaext.ManagementRequest{Method: http.MethodPut, Path: "/v8/management/extensions/runtime-overrides/slot-x", Body: []byte(`{}`)}); !errors.Is(err, cpaext.ErrAuthorityNotConfigured) {
 		t.Fatalf("upgrade managed under linux-user-external DoGuardedWrite() = %v, want ErrAuthorityNotConfigured", err)
+	}
+}
+
+func TestV35_Scenario6_FreshNewManagedQualificationForCustomBundle(t *testing.T) {
+	manifestPath := filepath.Join(t.TempDir(), "cpa-artifact.json")
+	writeV35CustomManifest(t, manifestPath, v35CustomVersion, v35PinnedCustomDigest, v35CustomCommit)
+
+	mockRT := &v35MockRuntime{}
+	mockRT.setStatus(model.RuntimeObservedStatus{
+		Identity:                "embedded-custom",
+		Generation:              7,
+		ProtocolVersion:         "v1",
+		State:                   model.RuntimeStateOffline,
+		CPAObservedVersion:      v35CustomVersion,
+		ActiveGatewayArtifact:   &model.ActiveGatewayArtifact{Engine: "cpa", ArtifactID: v35PinnedCustomDigest, Version: v35CustomVersion, SourceType: model.CPASourceTypeCustomPinned, SourceCommit: v35CustomCommit},
+		PinnedGatewayArtifactID: v35PinnedCustomDigest,
+		PinnedGatewayVersion:    v35CustomVersion,
+		SourceType:              model.CPASourceTypeCustomPinned,
+		SourceCommit:            v35CustomCommit,
+		BundleFlavor:            model.BundleFlavorFullCustom,
+		Capabilities:            model.RuntimeCapabilities{model.RuntimeCapabilityStageDestination, model.RuntimeCapabilityStart},
+	}, nil)
+
+	op := bootstrap.FreshOperation{
+		Identity: bootstrap.FreshIdentity{
+			InstallationID: "inst-custom-fresh",
+			OperationID:    "op-custom-fresh",
+		},
+		Revision:         1,
+		AdminInitialized: true,
+		GatewayPending:   true,
+	}
+	req := freshstrategy.Request{
+		Strategy:                  bootstrap.NewManaged,
+		ExpectedRuntimeIdentity:   "embedded-custom",
+		ExpectedRuntimeGeneration: 7,
+		ExpectedArtifactID:        v35PinnedCustomDigest,
+	}
+
+	// 1. Official mode (no full-custom env/manifest) MUST fail closed against custom artifact.
+	t.Setenv(cpaext.EnvBundleFlavor, "")
+	t.Setenv(cpaext.EnvCPAArtifactManifest, "")
+	officialSvc := newFreshProductionStrategy(freshstrategy.Options{Runtime: mockRT})
+	_, err := officialSvc.Execute(t.Context(), op, req)
+	var blocker *freshstrategy.Blocker
+	if !errors.As(err, &blocker) || blocker.Code != "exact_v8_artifact_qualification_required" {
+		t.Fatalf("official mode must reject custom artifact, got %v", err)
+	}
+
+	// 2. full-custom mode with missing/corrupt manifest MUST fail closed against custom artifact.
+	t.Setenv(cpaext.EnvBundleFlavor, cpaext.BundleFlavorFullCustom)
+	t.Setenv(cpaext.EnvCPAArtifactManifest, filepath.Join(t.TempDir(), "missing-cpa-artifact.json"))
+	missingSvc := newFreshProductionStrategy(freshstrategy.Options{Runtime: mockRT})
+	_, err = missingSvc.Execute(t.Context(), op, req)
+	if !errors.As(err, &blocker) || blocker.Code != "exact_v8_artifact_qualification_required" {
+		t.Fatalf("full-custom with missing manifest must fail closed, got %v", err)
+	}
+
+	// 3. full-custom mode with valid custom-pinned manifest passes qualification and proceeds
+	// past exact_v8_artifact_qualification_required to managed destination staging checks.
+	t.Setenv(cpaext.EnvBundleFlavor, cpaext.BundleFlavorFullCustom)
+	t.Setenv(cpaext.EnvCPAArtifactManifest, manifestPath)
+	customSvc := newFreshProductionStrategy(freshstrategy.Options{Runtime: mockRT})
+	_, err = customSvc.Execute(t.Context(), op, req)
+	if !errors.As(err, &blocker) || blocker.Code != "managed_destination_connection_unavailable" {
+		t.Fatalf("full-custom with valid pinned manifest Execute() = %v, want managed_destination_connection_unavailable (past qualification check)", err)
 	}
 }

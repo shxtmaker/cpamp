@@ -770,7 +770,7 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 	// Pending/missing evidence retains the existing typed strategy blockers. The
 	// strategy's post-Start destination read-back must not race the spawn, so its
 	// Runtime client waits for the Supervisor's readiness observation first.
-	a.strategy = freshstrategy.NewProduction(freshstrategy.Options{Runtime: freshReadyStartRuntime(a.embeddedRuntimeClient()), Protector: opened.Protector, DestinationBaseURL: cfg.CPAUpstreamURL, InitialClientKey: a.installInitialClientKey})
+	a.strategy = newFreshProductionStrategy(freshstrategy.Options{Runtime: freshReadyStartRuntime(a.embeddedRuntimeClient()), Protector: opened.Protector, DestinationBaseURL: cfg.CPAUpstreamURL, InitialClientKey: a.installInitialClientKey})
 	// Normal Fresh initialization is authorized by the admitted installation
 	// and its Admin/session. Retain the opt-in private harness restriction only
 	// for hosts explicitly running that profile.
@@ -791,6 +791,22 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 }
 
 type freshRequestTrackedKey struct{}
+
+func newFreshProductionStrategy(options freshstrategy.Options) *freshstrategy.Service {
+	if !cpaext.IsCustomBundleFromEnv() {
+		return freshstrategy.NewProduction(options)
+	}
+	manifestPath := strings.TrimSpace(os.Getenv(cpaext.EnvCPAArtifactManifest))
+	if manifestPath == "" {
+		manifestPath = cpaext.DefaultCPAArtifactManifestPath
+	}
+	manifest, err := cpaext.LoadPinnedArtifactManifest(manifestPath)
+	if err != nil || !manifest.IsCustomPinned() {
+		// Fail closed when full-custom mode lacks a valid custom-pinned manifest.
+		return freshstrategy.NewProduction(options)
+	}
+	return freshstrategy.NewProductionForCustomBundle(options, manifest)
+}
 
 func (a *freshApplication) isClosing() bool {
 	if a == nil {
