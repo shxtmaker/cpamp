@@ -1,0 +1,103 @@
+name: Build Custom Slim Image (GHCR)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional custom slim version tag (e.g. 2.0.2-custom.<12hex>; defaults to 2.0.2-custom.<sha12>)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: custom-slim-ghcr-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BASE_VERSION: '2.0.2'
+  IMAGE_REPO: 'ghcr.io/shxtmaker/cpamp-slim'
+
+jobs:
+  build-slim-ghcr:
+    if: github.repository == 'shxtmaker/cpamp'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Compute build metadata
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${INPUT_VERSION:-${BASE_VERSION}-custom.${GITHUB_SHA:0:12}}"
+          if [[ ! "${version}" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$ ]]; then
+            echo "Invalid custom slim version: ${version}" >&2
+            exit 1
+          fi
+          lower_ver="$(printf '%s' "${version}" | tr '[:upper:]' '[:lower:]')"
+          if [[ "${lower_ver}" == "latest" || "${lower_ver}" == "unknown" ]]; then
+            echo "Version must not be latest or unknown: ${version}" >&2
+            exit 1
+          fi
+          build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "VERSION=${version}" >> "$GITHUB_ENV"
+          echo "BUILD_DATE=${build_date}" >> "$GITHUB_ENV"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4.2.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch slim image to GHCR
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          file: Dockerfile
+          target: slim
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=custom-slim-ghcr
+          cache-to: type=gha,mode=max,scope=custom-slim-ghcr
+          build-args: |
+            VERSION=${{ env.VERSION }}
+            SOURCE_COMMIT=${{ github.sha }}
+            BUILD_DATE=${{ env.BUILD_DATE }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/shxtmaker/cpamp
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ env.VERSION }}
+            org.opencontainers.image.created=${{ env.BUILD_DATE }}
+          annotations: |
+            index:org.opencontainers.image.source=https://github.com/shxtmaker/cpamp
+            index:org.opencontainers.image.revision=${{ github.sha }}
+            index:org.opencontainers.image.version=${{ env.VERSION }}
+            index:org.opencontainers.image.created=${{ env.BUILD_DATE }}
+          tags: |
+            ${{ env.IMAGE_REPO }}:latest
+            ${{ env.IMAGE_REPO }}:${{ env.VERSION }}
+
+      - name: Inspect published multi-arch slim manifest
+        run: |
+          set -euo pipefail
+          docker buildx imagetools inspect "${IMAGE_REPO}:${VERSION}"
+          docker buildx imagetools inspect "${IMAGE_REPO}:latest"
