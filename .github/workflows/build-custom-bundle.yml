@@ -525,22 +525,9 @@ jobs:
                   }
 
               # Check 1: Boot container by remote immutable digest and verify healthy startup + CPA binary integrity.
+              # Start cpamp-launcher first so it provisions /data (0:10002 / 01771), /data/runtime, and /data/runtime-secret,
+              # then invoke the documented in-place initializer `docker exec -u 10002:10002 <ctr> cpamp initialize`.
               run_cmd("docker", "volume", "create", data_vol)
-              run_cmd(
-                  "docker", "run", "--rm", "--network", "none", "--entrypoint", "sh",
-                  "-v", f"{data_vol}:/data", remote_image_ref,
-                  "-ec", "chown 10002:10002 /data && chmod 0750 /data",
-              )
-              init_out = run_cmd(
-                  "docker", "run", "--rm", "--network", "none", "-u", "10002:10002",
-                  "--entrypoint", "cpamp", "-v", f"{data_vol}:/data",
-                  remote_image_ref, "initialize",
-              ).stdout.strip()
-              if "#handoff=" not in init_out:
-                  raise RuntimeError("cpamp initialize did not emit #handoff fragment")
-              payload = init_out.split("#handoff=", 1)[1].strip().splitlines()[0]
-              handoff = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-
               run_cmd(
                   "docker", "run", "-d", "--name", ctr,
                   "-p", "127.0.0.1:0:18317",
@@ -558,14 +545,29 @@ jobs:
                   "supervisor runtime status",
               )
 
+              init_out = run_cmd(
+                  "docker", "exec", "-u", "10002:10002", ctr,
+                  "/usr/local/bin/cpamp", "initialize",
+              ).stdout.strip()
+              if "#handoff=" not in init_out:
+                  raise RuntimeError("cpamp initialize did not emit #handoff fragment")
+              payload = init_out.split("#handoff=", 1)[1].strip().splitlines()[0]
+              handoff = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+
               bs_api = f"{origin}/.well-known/cpamp-bootstrap/api/v2/"
-              code, session = http_json(
-                  bs_api + "claim/exchange",
-                  method="POST",
-                  body={k: handoff[k] for k in ("identity", "claimGeneration", "token")},
-              )
-              if code != 200 or not isinstance(session, dict) or not session.get("token"):
-                  raise RuntimeError(f"claim/exchange failed: {code} {session}")
+              def try_claim_exchange():
+                  c, b = http_json(
+                      bs_api + "claim/exchange",
+                      method="POST",
+                      body={k: handoff[k] for k in ("identity", "claimGeneration", "token")},
+                  )
+                  if c == 404:
+                      return None
+                  if c != 200 or not isinstance(b, dict) or not b.get("token"):
+                      raise RuntimeError(f"claim/exchange failed: {c} {b}")
+                  return b
+
+              session = wait_for(try_claim_exchange, "Fresh claim/exchange after initialize", timeout_s=45)
               session_token = session["token"]
 
               code, gen = http_json(bs_api + "admin/generate", method="POST", body={}, token=session_token, scheme="Fresh")
@@ -862,6 +864,11 @@ jobs:
           except Exception as exc:
               report["status"] = "failed"
               report["error"] = str(exc)
+              logs = run_cmd("docker", "logs", "--tail", "80", ctr, check=False)
+              if logs.stdout or logs.stderr:
+                  print("=== container logs (tail 80) ===", flush=True)
+                  print(logs.stdout, flush=True)
+                  print(logs.stderr, flush=True)
               raise
           finally:
               report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
